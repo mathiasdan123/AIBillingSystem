@@ -41,6 +41,8 @@ const SOAP_NOTE_CREATE_FIELDS = [
 // or does not line up with its own patient, so the response never shows
 // which of those it was.
 const SESSION_NOT_FOUND = { message: 'Session not found' };
+// Likewise for a note that does not exist or belongs to another practice.
+const SOAP_NOTE_NOT_FOUND = { message: 'SOAP note not found' };
 
 // Helper to generate cryptographically secure claim numbers
 const generateSecureClaimNumber = (prefix: string = 'CLM'): string => {
@@ -102,15 +104,23 @@ const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => 
 
 // ==================== SOAP NOTE CRUD ====================
 
-// Get all SOAP notes
+// List the SOAP notes of the caller's own practice
 router.get('/', isAuthenticated, async (req: any, res) => {
   try {
+    // The list is scoped to the caller's practice in the query itself (it
+    // used to return every practice's notes). Same rule and same answer as
+    // GET /recent below for a caller who has no practice.
+    const practiceId = req.userPracticeId;
+    if (!practiceId) {
+      return res.status(400).json({ error: 'User has no practice context' });
+    }
+
     const { page, limit, offset } = parsePagination(req.query);
     const usePagination = !!(req.query.page || req.query.limit);
 
     const [soapNotes, total] = await Promise.all([
-      storage.getAllSoapNotes(usePagination ? { limit, offset } : undefined),
-      usePagination ? storage.countAllSoapNotes() : Promise.resolve(0),
+      storage.getSoapNotesForPractice(practiceId, usePagination ? { limit, offset } : undefined),
+      usePagination ? storage.countSoapNotesForPractice(practiceId) : Promise.resolve(0),
     ]);
 
     if (!usePagination) {
@@ -377,7 +387,22 @@ router.post('/', isAuthenticated, async (req: any, res) => {
 // Sign a SOAP note
 router.post('/:id/sign', isAuthenticated, async (req: any, res) => {
   try {
-    const noteId = parseInt(req.params.id);
+    // The note must exist and belong to the caller's practice -- through its
+    // session, whose patient must be a patient of that same practice --
+    // before anything about it is read or changed. A note of another
+    // practice, a missing one and a malformed id all get the same answer.
+    const noteId = parseRefId(req.params.id);
+    if (noteId === null) return res.status(404).json(SOAP_NOTE_NOT_FOUND);
+    const ownership = await storage.getSoapNoteOwnership(noteId);
+    if (
+      !ownership ||
+      !req.userPracticeId ||
+      ownership.sessionPracticeId !== req.userPracticeId ||
+      ownership.patientPracticeId !== ownership.sessionPracticeId
+    ) {
+      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
+    }
+
     const therapistId = req.user?.claims?.sub;
 
     const therapist = await storage.getUser(therapistId);
@@ -403,7 +428,7 @@ router.post('/:id/sign', isAuthenticated, async (req: any, res) => {
     });
 
     if (!updatedNote) {
-      return res.status(404).json({ message: "SOAP note not found" });
+      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
     }
 
     res.json({

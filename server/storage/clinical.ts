@@ -2,6 +2,7 @@ import {
   soapNotes,
   soapNoteDrafts,
   treatmentSessions,
+  patients,
   treatmentPlans,
   treatmentGoals,
   treatmentObjectives,
@@ -260,6 +261,69 @@ export async function countAllSoapNotes(): Promise<number> {
     .select({ total: sql<number>`count(*)::int` })
     .from(soapNotes);
   return result?.total ?? 0;
+}
+
+/**
+ * SOAP notes of ONE practice. A note has no practice column of its own: it
+ * belongs to its treatment session, and the session to a patient. Both are
+ * checked in the query -- the session must be filed under `practiceId` and
+ * its patient must be a patient of that same practice -- so no other
+ * practice's notes are read at all (nothing is loaded and then filtered).
+ *
+ * Soft-deleted (erased) patients are NOT filtered out here; the note list
+ * showed their notes before and still does.
+ */
+function practiceSoapNoteScope(practiceId: number) {
+  return and(eq(treatmentSessions.practiceId, practiceId), eq(patients.practiceId, practiceId));
+}
+
+export async function getSoapNotesForPractice(
+  practiceId: number,
+  opts?: { limit?: number; offset?: number },
+): Promise<SoapNote[]> {
+  let query = db
+    .select({ note: soapNotes })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(practiceSoapNoteScope(practiceId))
+    .orderBy(desc(soapNotes.createdAt), desc(soapNotes.id))
+    .$dynamic();
+  if (opts?.limit) query = query.limit(opts.limit);
+  if (opts?.offset) query = query.offset(opts.offset);
+  const rows = await query;
+  return rows.map((r: any) => decryptSoapNoteRecord(r.note) as SoapNote);
+}
+
+export async function countSoapNotesForPractice(practiceId: number): Promise<number> {
+  const [result] = await db
+    .select({ total: sql<number>`count(*)::int` })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(practiceSoapNoteScope(practiceId));
+  return result?.total ?? 0;
+}
+
+/**
+ * Who a SOAP note belongs to, without reading the note itself: the practice
+ * its session is filed under and the practice of that session's patient.
+ * Undefined when the note does not exist. Callers authorize on this BEFORE
+ * loading or changing the note.
+ */
+export async function getSoapNoteOwnership(
+  id: number,
+): Promise<{ sessionPracticeId: number; patientPracticeId: number } | undefined> {
+  const [row] = await db
+    .select({
+      sessionPracticeId: treatmentSessions.practiceId,
+      patientPracticeId: patients.practiceId,
+    })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(eq(soapNotes.id, id));
+  return row;
 }
 
 // ==================== SOAP NOTE DRAFTS ====================
