@@ -452,7 +452,16 @@ router.get('/pending-cosign', isAuthenticated, async (req: any, res) => {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
-    const pendingNotes = await storage.getPendingCosignNotes(supervisorId);
+    // Only notes of the caller's own practice are listed; the query applies
+    // that together with the supervisor link (which used to be the only
+    // condition). A caller with no practice gets the same answer as the
+    // note list and GET /recent above, and nothing is read.
+    const practiceId = req.userPracticeId;
+    if (!practiceId) {
+      return res.status(400).json({ error: 'User has no practice context' });
+    }
+
+    const pendingNotes = await storage.getPendingCosignNotes(supervisorId, practiceId);
     res.json(pendingNotes);
   } catch (error) {
     logger.error("Error fetching pending cosign notes", { error: error instanceof Error ? error.message : String(error) });

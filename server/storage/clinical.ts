@@ -225,7 +225,18 @@ export async function updateSoapNoteCosignStatus(id: number, data: {
   return updated ? decryptSoapNoteRecord(updated) as SoapNote : undefined;
 }
 
-export async function getPendingCosignNotes(supervisorId: string): Promise<SoapNote[]> {
+/**
+ * Notes awaiting co-signature by `supervisorId`, within ONE practice.
+ *
+ * Two conditions, both in the query: the note's therapist names this
+ * supervisor (as before), and the note belongs to `practiceId` -- its
+ * session is filed under that practice and the session's patient is a
+ * patient of it (practiceSoapNoteScope, the same rule as the note list).
+ * The supervisor link alone used to be the only condition, so a link that
+ * crossed practices returned another practice's notes. Soft-deleted
+ * patients are not filtered out, as before.
+ */
+export async function getPendingCosignNotes(supervisorId: string, practiceId: number): Promise<SoapNote[]> {
   const superviseeIds = await db
     .select({ id: users.id })
     .from(users)
@@ -235,17 +246,20 @@ export async function getPendingCosignNotes(supervisorId: string): Promise<SoapN
 
   const ids = superviseeIds.map((s: { id: string }) => s.id);
   const rows = await db
-    .select()
+    .select({ note: soapNotes })
     .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
     .where(
       and(
         eq(soapNotes.cosignStatus, 'pending'),
-        inArray(soapNotes.therapistId, ids)
+        inArray(soapNotes.therapistId, ids),
+        practiceSoapNoteScope(practiceId)
       )
     )
     .orderBy(desc(soapNotes.createdAt));
 
-  return rows.map((r: any) => decryptSoapNoteRecord(r) as SoapNote);
+  return rows.map((r: any) => decryptSoapNoteRecord(r.note) as SoapNote);
 }
 
 export async function getAllSoapNotes(opts?: { limit?: number; offset?: number }): Promise<SoapNote[]> {
