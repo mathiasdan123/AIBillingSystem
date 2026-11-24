@@ -463,12 +463,32 @@ router.get('/pending-cosign', isAuthenticated, async (req: any, res) => {
 // Co-sign (approve or reject) a SOAP note
 router.post('/:id/cosign', isAuthenticated, async (req: any, res) => {
   try {
-    const noteId = parseInt(req.params.id);
     const supervisorId = req.user?.claims?.sub;
     const { action, rejectionReason } = req.body;
 
     if (!supervisorId) {
       return res.status(401).json({ message: "Unauthorized" });
+    }
+
+    // Same check as signing above: the note must exist and belong to the
+    // caller's practice -- through its session, whose patient must be a
+    // patient of that same practice -- before the note is loaded or changed.
+    // It runs before every other answer this route can give about a note
+    // (not pending, no therapist, not your supervisee), so a note of another
+    // practice, a missing one and a malformed id all get the same 404 and
+    // nothing about a foreign note's co-sign state can be read from the
+    // response. Being the therapist's supervisor is still required below; it
+    // is no longer sufficient on its own.
+    const noteId = parseRefId(req.params.id);
+    if (noteId === null) return res.status(404).json(SOAP_NOTE_NOT_FOUND);
+    const ownership = await storage.getSoapNoteOwnership(noteId);
+    if (
+      !ownership ||
+      !req.userPracticeId ||
+      ownership.sessionPracticeId !== req.userPracticeId ||
+      ownership.patientPracticeId !== ownership.sessionPracticeId
+    ) {
+      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
     }
 
     if (!action || !['approve', 'reject'].includes(action)) {
@@ -477,7 +497,7 @@ router.post('/:id/cosign', isAuthenticated, async (req: any, res) => {
 
     const soapNote = await storage.getSoapNote(noteId);
     if (!soapNote) {
-      return res.status(404).json({ message: "SOAP note not found" });
+      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
     }
 
     if (soapNote.cosignStatus !== 'pending') {
