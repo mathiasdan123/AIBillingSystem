@@ -37,6 +37,7 @@ import { DraftSavedIndicator } from "@/components/DraftSavedIndicator";
 import { type SoapNote, type Patient, type CptCode, type TherapyBank, type ExerciseBank } from "@shared/schema";
 import { type ActivityCptPairing, cptNameFor, reconcileCptCodesWithPairings } from "@shared/activityCpt";
 import { describeBilledUnits, formatUnits, getMissingRequiredFields } from "@/lib/soapForm";
+import { describeSoapSave, saveNoteThenLinkGoals, type GoalLinkStatus } from "@/lib/soapSaveOutcome";
 import ActivityCptPairingEditor from "@/components/ActivityCptPairingEditor";
 import GeneratedSoapSection, { type SoapSectionKey } from "@/components/GeneratedSoapSection";
 
@@ -390,7 +391,16 @@ export default function SoapNotes() {
     claimNumber: string | null;
     claimAmount: string | null;
     patientName: string | null;
+    // The note save and the goal-link request are separate results; a note
+    // can be saved while its goal links are unconfirmed (see lib/soapSaveOutcome).
+    goalLinkStatus: GoalLinkStatus;
   } | null>(null);
+  const savedSaveMessages = savedNoteInfo
+    ? describeSoapSave({
+        goalLinkStatus: savedNoteInfo.goalLinkStatus,
+        hasClaim: !!savedNoteInfo.claimNumber,
+      })
+    : null;
 
   // Server-side autosave of the AI-generated SOAP draft.
   // localStorage above keeps the raw inputs (per-browser); this keeps the
@@ -1347,23 +1357,16 @@ export default function SoapNotes() {
           .map((a) => ({ name: a.name, assistLevel: a.assessment.assistance })),
       };
 
-      const soapNoteResponse = await apiRequest("POST", "/api/soap-notes", soapNoteData);
-      const savedSoapNote = await soapNoteResponse.json();
-
-      // Link goal progress entries to the SOAP note if any were tracked
-      if (goalProgressEntries.length > 0 && savedSoapNote?.id) {
-        try {
-          await apiRequest("POST", `/api/soap-notes/${savedSoapNote.id}/goal-progress`, {
-            goalProgressEntries: goalProgressEntries.map(e => ({
-              goalId: e.goalId,
-              progressNote: e.progressNote,
-              progressPercentage: e.progressPercentage,
-            })),
-          });
-        } catch (goalError) {
-          console.error("Failed to save goal progress entries:", goalError);
-        }
-      }
+      // Save the note, then link any tracked goal progress to it. A failed
+      // note save throws (onError below); a rejected link request does not --
+      // the note is already stored -- and comes back as goalLinkStatus
+      // "unconfirmed", because a rejection does not show what the server
+      // stored. The page then says so instead of reporting a plain "Saved".
+      const { savedSoapNote, goalLinkStatus } = await saveNoteThenLinkGoals(
+        async () => (await apiRequest("POST", "/api/soap-notes", soapNoteData)).json(),
+        (url, body) => apiRequest("POST", url, body),
+        goalProgressEntries,
+      );
 
       // Auto-generate claim for the session
       try {
@@ -1374,11 +1377,11 @@ export default function SoapNotes() {
         // (as this used to) silently rendered "Claim undefined created for
         // $undefined" in the success toast below.
         const claimResult = await claimResponse.json();
-        return { session, claim: claimResult.claim, superbillDetails: claimResult.superbillDetails, savedSoapNote };
+        return { session, claim: claimResult.claim, superbillDetails: claimResult.superbillDetails, savedSoapNote, goalLinkStatus };
       } catch (claimError) {
         // Claim generation failed but SOAP note saved - return session only
         console.error("Auto-claim generation failed:", claimError);
-        return { session, claim: null, superbillDetails: null, savedSoapNote };
+        return { session, claim: null, superbillDetails: null, savedSoapNote, goalLinkStatus };
       }
     },
     onSuccess: (result) => {
@@ -1392,10 +1395,22 @@ export default function SoapNotes() {
         : sb
           ? `Claim ${claimNumber}: ${sb.units} unit(s) of ${sb.cptCode} at $${Number(sb.rate).toFixed(2)}/unit = $${sb.totalAmount}. Ready for submission.`
           : `Claim ${claimNumber} created for $${result?.claim?.totalAmount}. Ready for submission.`;
-      toast({
-        title: hasClaim ? "SOAP Note Saved & Claim Created" : "SOAP Note Saved",
-        description: hasClaim ? claimDescription : "Session documented. Claim can be generated from the Claims page.",
-      });
+      const goalLinkStatus: GoalLinkStatus = result?.goalLinkStatus ?? "none";
+      const saveMessages = describeSoapSave({ goalLinkStatus, hasClaim: !!hasClaim });
+      if (saveMessages.linksUnconfirmed) {
+        // The toast is transient; the lasting warning is rendered from
+        // savedNoteInfo (banner + next to the save button).
+        toast({
+          title: saveMessages.toastTitle,
+          description: saveMessages.goalLinkWarning ?? undefined,
+          variant: "destructive",
+        });
+      } else {
+        toast({
+          title: saveMessages.toastTitle,
+          description: hasClaim ? claimDescription : "Session documented. Claim can be generated from the Claims page.",
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["/api/soap-notes"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
       queryClient.invalidateQueries({ queryKey: ["/api/claims"] });
@@ -1411,6 +1426,7 @@ export default function SoapNotes() {
         claimNumber: hasClaim ? result.claim.claimNumber : null,
         claimAmount: hasClaim ? result.claim.totalAmount : null,
         patientName: patientName ? `${patientName.firstName} ${patientName.lastName}` : null,
+        goalLinkStatus,
       });
     },
     onError: () => {
@@ -1480,17 +1496,33 @@ export default function SoapNotes() {
 
         <AiDisclaimerBanner />
 
-        {/* Post-save confirmation banner */}
+        {/* Post-save confirmation banner. When the note saved but its goal
+            links could not be confirmed, this is a warning, not a plain confirmation, and it
+            stays until the user starts a new note. */}
         {savedNoteInfo && (
-          <div className="mb-6 rounded-lg border border-green-200 bg-green-50 p-4">
+          <div
+            className={`mb-6 rounded-lg border p-4 ${
+              savedSaveMessages?.linksUnconfirmed ? "border-amber-300 bg-amber-50" : "border-green-200 bg-green-50"
+            }`}
+            data-testid="saved-note-banner"
+          >
             <div className="flex items-start gap-3 flex-wrap">
-              <CheckCircle className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
+              {savedSaveMessages?.linksUnconfirmed ? (
+                <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
+              )}
               <div className="flex-1 min-w-[220px]">
-                <div className="text-sm font-semibold text-green-800">
-                  SOAP Note Saved
+                <div className={`text-sm font-semibold ${savedSaveMessages?.linksUnconfirmed ? "text-amber-900" : "text-green-800"}`}>
+                  {savedSaveMessages?.bannerTitle}
                   {savedNoteInfo.patientName ? ` — ${savedNoteInfo.patientName}` : ""}
                 </div>
-                <div className="text-xs text-green-700 mt-0.5">
+                {savedSaveMessages?.goalLinkWarning && (
+                  <div className="text-sm text-amber-900 mt-1" role="alert" data-testid="goal-link-warning">
+                    {savedSaveMessages.goalLinkWarning}
+                  </div>
+                )}
+                <div className={`text-xs mt-0.5 ${savedSaveMessages?.linksUnconfirmed ? "text-amber-800" : "text-green-700"}`}>
                   {savedNoteInfo.claimNumber
                     ? `Claim ${savedNoteInfo.claimNumber} created for $${savedNoteInfo.claimAmount}. Ready for submission.`
                     : "Session documented. Claim can be generated from the Claims page."}
@@ -3173,8 +3205,12 @@ export default function SoapNotes() {
                     </>
                   ) : savedNoteInfo ? (
                     <>
-                      <CheckCircle className="w-5 h-5 mr-2" />
-                      Saved
+                      {savedSaveMessages?.linksUnconfirmed ? (
+                        <AlertTriangle className="w-5 h-5 mr-2" />
+                      ) : (
+                        <CheckCircle className="w-5 h-5 mr-2" />
+                      )}
+                      {savedSaveMessages?.buttonLabel}
                     </>
                   ) : (
                     <>
@@ -3183,6 +3219,19 @@ export default function SoapNotes() {
                     </>
                   )}
                 </Button>
+
+                {/* The save button sits far below the banner at the top of
+                    the page, so the same warning is repeated here. */}
+                {savedSaveMessages?.goalLinkWarning && (
+                  <div
+                    className="rounded-lg border border-amber-300 bg-amber-50 p-3 flex items-start gap-2 text-sm text-amber-900"
+                    role="alert"
+                    data-testid="goal-link-warning-inline"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                    <span>{savedSaveMessages.goalLinkWarning}</span>
+                  </div>
+                )}
 
                 {/* Save-time documentation check popup (advisory) */}
                 <Dialog open={docCheckDialogOpen} onOpenChange={setDocCheckDialogOpen}>
