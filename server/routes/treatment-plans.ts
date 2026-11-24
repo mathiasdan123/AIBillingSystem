@@ -8,25 +8,104 @@
  * - /api/treatment-plans/:id/goals/:goalId/progress - Add progress entry
  * - /api/treatment-plans/:id/progress-summary - Aggregate progress across all goals
  * - /api/soap-notes/:id/goal-progress - Link goal progress to SOAP notes
+ *
+ * Tenant scope (therapybill-qa#10): every route below acts on a record by ID,
+ * so each one first loads the record and checks it belongs to the caller's
+ * own practice (utils/clinicalOwnership.ts). A record the caller may not
+ * touch answers the SAME 404 a nonexistent ID does. For the nested paths the
+ * goal must also sit under the plan named in the URL, and any session or goal
+ * a body attaches must belong to the same practice and patient as the record
+ * it is attached to.
+ *
+ * Registration order matters here: this router is mounted at /api BEFORE
+ * routes/clinical.ts (server/routes.ts), so for the paths both files define
+ * -- GET /treatment-plans/:id and GET/POST /treatment-plans/:id/goals --
+ * these handlers are the ones that serve the request, and they are the ones
+ * the treatment-plans page calls. Both copies are ownership-checked.
  */
 
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { hasRef, isOwnedByCaller, parseRefId, sessionBelongsTo } from '../utils/clinicalOwnership';
 
 const router = Router();
+
+// ==================== OWNERSHIP LOADERS ====================
+// Each loader sends the response itself and returns null when the request
+// must stop, so a handler is `const x = await load...; if (!x) return;`.
+
+async function loadOwnedPatient(req: any, res: Response) {
+  const patientId = parseInt(req.params.id);
+  if (isNaN(patientId)) {
+    res.status(400).json({ message: 'Invalid patient ID' });
+    return null;
+  }
+  const patient = await storage.getPatient(patientId);
+  if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
+    res.status(404).json({ message: 'Patient not found' });
+    return null;
+  }
+  return patient;
+}
+
+async function loadOwnedPlan(req: any, res: Response) {
+  const planId = parseInt(req.params.id);
+  if (isNaN(planId)) {
+    res.status(400).json({ message: 'Invalid plan ID' });
+    return null;
+  }
+  const plan = await storage.getTreatmentPlan(planId);
+  if (!plan || !isOwnedByCaller(req, plan.practiceId)) {
+    res.status(404).json({ message: 'Treatment plan not found' });
+    return null;
+  }
+  return plan;
+}
+
+// The goal must exist AND sit under the (already ownership-checked) plan in
+// the URL -- a goal ID alone never selects a record.
+async function loadOwnedGoalInPlan(req: any, res: Response) {
+  const goalId = parseInt(req.params.goalId);
+  if (isNaN(goalId)) {
+    res.status(400).json({ message: 'Invalid goal ID' });
+    return null;
+  }
+  const plan = await loadOwnedPlan(req, res);
+  if (!plan) return null;
+  const goal = await storage.getTreatmentGoal(goalId);
+  if (!goal || goal.treatmentPlanId !== plan.id) {
+    res.status(404).json({ message: 'Goal not found' });
+    return null;
+  }
+  return { plan, goal };
+}
+
+// soap_notes has no practice column; ownership is via its treatment session.
+async function loadOwnedSoapNoteSession(req: any, res: Response) {
+  const soapNoteId = parseInt(req.params.id);
+  if (isNaN(soapNoteId)) {
+    res.status(400).json({ message: 'Invalid SOAP note ID' });
+    return null;
+  }
+  const soapNote = await storage.getSoapNote(soapNoteId);
+  const session = soapNote ? await storage.getTreatmentSession(soapNote.sessionId) : undefined;
+  if (!soapNote || !session || !isOwnedByCaller(req, session.practiceId)) {
+    res.status(404).json({ message: 'SOAP note not found' });
+    return null;
+  }
+  return { soapNoteId, session };
+}
 
 // ==================== TREATMENT PLAN CRUD ====================
 
 // GET /api/patients/:id/treatment-plans - List treatment plans for a patient
 router.get('/patients/:id/treatment-plans', isAuthenticated, async (req: any, res) => {
   try {
-    const patientId = parseInt(req.params.id);
-    if (isNaN(patientId)) {
-      return res.status(400).json({ message: 'Invalid patient ID' });
-    }
-    const plans = await storage.getPatientTreatmentPlans(patientId);
+    const patient = await loadOwnedPatient(req, res);
+    if (!patient) return;
+    const plans = await storage.getPatientTreatmentPlans(patient.id);
     res.json(plans);
   } catch (error) {
     logger.error('Error fetching patient treatment plans', { error: error instanceof Error ? error.message : String(error) });
@@ -37,21 +116,16 @@ router.get('/patients/:id/treatment-plans', isAuthenticated, async (req: any, re
 // POST /api/patients/:id/treatment-plans - Create a treatment plan
 router.post('/patients/:id/treatment-plans', isAuthenticated, async (req: any, res) => {
   try {
-    const patientId = parseInt(req.params.id);
-    if (isNaN(patientId)) {
-      return res.status(400).json({ message: 'Invalid patient ID' });
-    }
+    const patient = await loadOwnedPatient(req, res);
+    if (!patient) return;
 
     const userId = req.user?.claims?.sub;
-    const user = await storage.getUser(userId);
-    if (!user?.practiceId) {
-      return res.status(400).json({ message: 'User not associated with a practice' });
-    }
 
+    // The plan's practice is the verified patient's practice, never the body's.
     const plan = await storage.createTreatmentPlan({
       ...req.body,
-      patientId,
-      practiceId: user.practiceId,
+      patientId: patient.id,
+      practiceId: patient.practiceId,
       therapistId: req.body.therapistId || userId,
     });
 
@@ -65,12 +139,10 @@ router.post('/patients/:id/treatment-plans', isAuthenticated, async (req: any, r
 // GET /api/treatment-plans/:id - Get a single treatment plan with details
 router.get('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const planId = parseInt(req.params.id);
-    if (isNaN(planId)) {
-      return res.status(400).json({ message: 'Invalid plan ID' });
-    }
+    const plan = await loadOwnedPlan(req, res);
+    if (!plan) return;
 
-    const details = await storage.getTreatmentPlanWithDetails(planId);
+    const details = await storage.getTreatmentPlanWithDetails(plan.id);
     if (!details) {
       return res.status(404).json({ message: 'Treatment plan not found' });
     }
@@ -85,12 +157,10 @@ router.get('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
 // PUT /api/treatment-plans/:id - Update a treatment plan
 router.put('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const planId = parseInt(req.params.id);
-    if (isNaN(planId)) {
-      return res.status(400).json({ message: 'Invalid plan ID' });
-    }
+    const plan = await loadOwnedPlan(req, res);
+    if (!plan) return;
 
-    const updated = await storage.updateTreatmentPlan(planId, req.body);
+    const updated = await storage.updateTreatmentPlan(plan.id, req.body);
     if (!updated) {
       return res.status(404).json({ message: 'Treatment plan not found' });
     }
@@ -107,12 +177,10 @@ router.put('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
 // GET /api/treatment-plans/:id/goals - List goals for a treatment plan
 router.get('/treatment-plans/:id/goals', isAuthenticated, async (req: any, res) => {
   try {
-    const planId = parseInt(req.params.id);
-    if (isNaN(planId)) {
-      return res.status(400).json({ message: 'Invalid plan ID' });
-    }
+    const plan = await loadOwnedPlan(req, res);
+    if (!plan) return;
 
-    const goals = await storage.getTreatmentGoals(planId);
+    const goals = await storage.getTreatmentGoals(plan.id);
     res.json(goals);
   } catch (error) {
     logger.error('Error fetching treatment goals', { error: error instanceof Error ? error.message : String(error) });
@@ -123,23 +191,17 @@ router.get('/treatment-plans/:id/goals', isAuthenticated, async (req: any, res) 
 // POST /api/treatment-plans/:id/goals - Create a goal
 router.post('/treatment-plans/:id/goals', isAuthenticated, async (req: any, res) => {
   try {
-    const planId = parseInt(req.params.id);
-    if (isNaN(planId)) {
-      return res.status(400).json({ message: 'Invalid plan ID' });
-    }
-
-    const plan = await storage.getTreatmentPlan(planId);
-    if (!plan) {
-      return res.status(404).json({ message: 'Treatment plan not found' });
-    }
+    const plan = await loadOwnedPlan(req, res);
+    if (!plan) return;
 
     // Auto-determine goal number
-    const existingGoals = await storage.getTreatmentGoals(planId);
+    const existingGoals = await storage.getTreatmentGoals(plan.id);
     const goalNumber = req.body.goalNumber || existingGoals.length + 1;
 
+    // Plan, patient and practice come from the verified plan, never the body.
     const goal = await storage.createTreatmentGoal({
       ...req.body,
-      treatmentPlanId: planId,
+      treatmentPlanId: plan.id,
       patientId: plan.patientId,
       practiceId: plan.practiceId,
       goalNumber,
@@ -155,17 +217,17 @@ router.post('/treatment-plans/:id/goals', isAuthenticated, async (req: any, res)
 // PUT /api/treatment-plans/:id/goals/:goalId - Update a goal
 router.put('/treatment-plans/:id/goals/:goalId', isAuthenticated, async (req: any, res) => {
   try {
-    const goalId = parseInt(req.params.goalId);
-    if (isNaN(goalId)) {
-      return res.status(400).json({ message: 'Invalid goal ID' });
-    }
+    const owned = await loadOwnedGoalInPlan(req, res);
+    if (!owned) return;
 
-    const updates: any = { ...req.body };
-    if (req.body.status === 'achieved' && !req.body.achievedAt) {
+    // A goal's plan is fixed at creation; a body-supplied treatmentPlanId is
+    // discarded (practiceId/patientId are stripped by the storage layer).
+    const { treatmentPlanId: _ignoredPlanId, ...updates }: any = req.body ?? {};
+    if (updates.status === 'achieved' && !updates.achievedAt) {
       updates.achievedAt = new Date();
     }
 
-    const updated = await storage.updateTreatmentGoal(goalId, updates);
+    const updated = await storage.updateTreatmentGoal(owned.goal.id, updates);
     if (!updated) {
       return res.status(404).json({ message: 'Goal not found' });
     }
@@ -180,12 +242,10 @@ router.put('/treatment-plans/:id/goals/:goalId', isAuthenticated, async (req: an
 // DELETE /api/treatment-plans/:id/goals/:goalId - Delete a goal
 router.delete('/treatment-plans/:id/goals/:goalId', isAuthenticated, async (req: any, res) => {
   try {
-    const goalId = parseInt(req.params.goalId);
-    if (isNaN(goalId)) {
-      return res.status(400).json({ message: 'Invalid goal ID' });
-    }
+    const owned = await loadOwnedGoalInPlan(req, res);
+    if (!owned) return;
 
-    await storage.deleteTreatmentGoal(goalId);
+    await storage.deleteTreatmentGoal(owned.goal.id);
     res.json({ success: true });
   } catch (error) {
     logger.error('Error deleting treatment goal', { error: error instanceof Error ? error.message : String(error) });
@@ -198,19 +258,24 @@ router.delete('/treatment-plans/:id/goals/:goalId', isAuthenticated, async (req:
 // POST /api/treatment-plans/:id/goals/:goalId/progress - Add progress entry
 router.post('/treatment-plans/:id/goals/:goalId/progress', isAuthenticated, async (req: any, res) => {
   try {
-    const goalId = parseInt(req.params.goalId);
-    if (isNaN(goalId)) {
-      return res.status(400).json({ message: 'Invalid goal ID' });
-    }
+    const owned = await loadOwnedGoalInPlan(req, res);
+    if (!owned) return;
+    const { goal } = owned;
 
     const userId = req.user?.claims?.sub;
 
+    // An attached session must be this goal's own patient's session.
+    const sessionId = req.body.sessionId || null;
+    if (hasRef(sessionId) && !(await sessionBelongsTo(sessionId, goal.practiceId, goal.patientId))) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
+
     const progressNote = await storage.createGoalProgressNote({
-      goalId,
+      goalId: goal.id,
       therapistId: userId,
       notes: req.body.notes || '',
       progressRating: req.body.progressRating || null,
-      sessionId: req.body.sessionId || null,
+      sessionId: sessionId === null ? null : parseRefId(sessionId),
       interventionsUsed: req.body.interventionsUsed || null,
       homeworkAssigned: req.body.homeworkAssigned || null,
       nextSessionFocus: req.body.nextSessionFocus || null,
@@ -226,12 +291,10 @@ router.post('/treatment-plans/:id/goals/:goalId/progress', isAuthenticated, asyn
 // GET /api/treatment-plans/:id/goals/:goalId/progress - Get progress history for a goal
 router.get('/treatment-plans/:id/goals/:goalId/progress', isAuthenticated, async (req: any, res) => {
   try {
-    const goalId = parseInt(req.params.goalId);
-    if (isNaN(goalId)) {
-      return res.status(400).json({ message: 'Invalid goal ID' });
-    }
+    const owned = await loadOwnedGoalInPlan(req, res);
+    if (!owned) return;
 
-    const notes = await storage.getGoalProgressNotes(goalId);
+    const notes = await storage.getGoalProgressNotes(owned.goal.id);
     res.json(notes);
   } catch (error) {
     logger.error('Error fetching goal progress notes', { error: error instanceof Error ? error.message : String(error) });
@@ -242,15 +305,9 @@ router.get('/treatment-plans/:id/goals/:goalId/progress', isAuthenticated, async
 // GET /api/treatment-plans/:id/progress-summary - Aggregate progress across all goals
 router.get('/treatment-plans/:id/progress-summary', isAuthenticated, async (req: any, res) => {
   try {
-    const planId = parseInt(req.params.id);
-    if (isNaN(planId)) {
-      return res.status(400).json({ message: 'Invalid plan ID' });
-    }
-
-    const plan = await storage.getTreatmentPlan(planId);
-    if (!plan) {
-      return res.status(404).json({ message: 'Treatment plan not found' });
-    }
+    const plan = await loadOwnedPlan(req, res);
+    if (!plan) return;
+    const planId = plan.id;
 
     const goals = await storage.getTreatmentGoals(planId);
 
@@ -299,12 +356,10 @@ router.get('/treatment-plans/:id/progress-summary', isAuthenticated, async (req:
 // GET /api/treatment-plans/:id/goals/:goalId/soap-progress - Get SOAP-linked progress entries with note details
 router.get('/treatment-plans/:id/goals/:goalId/soap-progress', isAuthenticated, async (req: any, res) => {
   try {
-    const goalId = parseInt(req.params.goalId);
-    if (isNaN(goalId)) {
-      return res.status(400).json({ message: 'Invalid goal ID' });
-    }
+    const owned = await loadOwnedGoalInPlan(req, res);
+    if (!owned) return;
 
-    const entries = await storage.getSoapNoteGoalProgressByGoalWithDetails(goalId);
+    const entries = await storage.getSoapNoteGoalProgressByGoalWithDetails(owned.goal.id);
     res.json(entries);
   } catch (error) {
     logger.error('Error fetching SOAP-linked goal progress', { error: error instanceof Error ? error.message : String(error) });
@@ -317,25 +372,36 @@ router.get('/treatment-plans/:id/goals/:goalId/soap-progress', isAuthenticated, 
 // POST /api/soap-notes/:id/goal-progress - Link goal progress to a SOAP note
 router.post('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, res) => {
   try {
-    const soapNoteId = parseInt(req.params.id);
-    if (isNaN(soapNoteId)) {
-      return res.status(400).json({ message: 'Invalid SOAP note ID' });
-    }
-
     const { goalProgressEntries } = req.body;
     if (!Array.isArray(goalProgressEntries) || goalProgressEntries.length === 0) {
       return res.status(400).json({ message: 'goalProgressEntries array is required' });
     }
 
-    const results = [];
+    const owned = await loadOwnedSoapNoteSession(req, res);
+    if (!owned) return;
+    const { soapNoteId, session } = owned;
+
+    // Every goal must belong to the note's own practice and patient. All
+    // entries are checked before anything is written (linking also updates
+    // the goal's progress percentage), so a refused request changes nothing.
+    const entries: Array<{ goalId: number; progressNote: any; progressPercentage: any }> = [];
     for (const entry of goalProgressEntries) {
-      if (!entry.goalId) continue;
-      const progress = await storage.createSoapNoteGoalProgress({
-        soapNoteId,
-        goalId: entry.goalId,
+      if (!entry?.goalId) continue;
+      const goalId = parseRefId(entry.goalId);
+      const goal = goalId === null ? undefined : await storage.getTreatmentGoal(goalId);
+      if (!goal || goal.practiceId !== session.practiceId || goal.patientId !== session.patientId) {
+        return res.status(404).json({ message: 'Goal not found' });
+      }
+      entries.push({
+        goalId: goal.id,
         progressNote: entry.progressNote || null,
         progressPercentage: entry.progressPercentage != null ? entry.progressPercentage : null,
       });
+    }
+
+    const results = [];
+    for (const entry of entries) {
+      const progress = await storage.createSoapNoteGoalProgress({ soapNoteId, ...entry });
       results.push(progress);
     }
 
@@ -349,12 +415,10 @@ router.post('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, r
 // GET /api/soap-notes/:id/goal-progress - Get goal progress linked to a SOAP note
 router.get('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, res) => {
   try {
-    const soapNoteId = parseInt(req.params.id);
-    if (isNaN(soapNoteId)) {
-      return res.status(400).json({ message: 'Invalid SOAP note ID' });
-    }
+    const owned = await loadOwnedSoapNoteSession(req, res);
+    if (!owned) return;
 
-    const entries = await storage.getSoapNoteGoalProgressBySoapNote(soapNoteId);
+    const entries = await storage.getSoapNoteGoalProgressBySoapNote(owned.soapNoteId);
     res.json(entries);
   } catch (error) {
     logger.error('Error fetching SOAP note goal progress', { error: error instanceof Error ? error.message : String(error) });

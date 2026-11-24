@@ -40,6 +40,21 @@
  * `stripImmutable` call (it already strips `practiceId`/`patientId`); what
  * this patch adds is the ownership check that must run *before* that update
  * is allowed to happen at all.
+ *
+ * Linked records (follow-up): `stripImmutable` does not cover the other
+ * references a body can carry (a goal's plan, an objective's goal, an
+ * intervention's plan/goal, an assessment's template/session/plan, a
+ * schedule's template, a progress note's session). Relationships fixed at
+ * creation are discarded from update bodies; ones that may change are
+ * accepted only when the new target belongs to the record's own practice
+ * and patient (see utils/clinicalOwnership.ts), and answer the same 404 a
+ * nonexistent target would.
+ *
+ * Registration order: routes/treatment-plans.ts is mounted at /api BEFORE
+ * this router (server/routes.ts), so for the paths both files define --
+ * GET /treatment-plans/:id and GET/POST /treatment-plans/:id/goals -- the
+ * handler in treatment-plans.ts is the one that serves the request. The
+ * copies here are kept (and stay ownership-checked) rather than removed.
  */
 
 import { Router } from 'express';
@@ -50,6 +65,15 @@ import { treatmentInterventions, treatmentPlans } from '@shared/schema';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { assertPhiAiAllowed } from '../utils/phiAiGuard';
+import {
+  goalBelongsToPlan,
+  hasRef,
+  isOwnedByCaller,
+  isTemplateUsableByPractice,
+  parseRefId,
+  sessionBelongsTo,
+  treatmentPlanBelongsTo,
+} from '../utils/clinicalOwnership';
 
 const router = Router();
 
@@ -65,32 +89,17 @@ const getAuthorizedPracticeId = (req: any): number => {
   return requestedPracticeId || userPracticeId;
 };
 
-/**
- * True when the caller may read or write a record whose owning practice is
- * `recordPracticeId`. NULL means the record has no owning practice (a
- * system-wide outcome-measure template) -- ownership cannot be established
- * against any one practice, so only a platform admin may act on it.
- * Otherwise the record's practice must equal the caller's own, unless the
- * caller is a platform admin (the one cross-practice bypass, set server-side
- * and never reachable from request data).
- */
-function isOwnedByCaller(req: any, recordPracticeId: number | null | undefined): boolean {
-  if (req.isPlatformAdmin) return true;
-  if (recordPracticeId == null) return false;
-  return recordPracticeId === req.userPracticeId;
-}
-
 // Treatment interventions have no practiceId of their own -- ownership is via
 // their treatment plan. No singular by-id getter exists in storage/clinical.ts
 // for interventions, so this is a direct, read-only, two-table join kept local
 // to this route file rather than added to the shared storage module.
-async function getInterventionOwnerPracticeId(id: number): Promise<number | null> {
+async function getInterventionOwner(id: number): Promise<{ practiceId: number; treatmentPlanId: number } | null> {
   const [row] = await db
-    .select({ practiceId: treatmentPlans.practiceId })
+    .select({ practiceId: treatmentPlans.practiceId, treatmentPlanId: treatmentInterventions.treatmentPlanId })
     .from(treatmentInterventions)
     .innerJoin(treatmentPlans, eq(treatmentInterventions.treatmentPlanId, treatmentPlans.id))
     .where(eq(treatmentInterventions.id, id));
-  return row?.practiceId ?? null;
+  return row ?? null;
 }
 
 // ==================== TREATMENT PLANS ====================
@@ -150,7 +159,6 @@ router.get('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
 
 router.post('/treatment-plans', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
     const patientId = parseInt(req.body?.patientId, 10);
     if (isNaN(patientId)) {
       return res.status(400).json({ message: 'patientId is required' });
@@ -159,7 +167,9 @@ router.post('/treatment-plans', isAuthenticated, async (req: any, res) => {
     if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
       return res.status(404).json({ message: 'Patient not found' });
     }
-    const plan = await storage.createTreatmentPlan({ ...req.body, patientId, practiceId });
+    // The plan's practice is the verified patient's practice, so a plan can
+    // never sit in one practice while pointing at another practice's patient.
+    const plan = await storage.createTreatmentPlan({ ...req.body, patientId, practiceId: patient.practiceId });
     res.status(201).json(plan);
   } catch (error) {
     logger.error('Error creating treatment plan', { error: error instanceof Error ? error.message : String(error) });
@@ -276,7 +286,9 @@ router.patch('/goals/:id', isAuthenticated, async (req: any, res) => {
     if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
       return res.status(404).json({ message: 'Goal not found' });
     }
-    const updates = { ...req.body };
+    // A goal's plan is fixed at creation; a body-supplied treatmentPlanId is
+    // discarded, like the practiceId/patientId the storage layer already strips.
+    const { treatmentPlanId: _ignoredPlanId, ...updates } = req.body ?? {};
     if (updates.status === 'achieved' && !updates.achievedAt) updates.achievedAt = new Date();
     const goal = await storage.updateTreatmentGoal(id, updates);
     res.json(goal);
@@ -341,7 +353,8 @@ router.patch('/objectives/:id', isAuthenticated, async (req: any, res) => {
     if (!goal || !isOwnedByCaller(req, goal.practiceId)) {
       return res.status(404).json({ message: 'Objective not found' });
     }
-    const updates = { ...req.body };
+    // An objective's goal and plan are fixed at creation; discard both.
+    const { goalId: _ignoredGoalId, treatmentPlanId: _ignoredPlanId, ...updates } = req.body ?? {};
     if (updates.status === 'achieved' && !updates.achievedAt) updates.achievedAt = new Date();
     const updated = await storage.updateTreatmentObjective(id, updates);
     res.json(updated);
@@ -392,6 +405,10 @@ router.post('/treatment-plans/:planId/interventions', isAuthenticated, async (re
     if (!plan || !isOwnedByCaller(req, plan.practiceId)) {
       return res.status(404).json({ message: 'Treatment plan not found' });
     }
+    // The optional goal link must point at a goal of this same plan.
+    if (hasRef(req.body?.goalId) && !(await goalBelongsToPlan(req.body.goalId, planId))) {
+      return res.status(404).json({ message: 'Goal not found' });
+    }
     const intervention = await storage.createTreatmentIntervention({ ...req.body, treatmentPlanId: planId });
     res.status(201).json(intervention);
   } catch (error) {
@@ -403,11 +420,17 @@ router.post('/treatment-plans/:planId/interventions', isAuthenticated, async (re
 router.patch('/interventions/:id', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const ownerPracticeId = await getInterventionOwnerPracticeId(id);
-    if (ownerPracticeId === null || !isOwnedByCaller(req, ownerPracticeId)) {
+    const owner = await getInterventionOwner(id);
+    if (!owner || !isOwnedByCaller(req, owner.practiceId)) {
       return res.status(404).json({ message: 'Intervention not found' });
     }
-    const intervention = await storage.updateTreatmentIntervention(id, req.body);
+    // The plan is fixed at creation (discarded); the optional goal link may
+    // change, but only to a goal of the intervention's own plan.
+    const { treatmentPlanId: _ignoredPlanId, ...updates } = req.body ?? {};
+    if (hasRef(updates.goalId) && !(await goalBelongsToPlan(updates.goalId, owner.treatmentPlanId))) {
+      return res.status(404).json({ message: 'Goal not found' });
+    }
+    const intervention = await storage.updateTreatmentIntervention(id, updates);
     res.json(intervention);
   } catch (error) {
     logger.error('Error updating intervention', { error: error instanceof Error ? error.message : String(error) });
@@ -418,8 +441,8 @@ router.patch('/interventions/:id', isAuthenticated, async (req: any, res) => {
 router.delete('/interventions/:id', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const ownerPracticeId = await getInterventionOwnerPracticeId(id);
-    if (ownerPracticeId === null || !isOwnedByCaller(req, ownerPracticeId)) {
+    const owner = await getInterventionOwner(id);
+    if (!owner || !isOwnedByCaller(req, owner.practiceId)) {
       return res.status(404).json({ message: 'Intervention not found' });
     }
     await storage.deleteTreatmentIntervention(id);
@@ -453,6 +476,10 @@ router.post('/goals/:goalId/progress', isAuthenticated, async (req: any, res) =>
     const goal = await storage.getTreatmentGoal(goalId);
     if (!goal || !isOwnedByCaller(req, goal.practiceId)) {
       return res.status(404).json({ message: 'Goal not found' });
+    }
+    // An attached session must be this goal's own patient's session.
+    if (hasRef(req.body?.sessionId) && !(await sessionBelongsTo(req.body.sessionId, goal.practiceId, goal.patientId))) {
+      return res.status(404).json({ message: 'Session not found' });
     }
     const note = await storage.createGoalProgressNote({ ...req.body, goalId, therapistId: req.user?.id });
     res.status(201).json(note);
@@ -592,8 +619,14 @@ router.get('/outcome-measures/assessments/:id', isAuthenticated, async (req: any
     if (!assessment || !isOwnedByCaller(req, assessment.practiceId)) {
       return res.status(404).json({ message: 'Assessment not found' });
     }
+    // Return the joined template only when it is one this assessment's
+    // practice may use (system-wide or its own); a stored templateId is not
+    // by itself proof the template may be shown.
     const template = await storage.getOutcomeMeasureTemplate(assessment.templateId);
-    res.json({ assessment, template });
+    res.json({
+      assessment,
+      template: isTemplateUsableByPractice(template, assessment.practiceId) ? template : null,
+    });
   } catch (error) {
     logger.error('Error fetching assessment', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to fetch assessment' });
@@ -602,20 +635,26 @@ router.get('/outcome-measures/assessments/:id', isAuthenticated, async (req: any
 
 router.post('/outcome-measures/assessments', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    // practiceId is destructured out and never used -- it, and every other
-    // field, is taken only from the verified patient/template/practiceId
-    // below, never from the client.
+    // The body's practiceId is destructured out and never used.
     const { templateId, patientId, responses, practiceId: _bodyPracticeId, ...rest } = req.body;
 
     const patient = await storage.getPatient(patientId);
     if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
       return res.status(404).json({ message: 'Patient not found' });
     }
+    // The assessment belongs to the verified patient's practice; every other
+    // reference below is checked against that practice and patient.
+    const practiceId: number = patient.practiceId;
 
     const template = await storage.getOutcomeMeasureTemplate(templateId);
-    if (!template || (template.practiceId != null && !isOwnedByCaller(req, template.practiceId))) {
+    if (!template || !isTemplateUsableByPractice(template, practiceId)) {
       return res.status(404).json({ message: 'Template not found' });
+    }
+    if (hasRef(rest.sessionId) && !(await sessionBelongsTo(rest.sessionId, practiceId, patient.id))) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
+    if (hasRef(rest.treatmentPlanId) && !(await treatmentPlanBelongsTo(rest.treatmentPlanId, practiceId, patient.id))) {
+      return res.status(404).json({ message: 'Treatment plan not found' });
     }
 
     let totalScore = 0;
@@ -638,7 +677,7 @@ router.post('/outcome-measures/assessments', isAuthenticated, async (req: any, r
     }
 
     const assessment = await storage.createPatientAssessment({
-      templateId, patientId, responses, totalScore, severity, interpretation,
+      templateId, patientId: patient.id, responses, totalScore, severity, interpretation,
       status: 'completed', completedAt: new Date(), ...rest, practiceId,
     });
 
@@ -656,7 +695,20 @@ router.patch('/outcome-measures/assessments/:id', isAuthenticated, async (req: a
     if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
       return res.status(404).json({ message: 'Assessment not found' });
     }
-    const assessment = await storage.updatePatientAssessment(id, req.body);
+    // The template an assessment was scored against is fixed (discarded).
+    // The optional session / plan links may change, but only to this same
+    // patient's own session or plan.
+    const { templateId: _ignoredTemplateId, ...updates } = req.body ?? {};
+    if (hasRef(updates.sessionId) && !(await sessionBelongsTo(updates.sessionId, existing.practiceId, existing.patientId))) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
+    if (
+      hasRef(updates.treatmentPlanId) &&
+      !(await treatmentPlanBelongsTo(updates.treatmentPlanId, existing.practiceId, existing.patientId))
+    ) {
+      return res.status(404).json({ message: 'Treatment plan not found' });
+    }
+    const assessment = await storage.updatePatientAssessment(id, updates);
     res.json(assessment);
   } catch (error) {
     logger.error('Error updating assessment', { error: error instanceof Error ? error.message : String(error) });
@@ -668,15 +720,16 @@ router.patch('/outcome-measures/assessments/:id', isAuthenticated, async (req: a
 
 router.post('/assessment-schedules', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
     const { frequency, dayOfWeek, dayOfMonth, patientId, templateId, practiceId: _bodyPracticeId, ...rest } = req.body;
 
     const patient = await storage.getPatient(patientId);
     if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
       return res.status(404).json({ message: 'Patient not found' });
     }
+    // The schedule belongs to the verified patient's practice.
+    const practiceId: number = patient.practiceId;
     const template = await storage.getOutcomeMeasureTemplate(templateId);
-    if (!template || (template.practiceId != null && !isOwnedByCaller(req, template.practiceId))) {
+    if (!template || !isTemplateUsableByPractice(template, practiceId)) {
       return res.status(404).json({ message: 'Template not found' });
     }
 
@@ -697,7 +750,7 @@ router.post('/assessment-schedules', isAuthenticated, async (req: any, res) => {
     }
 
     const schedule = await storage.createAssessmentSchedule({
-      frequency, dayOfWeek, dayOfMonth, nextDueAt, patientId, templateId, ...rest, practiceId,
+      frequency, dayOfWeek, dayOfMonth, nextDueAt, patientId: patient.id, templateId, ...rest, practiceId,
     });
     res.status(201).json(schedule);
   } catch (error) {
@@ -712,6 +765,15 @@ router.patch('/assessment-schedules/:id', isAuthenticated, async (req: any, res)
     const existing = await storage.getAssessmentSchedule(id);
     if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
       return res.status(404).json({ message: 'Schedule not found' });
+    }
+    // A schedule may be pointed at a different template, but only one its
+    // own practice may use (system-wide or its own).
+    if (hasRef(req.body?.templateId)) {
+      const templateId = parseRefId(req.body.templateId);
+      const template = templateId === null ? undefined : await storage.getOutcomeMeasureTemplate(templateId);
+      if (!isTemplateUsableByPractice(template, existing.practiceId)) {
+        return res.status(404).json({ message: 'Template not found' });
+      }
     }
     const schedule = await storage.updateAssessmentSchedule(id, req.body);
     res.json(schedule);
