@@ -290,6 +290,7 @@ export const storage = {
   getSoapDraftForTherapistPatient: clinicalFns.getSoapDraftForTherapistPatient,
   upsertSoapDraft: clinicalFns.upsertSoapDraft,
   deleteSoapDraft: clinicalFns.deleteSoapDraft,
+  getSoapNoteSigningState: clinicalFns.getSoapNoteSigningState,
   signSoapNote: clinicalFns.signSoapNote,
   updateSoapNoteCosignStatus: clinicalFns.updateSoapNoteCosignStatus,
   getPendingCosignNotes: clinicalFns.getPendingCosignNotes,

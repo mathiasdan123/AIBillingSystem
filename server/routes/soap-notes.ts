@@ -18,6 +18,7 @@ import { reviewBillingCodeAccuracy, getInsuranceBillingRules } from '../services
 import { parsePagination, paginatedResponse } from '../utils/pagination';
 import logger from '../services/logger';
 import { hasRef, isOwnedByCaller, parseRefId } from '../utils/clinicalOwnership';
+import { checkSoapNoteSigning, type SoapNoteSigningCheck } from '../utils/soapNoteSigning';
 
 const router = Router();
 
@@ -384,26 +385,49 @@ router.post('/', isAuthenticated, async (req: any, res) => {
 
 // ==================== SOAP NOTE SIGNATURES ====================
 
+/**
+ * The answer for every signing outcome other than a new signature, so the
+ * same outcome reads the same whether it was found before the attempt or
+ * reported by the write (a request that lost a race).
+ *  - missing / foreign: the one not-found answer, as before;
+ *  - already signed: 200 with alreadySigned -- nothing was written, and the
+ *    response names the existing signer and time rather than claiming a new
+ *    signature;
+ *  - recorded author is someone else: 403.
+ */
+const respondSigningRefusal = (res: Response, check: Exclude<SoapNoteSigningCheck, { outcome: 'signable' }>) => {
+  switch (check.outcome) {
+    case 'already_signed':
+      return res.json({
+        message: "SOAP note is already signed",
+        alreadySigned: true,
+        signedAt: check.signedAt,
+        signedBy: check.signedBy,
+      });
+    case 'not_author':
+      return res.status(403).json({ message: "Only the therapist recorded as this note's author can sign it" });
+    default:
+      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
+  }
+};
+
 // Sign a SOAP note
 router.post('/:id/sign', isAuthenticated, async (req: any, res) => {
   try {
     // The note must exist and belong to the caller's practice -- through its
     // session, whose patient must be a patient of that same practice --
-    // before anything about it is read or changed. A note of another
+    // before anything about it is reported or changed. A note of another
     // practice, a missing one and a malformed id all get the same answer.
+    // Then: a signed note is never signed again, and a note with a recorded
+    // author is signed only by that author (see utils/soapNoteSigning.ts).
     const noteId = parseRefId(req.params.id);
     if (noteId === null) return res.status(404).json(SOAP_NOTE_NOT_FOUND);
-    const ownership = await storage.getSoapNoteOwnership(noteId);
-    if (
-      !ownership ||
-      !req.userPracticeId ||
-      ownership.sessionPracticeId !== req.userPracticeId ||
-      ownership.patientPracticeId !== ownership.sessionPracticeId
-    ) {
-      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
-    }
 
     const therapistId = req.user?.claims?.sub;
+    const practiceId = req.userPracticeId;
+
+    const check = checkSoapNoteSigning(await storage.getSoapNoteSigningState(noteId), practiceId, therapistId);
+    if (check.outcome !== 'signable') return respondSigningRefusal(res, check);
 
     const therapist = await storage.getUser(therapistId);
     if (!therapist) {
@@ -418,7 +442,10 @@ router.post('/:id/sign', isAuthenticated, async (req: any, res) => {
 
     const ipAddress = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
 
-    const updatedNote = await storage.signSoapNote(noteId, {
+    // The write re-applies every rule above as a condition of the UPDATE, so
+    // a second request arriving between the check and here cannot overwrite
+    // anything; it is told what actually happened instead.
+    const result = await storage.signSoapNote(noteId, practiceId, {
       therapistId,
       therapistSignature: therapist.digitalSignature,
       therapistSignedAt: new Date(),
@@ -427,14 +454,15 @@ router.post('/:id/sign', isAuthenticated, async (req: any, res) => {
       signatureIpAddress: typeof ipAddress === 'string' ? ipAddress : ipAddress[0]
     });
 
-    if (!updatedNote) {
-      return res.status(404).json(SOAP_NOTE_NOT_FOUND);
+    if (result.outcome === 'conflict') {
+      return res.status(409).json({ message: "The note could not be signed. Please try again." });
     }
+    if (result.outcome !== 'signed') return respondSigningRefusal(res, result);
 
     res.json({
       message: "SOAP note signed successfully",
-      signedAt: updatedNote.therapistSignedAt,
-      signedBy: updatedNote.therapistSignedName
+      signedAt: result.note.therapistSignedAt,
+      signedBy: result.note.therapistSignedName
     });
   } catch (error) {
     logger.error("Error signing SOAP note", { error: error instanceof Error ? error.message : String(error) });

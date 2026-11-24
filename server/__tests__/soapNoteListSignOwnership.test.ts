@@ -31,7 +31,7 @@ import * as path from 'path';
 
 const { mockStorage } = vi.hoisted(() => {
   const names = [
-    'getSoapNotesForPractice', 'countSoapNotesForPractice', 'getSoapNoteOwnership',
+    'getSoapNotesForPractice', 'countSoapNotesForPractice', 'getSoapNoteOwnership', 'getSoapNoteSigningState',
     'getAllSoapNotes', 'countAllSoapNotes', 'getSoapNote', 'getUser', 'signSoapNote',
   ];
   const mockStorage: Record<string, any> = {};
@@ -102,6 +102,11 @@ beforeEach(() => {
   mockStorage.getSoapNotesForPractice.mockImplementation(async (practiceId: number) => noteIds(practiceId));
   mockStorage.countSoapNotesForPractice.mockImplementation(async (practiceId: number) => noteIds(practiceId).length);
   mockStorage.getSoapNoteOwnership.mockImplementation(async (id: number) => notes[id]);
+  // The sign route reads the note's signing state (whose it is, its author,
+  // whether it is signed). These fixtures are unsigned notes with no author.
+  mockStorage.getSoapNoteSigningState.mockImplementation(async (id: number) =>
+    notes[id] ? { ...notes[id], therapistId: null, therapistSignedAt: null, therapistSignedName: null } : undefined,
+  );
   // Only the unpatched handler reads the unscoped list; kept answerable so a
   // run against it fails on the missing practice scope, not on the mock.
   mockStorage.getAllSoapNotes.mockImplementation(async () => Object.keys(notes).map((id) => ({ id: Number(id), subjective: 'synthetic' })));
@@ -109,7 +114,10 @@ beforeEach(() => {
   mockStorage.getUser.mockImplementation(async (id: string) => ({
     id, firstName: 'Syn', lastName: 'Therapist', credentials: 'OTR/L', digitalSignature: 'data:synthetic-signature',
   }));
-  mockStorage.signSoapNote.mockImplementation(async (id: number, sig: any) => ({ id, ...sig }));
+  mockStorage.signSoapNote.mockImplementation(async (id: number, _practiceId: number, sig: any) => ({
+    outcome: 'signed',
+    note: { id, ...sig },
+  }));
   app = buildApp();
 });
 
@@ -269,7 +277,7 @@ describe('POST /api/soap-notes/:id/sign', () => {
       expect(res.status, `id ${id}`).toBe(404);
       expect(res.body).toEqual(NOT_FOUND);
     }
-    expect(mockStorage.getSoapNoteOwnership).not.toHaveBeenCalled();
+    expect(mockStorage.getSoapNoteSigningState).not.toHaveBeenCalled();
     expectNothingSigned();
   });
 
@@ -315,8 +323,10 @@ describe('POST /api/soap-notes/:id/sign', () => {
 
     expect(mockStorage.getUser.mock.calls).toEqual([[ME]]);
     expect(mockStorage.signSoapNote).toHaveBeenCalledTimes(1);
-    const [id, signature] = mockStorage.signSoapNote.mock.calls[0];
+    const [id, practiceId, signature] = mockStorage.signSoapNote.mock.calls[0];
     expect(id).toBe(61);
+    // The write is asked for this note in the caller's own practice.
+    expect(practiceId).toBe(MINE);
     expect(signature).toMatchObject({
       therapistId: ME,
       therapistSignature: 'data:synthetic-signature',

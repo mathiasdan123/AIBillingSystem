@@ -28,6 +28,7 @@ import { db } from '../db';
 import { decryptField } from '../services/phiEncryptionService';
 import { getRedisClient, isRedisConfigured } from '../services/redisClient';
 import { zonedInstant, zonedDateString, getBusinessTimeZone } from '../utils/timezone';
+import { checkSoapNoteSigning, type SoapNoteSigningCheck } from '../utils/soapNoteSigning';
 import {
   claims,
   patients,
@@ -4143,21 +4144,34 @@ async function executeToolForPractice(
           // signing without an authenticated identity is meaningless.
           return JSON.stringify({ error: 'Cannot sign a SOAP note without an authenticated therapist.' });
         }
-        const note = await storage.getSoapNote(noteId);
-        if (!note) return JSON.stringify({ error: `SOAP note ${noteId} not found.` });
-        const session = await storage.getTreatmentSession((note as any).sessionId);
-        if (!session || session.practiceId !== practiceId) {
-          return JSON.stringify({ error: 'SOAP note is not in this practice.' });
-        }
-        if ((note as any).therapistSignedAt) {
-          return JSON.stringify({
-            success: true,
-            alreadySigned: true,
-            signedAt: (note as any).therapistSignedAt,
-            signedBy: (note as any).therapistSignedName,
-            message: `SOAP note ${noteId} was already signed by ${(note as any).therapistSignedName} on ${(note as any).therapistSignedAt}.`,
-          });
-        }
+        // One decision for every signing path (utils/soapNoteSigning.ts): a
+        // signed note is never signed again, and a note with a recorded
+        // author is signed only by that author. `refusal` words each outcome
+        // the same whether it was found before the attempt or reported by
+        // the write itself (a request that lost a race).
+        const refusal = (check: Exclude<SoapNoteSigningCheck, { outcome: 'signable' }> | { outcome: 'conflict' }) => {
+          switch (check.outcome) {
+            case 'missing':
+              return JSON.stringify({ error: `SOAP note ${noteId} not found.` });
+            case 'foreign':
+              return JSON.stringify({ error: 'SOAP note is not in this practice.' });
+            case 'already_signed':
+              return JSON.stringify({
+                success: true,
+                alreadySigned: true,
+                signedAt: check.signedAt,
+                signedBy: check.signedBy,
+                message: `SOAP note ${noteId} was already signed by ${check.signedBy} on ${check.signedAt}.`,
+              });
+            case 'not_author':
+              return JSON.stringify({ error: "Only the therapist recorded as this note's author can sign it." });
+            default:
+              return JSON.stringify({ error: 'The note could not be signed — please retry.' });
+          }
+        };
+        const check = checkSoapNoteSigning(await storage.getSoapNoteSigningState(noteId), practiceId, userId);
+        if (check.outcome !== 'signable') return refusal(check);
+
         const therapist: any = await storage.getUser(userId);
         if (!therapist) return JSON.stringify({ error: 'Therapist account not found.' });
         if (!therapist.digitalSignature) {
@@ -4165,7 +4179,7 @@ async function executeToolForPractice(
             error: 'No digital signature on file. Go to Settings → Therapist Profile and upload your signature before signing notes.',
           });
         }
-        const updated = await storage.signSoapNote(noteId, {
+        const result = await storage.signSoapNote(noteId, practiceId, {
           therapistId: userId,
           therapistSignature: therapist.digitalSignature,
           therapistSignedAt: new Date(),
@@ -4175,7 +4189,8 @@ async function executeToolForPractice(
           // from web-UI signing (which records the request IP).
           signatureIpAddress: 'blanche',
         });
-        if (!updated) return JSON.stringify({ error: 'SOAP note disappeared during signing — please retry.' });
+        if (result.outcome !== 'signed') return refusal(result);
+        const updated = result.note;
         return JSON.stringify({
           success: true,
           note: {
