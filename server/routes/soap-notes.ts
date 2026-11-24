@@ -17,8 +17,30 @@ import { isAuthenticated } from '../replitAuth';
 import { reviewBillingCodeAccuracy, getInsuranceBillingRules } from '../services/aiBillingAccuracyReview';
 import { parsePagination, paginatedResponse } from '../utils/pagination';
 import logger from '../services/logger';
+import { hasRef, isOwnedByCaller, parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
+
+/**
+ * The only request-body fields a new SOAP note is built from: the clinical
+ * content and how it was captured. Everything else is decided by the server.
+ *  - sessionId comes from the session the caller was authorized for;
+ *  - id and the audit timestamps are the database's;
+ *  - the author (therapistId), the signature fields and the co-sign state
+ *    are never taken from the request -- signing and co-signing have their
+ *    own routes, which record the authenticated user.
+ */
+const SOAP_NOTE_CREATE_FIELDS = [
+  'subjective', 'objective', 'assessment', 'plan',
+  'location', 'sessionType', 'interventions', 'progressNotes', 'homeProgram',
+  'aiSuggestedCptCodes', 'originalCptCode', 'optimizedCptCode', 'cptOptimizationReason',
+  'dataSource',
+] as const;
+
+// One answer for a session that does not exist, belongs to another practice,
+// or does not line up with its own patient, so the response never shows
+// which of those it was.
+const SESSION_NOT_FOUND = { message: 'Session not found' };
 
 // Helper to generate cryptographically secure claim numbers
 const generateSecureClaimNumber = (prefix: string = 'CLM'): string => {
@@ -133,18 +155,49 @@ router.get('/recent', isAuthenticated, async (req: any, res) => {
 // Create SOAP note with AI-assisted billing
 router.post('/', isAuthenticated, async (req: any, res) => {
   try {
-    // HIPAA: Verify patient consent before creating PHI record
-    if (req.body.patientId) {
-      const consentStatus = await verifyPatientConsent(req.body.patientId, 'soap_note_creation');
-      if (consentStatus.verificationError) {
-        return res.status(503).json({
-          message: 'Unable to verify patient consent. Please try again or contact support.',
-          code: 'CONSENT_VERIFICATION_FAILED'
-        });
-      }
+    const body = req.body ?? {};
+
+    // The note is filed against a session, so the session is what gets
+    // authorized: it must exist and belong to the caller's practice, and its
+    // patient must be a patient of that same practice. Nothing is read from
+    // or written for a session that fails this.
+    const sessionId = parseRefId(body.sessionId);
+    if (sessionId === null) {
+      return res.status(400).json({ message: 'A valid sessionId is required' });
+    }
+    const session = await storage.getTreatmentSession(sessionId);
+    if (!session || !isOwnedByCaller(req, session.practiceId)) {
+      return res.status(404).json(SESSION_NOT_FOUND);
+    }
+    const patient = await storage.getPatient(session.patientId);
+    if (!patient || patient.practiceId !== session.practiceId) {
+      return res.status(404).json(SESSION_NOT_FOUND);
     }
 
-    const soapNote = await storage.createSoapNote(req.body);
+    // The patient is the session's patient. A patientId in the body is only
+    // accepted when it names that same patient; it cannot point the note (or
+    // the consent check below) at anyone else. Any mismatch gets this one
+    // answer whether or not the supplied id exists.
+    if (hasRef(body.patientId) && parseRefId(body.patientId) !== session.patientId) {
+      return res.status(400).json({ message: 'patientId does not match the session' });
+    }
+
+    // HIPAA: Verify patient consent before creating PHI record -- always, and
+    // always for the session's own patient (it used to run only when the
+    // body carried a patientId, against whatever id that was).
+    const consentStatus = await verifyPatientConsent(session.patientId, 'soap_note_creation');
+    if (consentStatus.verificationError) {
+      return res.status(503).json({
+        message: 'Unable to verify patient consent. Please try again or contact support.',
+        code: 'CONSENT_VERIFICATION_FAILED'
+      });
+    }
+
+    const noteFields: Record<string, unknown> = {};
+    for (const field of SOAP_NOTE_CREATE_FIELDS) {
+      if (body[field] !== undefined) noteFields[field] = body[field];
+    }
+    const soapNote = await storage.createSoapNote({ ...noteFields, sessionId: session.id } as any);
 
     // Per-exercise progress (opt-in): log the Level of Assist for any activity
     // the therapist filled it in for. Non-blocking — a note must save even if
@@ -175,9 +228,8 @@ router.post('/', isAuthenticated, async (req: any, res) => {
     let billingOptimization = null;
     if (soapNote.sessionId) {
       try {
-        const sessions = await storage.getAllSessions();
-        const session = sessions.find((s: any) => s.id === soapNote.sessionId);
-
+        // `session` is the one authorized above (it used to be looked up
+        // again here by scanning every practice's sessions).
         if (session && session.practiceId) {
           const existingClaims = await storage.getClaims(session.practiceId);
           const existingClaim = existingClaims.find((c: any) => c.sessionId === session.id);

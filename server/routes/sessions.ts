@@ -19,6 +19,7 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
+import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
 
@@ -383,23 +384,37 @@ router.get('/sessions', isAuthenticated, async (req: any, res) => {
 
 router.post('/sessions', isAuthenticated, async (req: any, res) => {
   try {
-    if (req.body.therapistId) {
-      const existingUser = await storage.getUser(req.body.therapistId);
-      if (!existingUser) {
-        await storage.upsertUser({
-          id: req.body.therapistId,
-          email: `${req.body.therapistId}@placeholder.local`,
-          firstName: 'Therapist', lastName: 'User',
-        });
-      }
-    }
     // Tenant safety: bind the session to the caller's own practice rather
     // than trusting a client-supplied practiceId (soap-notes.tsx still posts
     // a hardcoded 1). Sessions feed billing, so a misfiled one corrupts
     // another practice's revenue data.
+    const practiceId = getAuthorizedPracticeId(req);
+
+    // The patient must be a patient of that practice. A patient of another
+    // practice gets the same answer as an id that does not exist.
+    const patientId = parseRefId(req.body?.patientId);
+    if (patientId === null) {
+      return res.status(400).json({ message: 'A valid patientId is required' });
+    }
+    const patient = await storage.getPatient(patientId);
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+
+    // The treating therapist recorded on the session is the authenticated
+    // user. A therapistId in the body is not trusted: it used to be stored
+    // as sent, and an id that matched no user had a placeholder user row
+    // created for it.
+    const therapistId = req.user?.claims?.sub;
+    if (!therapistId) {
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+
     const session = await storage.createSession({
       ...req.body,
-      practiceId: getAuthorizedPracticeId(req),
+      practiceId,
+      patientId,
+      therapistId,
     });
     res.json(session);
   } catch (error) {
@@ -518,13 +533,23 @@ router.post('/superbills', isAuthenticated, async (req: any, res) => {
 
 router.post('/sessions/:id/generate-claim', isAuthenticated, async (req: any, res) => {
   try {
-    const sessionId = parseInt(req.params.id);
-    const { insuranceId } = req.body;
+    const { insuranceId } = req.body ?? {};
     const practiceId = getAuthorizedPracticeId(req);
 
-    const sessions = await storage.getAllSessions();
-    const session = sessions.find((s: any) => s.id === sessionId);
-    if (!session) return res.status(404).json({ message: 'Session not found' });
+    // The session must exist and belong to the caller's practice, and its
+    // patient must be a patient of that same practice, before anything is
+    // read for it, written for it, or returned about it. All three failures
+    // get the same answer as an id that does not exist.
+    const sessionId = parseRefId(req.params.id);
+    if (sessionId === null) return res.status(404).json({ message: 'Session not found' });
+    const session = await storage.getTreatmentSession(sessionId);
+    if (!session || session.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
+    const patient = await storage.getPatient(session.patientId);
+    if (!patient || patient.practiceId !== session.practiceId) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
 
     const existingClaims = await storage.getClaims(practiceId);
     const existingClaim = existingClaims.find((c: any) => c.sessionId === sessionId);
