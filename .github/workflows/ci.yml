@@ -102,6 +102,60 @@ jobs:
           CLAIM_COHORT_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/demo_provision
         run: npm run test:claim-cohort
 
+      # Eight more database-backed suites against the same Postgres service:
+      # practice ownership checks on the clinical, treatment-plan, session and
+      # SOAP note routes, the SOAP signing rules, and SOAP save operations.
+      # Each suite needs its own EMPTY database: it generates the schema from
+      # shared/schema.ts, runs, and drops it again. Like the two suites above
+      # they self-skip without their variable, so `npm test` never needs a
+      # database -- which also means that until these steps existed they never
+      # ran in CI at all.
+      - name: Create scratch databases for the database-backed suites
+        run: |
+          node -e "
+          const { Client } = require('pg');
+          (async () => {
+            const client = new Client({ connectionString: 'postgresql://postgres:postgres@localhost:5432/postgres' });
+            await client.connect();
+            for (const name of process.argv.slice(1)) await client.query('CREATE DATABASE ' + name);
+            await client.end();
+          })().catch((error) => { console.error(error); process.exit(1); });
+          " ci_clinical ci_clinical_routing ci_soap_ownership ci_soap_list_sign ci_soap_cosign ci_soap_pending_cosign ci_soap_signing ci_soap_save
+
+      # One file at a time: the suites open their own connection pools, and
+      # together they could exceed the service's connection limit. The last
+      # command fails the step if any of the eight files, or any single test
+      # in them, was skipped -- a mistyped variable name here would otherwise
+      # turn a suite back into a silent pass. It reads each test's own status
+      # because the report's summary counts skipped tests as passed.
+      - name: Ownership and SOAP suites against real Postgres
+        env:
+          CLINICAL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_clinical
+          CLINICAL_ROUTING_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_clinical_routing
+          SOAP_OWNERSHIP_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_ownership
+          SOAP_LIST_SIGN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_list_sign
+          SOAP_COSIGN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_cosign
+          SOAP_PENDING_COSIGN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_pending_cosign
+          SOAP_SIGNING_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_signing
+          SOAP_SAVE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_soap_save
+          # Quoted: an all-digit value is a YAML integer, which arrived as "0".
+          PHI_ENCRYPTION_KEY: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+          SESSION_SECRET: ci-database-suites-session-secret-not-a-real-secret
+        run: |
+          npm run test:database-suites -- --no-file-parallelism --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/database-suites.json"
+          node -e "
+          const report = require(process.argv[1]);
+          const passedIn = (file) => file.assertionResults.filter((test) => test.status === 'passed').length;
+          const tests = report.testResults.reduce((n, file) => n + file.assertionResults.length, 0);
+          const passed = report.testResults.reduce((n, file) => n + passedIn(file), 0);
+          const files = report.testResults.filter((file) => passedIn(file) > 0).length;
+          console.log('files with passing tests: ' + files + ', tests passed: ' + passed + ', not passed: ' + (tests - passed));
+          if (files !== 8 || passed !== tests) {
+            console.error('Expected all 8 database-backed suites to run with nothing skipped.');
+            process.exit(1);
+          }
+          " "$RUNNER_TEMP/database-suites.json"
+
       # End-to-end claims flow against Stedi TEST MODE (real network, fake
       # payer). Submits a claim to the Stedi Test Payer and asserts acceptance.
       # Runs for real only when the STEDI_TEST_API_KEY secret is configured —
