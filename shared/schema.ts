@@ -13,6 +13,7 @@ import {
   integer,
   boolean,
   date,
+  uuid,
 } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
@@ -2753,6 +2754,43 @@ export const soapNoteGoalProgress = pgTable("soap_note_goal_progress", {
 export const insertSoapNoteGoalProgressSchema = createInsertSchema(soapNoteGoalProgress).omit({ id: true, createdAt: true });
 export type SoapNoteGoalProgress = typeof soapNoteGoalProgress.$inferSelect;
 export type InsertSoapNoteGoalProgress = z.infer<typeof insertSoapNoteGoalProgressSchema>;
+
+// SOAP save operations: one row per Save click on the SOAP notes page, so a
+// repeated request carrying the same client-minted operation key returns the
+// records the first one stored instead of storing a second session, note and
+// draft claim (services/soapSaveService.ts).
+//
+//  - (practice_id, operation_key) is unique: a key means something only
+//    inside the practice that used it.
+//  - session_id / soap_note_id / claim_id are plain ids with no reference on
+//    purpose, so the row outlives a deleted note or draft claim and a replay
+//    can report "the original was removed" instead of saving it again.
+//  - The row holds no clinical text. note_fingerprint and
+//    goal_link_fingerprint are keyed hashes (HMAC-SHA-256) used only to tell
+//    "same request again" from "same key, different content".
+//  - Rows are removed only with their patient or practice (cascade); there is
+//    no time-based expiry.
+export const soapSaveOperations = pgTable("soap_save_operations", {
+  id: serial("id").primaryKey(),
+  practiceId: integer("practice_id").references(() => practices.id, { onDelete: "cascade" }).notNull(),
+  patientId: integer("patient_id").references(() => patients.id, { onDelete: "cascade" }).notNull(),
+  operationKey: uuid("operation_key").notNull(),
+  createdBy: varchar("created_by").notNull(), // the user who saved; plain id, no reference
+  noteFingerprint: varchar("note_fingerprint", { length: 64 }).notNull(),
+  sessionId: integer("session_id"),
+  soapNoteId: integer("soap_note_id"),
+  claimId: integer("claim_id"),
+  hadClaim: boolean("had_claim").default(false),
+  goalLinkState: varchar("goal_link_state").default("none"), // none, written
+  goalLinkCount: integer("goal_link_count").default(0),
+  goalLinkFingerprint: varchar("goal_link_fingerprint", { length: 64 }),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  uniqueIndex("uq_soap_save_operations_practice_key").on(table.practiceId, table.operationKey),
+]);
+
+export type SoapSaveOperation = typeof soapSaveOperations.$inferSelect;
+export type InsertSoapSaveOperation = typeof soapSaveOperations.$inferInsert;
 
 // Outcome Measure Templates (standardized assessments)
 export const outcomeMeasureTemplates = pgTable("outcome_measure_templates", {

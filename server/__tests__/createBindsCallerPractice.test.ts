@@ -18,6 +18,9 @@ const { mockStorage } = vi.hoisted(() => ({
     createAppointment: vi.fn(async (data: any) => ({ id: 1, ...data })),
     getAppointmentType: vi.fn(),
     createSession: vi.fn(async (data: any) => ({ id: 2, ...data })),
+    // POST /api/sessions now requires the patient to belong to the caller's
+    // practice (7), so the patient these tests post has to exist there.
+    getPatient: vi.fn(async (id: number) => ({ id, practiceId: 7 })),
     getUser: vi.fn(async () => ({ id: 'u1', role: 'admin', practiceId: 7 })),
     upsertUser: vi.fn(),
   },

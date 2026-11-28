@@ -2,6 +2,7 @@ import {
   soapNotes,
   soapNoteDrafts,
   treatmentSessions,
+  patients,
   treatmentPlans,
   treatmentGoals,
   treatmentObjectives,
@@ -56,6 +57,11 @@ import {
 import { db } from "../db";
 import { eq, desc, and, gte, lte, isNull, inArray, sql, or } from "drizzle-orm";
 import { stripImmutable } from "../utils/sanitizeUpdate";
+import {
+  checkSoapNoteSigning,
+  type SignSoapNoteResult,
+  type SoapNoteSigningState,
+} from "../utils/soapNoteSigning";
 import {
   encryptSoapNoteRecord,
   decryptSoapNoteRecord,
@@ -180,28 +186,91 @@ export async function getSoapNoteBySession(sessionId: number): Promise<SoapNote 
   return soapNote ? decryptSoapNoteRecord(soapNote) as SoapNote : undefined;
 }
 
-export async function signSoapNote(id: number, signatureData: {
+/**
+ * What a signing decision needs to know about a note, without reading the
+ * note itself: whose it is (the practice of its session and of that
+ * session's patient), its recorded author and whether it is signed.
+ * Undefined when the note does not exist.
+ */
+export async function getSoapNoteSigningState(id: number): Promise<SoapNoteSigningState | undefined> {
+  const [row] = await db
+    .select({
+      sessionPracticeId: treatmentSessions.practiceId,
+      patientPracticeId: patients.practiceId,
+      therapistId: soapNotes.therapistId,
+      therapistSignedAt: soapNotes.therapistSignedAt,
+      therapistSignedName: soapNotes.therapistSignedName,
+    })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(eq(soapNotes.id, id));
+  return row;
+}
+
+/**
+ * Sign a note of `practiceId` as signatureData.therapistId -- once.
+ *
+ * Every rule is a condition of the single UPDATE, so it holds however many
+ * requests arrive together and whichever caller (web route, assistant tool,
+ * MCP tool) they come from:
+ *  - the note is unsigned (a signature is never overwritten);
+ *  - its recorded author is empty or is the signer (an author is never
+ *    replaced; an empty one is filled with the signer);
+ *  - it belongs to `practiceId`: its session is filed under that practice
+ *    and the session's patient is a patient of it.
+ * Only the signature fields, the (empty) author and updatedAt are written;
+ * the co-sign fields are not touched.
+ *
+ * When the UPDATE changes no row the note is read back and the reason is
+ * reported (missing / foreign / already_signed / not_author) rather than
+ * guessed. A request that lost a race to another signer therefore reports
+ * already_signed with the winner's name and time.
+ */
+export async function signSoapNote(id: number, practiceId: number, signatureData: {
   therapistId: string;
   therapistSignature: string;
   therapistSignedAt: Date;
   therapistSignedName: string;
   therapistCredentials: string;
   signatureIpAddress: string;
-}): Promise<SoapNote | undefined> {
-  const [updated] = await db
-    .update(soapNotes)
-    .set({
-      therapistId: signatureData.therapistId,
-      therapistSignature: signatureData.therapistSignature,
-      therapistSignedAt: signatureData.therapistSignedAt,
-      therapistSignedName: signatureData.therapistSignedName,
-      therapistCredentials: signatureData.therapistCredentials,
-      signatureIpAddress: signatureData.signatureIpAddress,
-      updatedAt: new Date()
-    })
-    .where(eq(soapNotes.id, id))
-    .returning();
-  return updated ? decryptSoapNoteRecord(updated) as SoapNote : undefined;
+}): Promise<SignSoapNoteResult<SoapNote>> {
+  const signerId = signatureData.therapistId;
+  const sessionsOfPractice = db
+    .select({ id: treatmentSessions.id })
+    .from(treatmentSessions)
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(practiceSoapNoteScope(practiceId));
+
+  // Second pass only if the note read back as signable after an UPDATE that
+  // wrote nothing, which no ordinary sequence of requests produces.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const [updated] = await db
+      .update(soapNotes)
+      .set({
+        therapistId: sql`COALESCE(${soapNotes.therapistId}, ${signerId})`,
+        therapistSignature: signatureData.therapistSignature,
+        therapistSignedAt: signatureData.therapistSignedAt,
+        therapistSignedName: signatureData.therapistSignedName,
+        therapistCredentials: signatureData.therapistCredentials,
+        signatureIpAddress: signatureData.signatureIpAddress,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(soapNotes.id, id),
+          isNull(soapNotes.therapistSignedAt),
+          or(isNull(soapNotes.therapistId), eq(soapNotes.therapistId, signerId)),
+          inArray(soapNotes.sessionId, sessionsOfPractice)
+        )
+      )
+      .returning();
+    if (updated) return { outcome: 'signed', note: decryptSoapNoteRecord(updated) as SoapNote };
+
+    const check = checkSoapNoteSigning(await getSoapNoteSigningState(id), practiceId, signerId);
+    if (check.outcome !== 'signable') return check;
+  }
+  return { outcome: 'conflict' };
 }
 
 export async function updateSoapNoteCosignStatus(id: number, data: {
@@ -224,7 +293,18 @@ export async function updateSoapNoteCosignStatus(id: number, data: {
   return updated ? decryptSoapNoteRecord(updated) as SoapNote : undefined;
 }
 
-export async function getPendingCosignNotes(supervisorId: string): Promise<SoapNote[]> {
+/**
+ * Notes awaiting co-signature by `supervisorId`, within ONE practice.
+ *
+ * Two conditions, both in the query: the note's therapist names this
+ * supervisor (as before), and the note belongs to `practiceId` -- its
+ * session is filed under that practice and the session's patient is a
+ * patient of it (practiceSoapNoteScope, the same rule as the note list).
+ * The supervisor link alone used to be the only condition, so a link that
+ * crossed practices returned another practice's notes. Soft-deleted
+ * patients are not filtered out, as before.
+ */
+export async function getPendingCosignNotes(supervisorId: string, practiceId: number): Promise<SoapNote[]> {
   const superviseeIds = await db
     .select({ id: users.id })
     .from(users)
@@ -234,17 +314,20 @@ export async function getPendingCosignNotes(supervisorId: string): Promise<SoapN
 
   const ids = superviseeIds.map((s: { id: string }) => s.id);
   const rows = await db
-    .select()
+    .select({ note: soapNotes })
     .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
     .where(
       and(
         eq(soapNotes.cosignStatus, 'pending'),
-        inArray(soapNotes.therapistId, ids)
+        inArray(soapNotes.therapistId, ids),
+        practiceSoapNoteScope(practiceId)
       )
     )
     .orderBy(desc(soapNotes.createdAt));
 
-  return rows.map((r: any) => decryptSoapNoteRecord(r) as SoapNote);
+  return rows.map((r: any) => decryptSoapNoteRecord(r.note) as SoapNote);
 }
 
 export async function getAllSoapNotes(opts?: { limit?: number; offset?: number }): Promise<SoapNote[]> {
@@ -260,6 +343,69 @@ export async function countAllSoapNotes(): Promise<number> {
     .select({ total: sql<number>`count(*)::int` })
     .from(soapNotes);
   return result?.total ?? 0;
+}
+
+/**
+ * SOAP notes of ONE practice. A note has no practice column of its own: it
+ * belongs to its treatment session, and the session to a patient. Both are
+ * checked in the query -- the session must be filed under `practiceId` and
+ * its patient must be a patient of that same practice -- so no other
+ * practice's notes are read at all (nothing is loaded and then filtered).
+ *
+ * Soft-deleted (erased) patients are NOT filtered out here; the note list
+ * showed their notes before and still does.
+ */
+function practiceSoapNoteScope(practiceId: number) {
+  return and(eq(treatmentSessions.practiceId, practiceId), eq(patients.practiceId, practiceId));
+}
+
+export async function getSoapNotesForPractice(
+  practiceId: number,
+  opts?: { limit?: number; offset?: number },
+): Promise<SoapNote[]> {
+  let query = db
+    .select({ note: soapNotes })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(practiceSoapNoteScope(practiceId))
+    .orderBy(desc(soapNotes.createdAt), desc(soapNotes.id))
+    .$dynamic();
+  if (opts?.limit) query = query.limit(opts.limit);
+  if (opts?.offset) query = query.offset(opts.offset);
+  const rows = await query;
+  return rows.map((r: any) => decryptSoapNoteRecord(r.note) as SoapNote);
+}
+
+export async function countSoapNotesForPractice(practiceId: number): Promise<number> {
+  const [result] = await db
+    .select({ total: sql<number>`count(*)::int` })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(practiceSoapNoteScope(practiceId));
+  return result?.total ?? 0;
+}
+
+/**
+ * Who a SOAP note belongs to, without reading the note itself: the practice
+ * its session is filed under and the practice of that session's patient.
+ * Undefined when the note does not exist. Callers authorize on this BEFORE
+ * loading or changing the note.
+ */
+export async function getSoapNoteOwnership(
+  id: number,
+): Promise<{ sessionPracticeId: number; patientPracticeId: number } | undefined> {
+  const [row] = await db
+    .select({
+      sessionPracticeId: treatmentSessions.practiceId,
+      patientPracticeId: patients.practiceId,
+    })
+    .from(soapNotes)
+    .innerJoin(treatmentSessions, eq(soapNotes.sessionId, treatmentSessions.id))
+    .innerJoin(patients, eq(treatmentSessions.patientId, patients.id))
+    .where(eq(soapNotes.id, id));
+  return row;
 }
 
 // ==================== SOAP NOTE DRAFTS ====================

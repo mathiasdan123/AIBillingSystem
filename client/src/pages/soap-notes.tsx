@@ -37,6 +37,35 @@ import { DraftSavedIndicator } from "@/components/DraftSavedIndicator";
 import { type SoapNote, type Patient, type CptCode, type TherapyBank, type ExerciseBank } from "@shared/schema";
 import { type ActivityCptPairing, cptNameFor, reconcileCptCodesWithPairings } from "@shared/activityCpt";
 import { describeBilledUnits, formatUnits, getMissingRequiredFields } from "@/lib/soapForm";
+import {
+  GOAL_LINKS_RETRY_AFTER_RELOAD_HINT,
+  RESTORED_SAVED_NOTE_MESSAGE,
+  SOAP_SAVE_BLOCKED_NO_USER,
+  SOAP_SAVE_DISCARD_ACTION,
+  SOAP_SAVE_DISCARD_CONFIRM,
+  SOAP_SAVE_REFUSED_IDS_DIFFER_NOTE,
+  SOAP_SAVE_REFUSED_MESSAGE,
+  START_NEW_NOTE_LINKS_UNCONFIRMED_CONFIRM,
+  classifySoapSaveError,
+  describeSoapSave,
+  describeSoapSaveFailure,
+  goalLinksCanRetry,
+  linkGoalProgress,
+  saveNoteThenLinkGoals,
+  type GoalLinkStatus,
+  type SoapSaveFailure,
+} from "@/lib/soapSaveOutcome";
+import {
+  beginSoapSaveOperation,
+  discardSoapSaveOperation,
+  findSoapSaveOperation,
+  findSoapSaveOperationByKey,
+  markSoapNoteSaved,
+  markSoapSaveUnconfirmed,
+  restoredGoalLinkStatus,
+  settleSoapSaveGoalLinks,
+  soapSaveOperationMismatch,
+} from "@/lib/soapSaveOperation";
 import ActivityCptPairingEditor from "@/components/ActivityCptPairingEditor";
 import GeneratedSoapSection, { type SoapSectionKey } from "@/components/GeneratedSoapSection";
 
@@ -390,7 +419,79 @@ export default function SoapNotes() {
     claimNumber: string | null;
     claimAmount: string | null;
     patientName: string | null;
+    // The note save and the goal-link request are separate results; a note
+    // can be saved while its goal links are unconfirmed (see lib/soapSaveOutcome).
+    goalLinkStatus: GoalLinkStatus;
+    // The operation key of the save that stored this note, kept so its goal
+    // links can be sent again without linking them twice.
+    operationKey: string | null;
+    // True when this was read back from the stored save operation (after a
+    // reload, or on returning to this patient) rather than set by a save that
+    // just finished on this page.
+    restored?: boolean;
   } | null>(null);
+  // A save request that did not come back "saved": what the server said (or
+  // that it said nothing usable), and which stored operation and patient it
+  // was for. See lib/soapSaveOutcome.
+  const [saveIssue, setSaveIssue] = useState<
+    (SoapSaveFailure & { operationKey: string | null; patientId: number | null }) | null
+  >(null);
+  const saveIssueMessages = saveIssue ? describeSoapSaveFailure(saveIssue) : null;
+  // True once the save request of the current attempt has been sent; a
+  // failure before that (creating a new patient) is not a save outcome.
+  const saveRequestSentRef = useRef(false);
+  // True while a save started on this page is running, and the key it uses.
+  const saveInFlightRef = useRef(false);
+  const saveOperationKeyRef = useRef<string | null>(null);
+  const [retryingGoalLinks, setRetryingGoalLinks] = useState(false);
+  // The signed-in user's id as the stored save operations record it. Null
+  // until it is known; nothing is saved under a placeholder.
+  const saveUserId = user?.id ? String(user.id) : null;
+
+  // Read the stored save operation for the user and patient on screen: on
+  // load (the patient arrives from the restored draft or the URL) and
+  // whenever either changes. What it says is shown instead of starting over:
+  //  - saved: the saved banner comes back, with the goal-link retry when the
+  //    links are still open, so the form cannot be saved as a second note;
+  //  - pending / unconfirmed: the "save not confirmed" notice comes back, and
+  //    the next Save repeats that same operation.
+  // A notice or restored banner belongs to its patient and goes when the
+  // patient changes; a banner set by a save that just finished stays until
+  // "Start new note", as before.
+  useEffect(() => {
+    if (saveInFlightRef.current) return;
+    const entry = saveUserId && selectedPatient
+      ? findSoapSaveOperation({ userId: saveUserId, patientId: selectedPatient })
+      : null;
+    setSaveIssue((prev) => {
+      // A refused save request stays on screen while its patient does, so a
+      // change of the signed-in user can be compared with it.
+      if (prev?.kind === "key_unavailable" && prev.patientId === selectedPatient) return prev;
+      if (entry && entry.noteStatus !== "saved") {
+        return { kind: "unconfirmed", soapNoteId: null, operationKey: entry.operationKey, patientId: entry.patientId };
+      }
+      return null;
+    });
+    setSavedNoteInfo((prev) => {
+      if (prev && !prev.restored) return prev;
+      if (!entry || entry.noteStatus !== "saved") return null;
+      return {
+        soapNoteId: entry.soapNoteId,
+        claimNumber: null,
+        claimAmount: null,
+        patientName: null,
+        goalLinkStatus: restoredGoalLinkStatus(entry.goalLinkStatus),
+        operationKey: entry.operationKey,
+        restored: true,
+      };
+    });
+  }, [saveUserId, selectedPatient]);
+  const savedSaveMessages = savedNoteInfo
+    ? describeSoapSave({
+        goalLinkStatus: savedNoteInfo.goalLinkStatus,
+        hasClaim: !!savedNoteInfo.claimNumber,
+      })
+    : null;
 
   // Server-side autosave of the AI-generated SOAP draft.
   // localStorage above keeps the raw inputs (per-browser); this keeps the
@@ -536,6 +637,16 @@ export default function SoapNotes() {
     queryKey: ["/api/patients"],
     retry: false,
   });
+
+  // A restored saved banner carries no name of its own: it is the patient on
+  // screen. A banner from a save that just finished keeps the name it was given.
+  const savedNotePatientName = savedNoteInfo
+    ? savedNoteInfo.patientName ??
+      (() => {
+        const p = savedNoteInfo.restored ? patients?.find((x) => x.id === selectedPatient) : undefined;
+        return p ? `${p.firstName} ${p.lastName}` : null;
+      })()
+    : null;
 
   const { data: cptCodes } = useQuery<CptCode[]>({
     queryKey: ["/api/cpt-codes"],
@@ -1000,18 +1111,33 @@ export default function SoapNotes() {
     toast({ title: 'Suggestion dismissed', description: 'The plan keeps its carried-forward content. Undo is available.' });
   };
 
+  // Every Save goes through here. A save operation is recorded for the
+  // signed-in user; if that id is not known the note is not sent at all,
+  // rather than saved under a placeholder identity.
+  const startSave = () => {
+    if (!saveUserId) {
+      toast({ title: "Note not saved", description: SOAP_SAVE_BLOCKED_NO_USER, variant: "destructive" });
+      return;
+    }
+    createSoapNoteMutation.mutate();
+  };
+
   const handleSaveWithDocCheck = async () => {
     if (savedNoteInfo || createSoapNoteMutation.isPending) return;
+    if (!saveUserId) {
+      startSave();
+      return;
+    }
     const result = await runDocCheck();
     if (!result) {
       // Check unavailable — advisory feature must not stand between a
       // therapist and saving their note.
-      createSoapNoteMutation.mutate();
+      startSave();
       return;
     }
     if (result.checks.every((c) => c.status === 'pass')) {
       toast({ title: 'Documentation check passed', description: 'All elements present — saving.' });
-      createSoapNoteMutation.mutate();
+      startSave();
       return;
     }
     setDocCheckDialogOpen(true);
@@ -1276,7 +1402,16 @@ export default function SoapNotes() {
   };
 
   const createSoapNoteMutation = useMutation({
+    onMutate: () => {
+      saveInFlightRef.current = true;
+      setSaveIssue(null);
+    },
+    onSettled: () => {
+      saveInFlightRef.current = false;
+    },
     mutationFn: async () => {
+      saveRequestSentRef.current = false;
+      saveOperationKeyRef.current = null;
       if (!generatedNote || (!selectedPatient && !isNewPatient)) return;
 
       let patientId = selectedPatient;
@@ -1309,61 +1444,85 @@ export default function SoapNotes() {
       // code's own units support, not the combined total across all codes.
       // (The other suggested codes' time isn't billed by this flow today --
       // see the generate-claim follow-up for making that explicit to the user.)
-      const sessionData = {
-        patientId,
-        therapistId: user?.id || "",
-        sessionDate,
-        duration,
-        cptCodeId: cptCodes?.find(c => c.code === primaryCode)?.id || 1,
-        icd10CodeId: 1,
-        units: generatedNote.cptCodes?.[0]?.units || 1,
-        notes: `SUBJECTIVE:\n${generatedNote.subjective}\n\nOBJECTIVE:\n${generatedNote.objective}\n\nASSESSMENT:\n${generatedNote.assessment}\n\nPLAN:\n${generatedNote.plan}`,
-        status: "completed",
-        dataSource: "ai_generated",
-      };
-
-      const sessionResponse = await apiRequest("POST", "/api/sessions", sessionData);
-      const session = await sessionResponse.json();
-
-      const soapNoteData = {
-        patientId,
-        sessionId: session.id,
-        subjective: generatedNote.subjective,
-        objective: generatedNote.objective,
-        assessment: generatedNote.assessment,
-        plan: generatedNote.plan,
-        location,
-        sessionType: "individual",
-        dataSource: "ai_generated",
-        aiSuggestedCptCodes: generatedNote.cptCodes || [],
-        // Persist the picked intervention names alongside the note so the
-        // chart history shows them and analytics can later count usage.
-        interventions: selectedInterventions.length > 0 ? selectedInterventions : undefined,
-        // Per-exercise progress (opt-in): send the Level of Assist for any
-        // activity the therapist filled it in for. Only these get logged and
-        // graphed — filling the field is what produces the progress chart.
-        activityAssists: selectedActivities
-          .filter((a) => a.assessment?.assistance)
-          .map((a) => ({ name: a.name, assistLevel: a.assessment.assistance })),
-      };
-
-      const soapNoteResponse = await apiRequest("POST", "/api/soap-notes", soapNoteData);
-      const savedSoapNote = await soapNoteResponse.json();
-
-      // Link goal progress entries to the SOAP note if any were tracked
-      if (goalProgressEntries.length > 0 && savedSoapNote?.id) {
-        try {
-          await apiRequest("POST", `/api/soap-notes/${savedSoapNote.id}/goal-progress`, {
-            goalProgressEntries: goalProgressEntries.map(e => ({
-              goalId: e.goalId,
-              progressNote: e.progressNote,
-              progressPercentage: e.progressPercentage,
-            })),
-          });
-        } catch (goalError) {
-          console.error("Failed to save goal progress entries:", goalError);
-        }
+      // One Save click is one operation. Its key is minted (and written to
+      // sessionStorage) before the request leaves and is sent again on every
+      // repeat -- an automatic retry, pressing Save again after an unconfirmed
+      // outcome, or a save after reloading the tab -- so a repeat returns the
+      // note the first request stored instead of storing a second one.
+      // If this user already has a stored operation for this patient -- its
+      // outcome unknown, or already confirmed -- that same key is sent again;
+      // a new one is minted only when there is none.
+      if (!saveUserId) {
+        // startSave() does not get this far without a user id. A 4xx-shaped
+        // error is not retried.
+        throw new Error('401: {"message":"Sign-in not confirmed"}');
       }
+      const { operationKey } = beginSoapSaveOperation({ userId: saveUserId, patientId });
+      saveOperationKeyRef.current = operationKey;
+
+      // The session, the note and the draft claim are stored by ONE request.
+      // The server files the session under the signed-in user's practice and
+      // records the signed-in user as treating therapist.
+      const saveBody = {
+        operationKey,
+        patientId,
+        session: {
+          sessionDate,
+          duration,
+          cptCodeId: cptCodes?.find(c => c.code === primaryCode)?.id || 1,
+          icd10CodeId: 1,
+          units: generatedNote.cptCodes?.[0]?.units || 1,
+          notes: `SUBJECTIVE:\n${generatedNote.subjective}\n\nOBJECTIVE:\n${generatedNote.objective}\n\nASSESSMENT:\n${generatedNote.assessment}\n\nPLAN:\n${generatedNote.plan}`,
+          status: "completed",
+          dataSource: "ai_generated",
+        },
+        note: {
+          subjective: generatedNote.subjective,
+          objective: generatedNote.objective,
+          assessment: generatedNote.assessment,
+          plan: generatedNote.plan,
+          location,
+          sessionType: "individual",
+          dataSource: "ai_generated",
+          aiSuggestedCptCodes: generatedNote.cptCodes || [],
+          // Persist the picked intervention names alongside the note so the
+          // chart history shows them and analytics can later count usage.
+          interventions: selectedInterventions.length > 0 ? selectedInterventions : undefined,
+        },
+      };
+
+      // Save the note, then link any tracked goal progress to it. A failed
+      // note save throws (onError below); a rejected link request does not --
+      // the note is already stored -- and comes back as a goalLinkStatus of
+      // its own. The page then says so instead of reporting a plain "Saved".
+      // The link request carries the same operation key, so sending it again
+      // cannot link the goals twice.
+      const { savedSoapNote, goalLinkStatus } = await saveNoteThenLinkGoals(
+        async () => {
+          saveRequestSentRef.current = true;
+          try {
+            const saved = await (await apiRequest("POST", "/api/soap-notes/save", saveBody)).json();
+            markSoapNoteSaved(operationKey, saved.soapNoteId);
+            return { id: saved.soapNoteId as number, sessionId: saved.sessionId as number, operationKey };
+          } catch (error) {
+            // An attempt with no usable answer leaves the outcome open, and
+            // that stays true even if a later attempt is refused outright.
+            const failure = classifySoapSaveError(error);
+            if (failure.kind === "unconfirmed" || failure.kind === "in_progress") {
+              markSoapSaveUnconfirmed(operationKey);
+            }
+            throw error;
+          }
+        },
+        (url, body) => apiRequest("POST", url, body),
+        goalProgressEntries,
+        operationKey,
+      );
+      // The outcome of the link step is recorded on the stored operation. The
+      // operation itself is kept either way: it is what lets a reload show
+      // this note as saved, and what the links are retried with.
+      settleSoapSaveGoalLinks(operationKey, goalLinkStatus);
+      const session = { id: savedSoapNote.sessionId };
 
       // Auto-generate claim for the session
       try {
@@ -1374,11 +1533,11 @@ export default function SoapNotes() {
         // (as this used to) silently rendered "Claim undefined created for
         // $undefined" in the success toast below.
         const claimResult = await claimResponse.json();
-        return { session, claim: claimResult.claim, superbillDetails: claimResult.superbillDetails, savedSoapNote };
+        return { session, claim: claimResult.claim, superbillDetails: claimResult.superbillDetails, savedSoapNote, goalLinkStatus };
       } catch (claimError) {
         // Claim generation failed but SOAP note saved - return session only
         console.error("Auto-claim generation failed:", claimError);
-        return { session, claim: null, superbillDetails: null, savedSoapNote };
+        return { session, claim: null, superbillDetails: null, savedSoapNote, goalLinkStatus };
       }
     },
     onSuccess: (result) => {
@@ -1392,10 +1551,22 @@ export default function SoapNotes() {
         : sb
           ? `Claim ${claimNumber}: ${sb.units} unit(s) of ${sb.cptCode} at $${Number(sb.rate).toFixed(2)}/unit = $${sb.totalAmount}. Ready for submission.`
           : `Claim ${claimNumber} created for $${result?.claim?.totalAmount}. Ready for submission.`;
-      toast({
-        title: hasClaim ? "SOAP Note Saved & Claim Created" : "SOAP Note Saved",
-        description: hasClaim ? claimDescription : "Session documented. Claim can be generated from the Claims page.",
-      });
+      const goalLinkStatus: GoalLinkStatus = result?.goalLinkStatus ?? "none";
+      const saveMessages = describeSoapSave({ goalLinkStatus, hasClaim: !!hasClaim });
+      if (saveMessages.goalLinkWarning) {
+        // The toast is transient; the lasting warning is rendered from
+        // savedNoteInfo (banner + next to the save button).
+        toast({
+          title: saveMessages.toastTitle,
+          description: saveMessages.goalLinkWarning ?? undefined,
+          variant: "destructive",
+        });
+      } else {
+        toast({
+          title: saveMessages.toastTitle,
+          description: hasClaim ? claimDescription : "Session documented. Claim can be generated from the Claims page.",
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["/api/soap-notes"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sessions"] });
       queryClient.invalidateQueries({ queryKey: ["/api/claims"] });
@@ -1411,16 +1582,105 @@ export default function SoapNotes() {
         claimNumber: hasClaim ? result.claim.claimNumber : null,
         claimAmount: hasClaim ? result.claim.totalAmount : null,
         patientName: patientName ? `${patientName.firstName} ${patientName.lastName}` : null,
+        goalLinkStatus,
+        operationKey: result?.savedSoapNote?.operationKey ?? null,
       });
     },
-    onError: () => {
+    onError: (error) => {
+      if (!saveRequestSentRef.current) {
+        // Failed before the save request was sent (creating the patient).
+        toast({
+          title: "Error",
+          description: "Failed to save SOAP note.",
+          variant: "destructive",
+        });
+        return;
+      }
+      // If an earlier attempt of this same operation got no usable answer,
+      // a later outright refusal does not settle whether that attempt saved.
+      const operationKey = saveOperationKeyRef.current;
+      const entry = operationKey ? findSoapSaveOperationByKey(operationKey) : null;
+      const failure = classifySoapSaveError(error, {
+        earlierAttemptUnconfirmed: entry?.noteStatus === "unconfirmed",
+      });
+      const messages = describeSoapSaveFailure(failure);
+      setSaveIssue({ ...failure, operationKey, patientId: entry?.patientId ?? selectedPatient ?? null });
+      if (failure.kind === "key_unavailable") {
+        // The server will not use this key for this request. One cause is
+        // that the session is no longer the user this page loaded with, so
+        // ask again who is signed in; the notice then says so when the
+        // stored request belongs to someone else.
+        queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
+      }
       toast({
-        title: "Error",
-        description: "Failed to save SOAP note.",
+        title: messages.title,
+        description: messages.message,
         variant: "destructive",
       });
     },
   });
+
+  // Send the goal links of the saved note again, with the operation key of
+  // its save. The same selection cannot be linked twice; a corrected
+  // selection is accepted when the earlier one was refused.
+  const retryGoalLinks = async () => {
+    if (!savedNoteInfo?.soapNoteId || !savedNoteInfo.operationKey || retryingGoalLinks) return;
+    if (goalProgressEntries.length === 0) return;
+    const { soapNoteId, operationKey } = savedNoteInfo;
+    setRetryingGoalLinks(true);
+    try {
+      const goalLinkStatus = await linkGoalProgress(
+        (url, body) => apiRequest("POST", url, body),
+        soapNoteId,
+        goalProgressEntries,
+        operationKey,
+      );
+      settleSoapSaveGoalLinks(operationKey, goalLinkStatus);
+      setSavedNoteInfo((prev) => (prev ? { ...prev, goalLinkStatus } : prev));
+      const messages = describeSoapSave({ goalLinkStatus, hasClaim: !!savedNoteInfo.claimNumber });
+      toast({
+        title: messages.goalLinkWarning ? messages.toastTitle : "Goal links saved",
+        description: messages.goalLinkWarning ?? undefined,
+        variant: messages.goalLinkWarning ? "destructive" : undefined,
+      });
+    } finally {
+      setRetryingGoalLinks(false);
+    }
+  };
+
+  // Explicit choice, offered only after the server has definitely answered
+  // that this form's note was saved with different content or was removed:
+  // drop the operation key and save what is on screen as a separate note.
+  const saveAsSeparateNote = () => {
+    if (!saveIssue || !saveIssueMessages?.offerSeparateSave || createSoapNoteMutation.isPending) return;
+    if (saveIssue.operationKey) discardSoapSaveOperation(saveIssue.operationKey);
+    setSaveIssue(null);
+    startSave();
+  };
+
+  // After the server refused a save request outright, its stored entry can
+  // always be discarded -- whether or not it was minted for the user and
+  // patient on screen -- but only by this explicit action, and only after a
+  // confirmation that says the earlier save could not be re-checked. Only
+  // that one entry is removed; the next Save mints a new key.
+  const refusedSaveEntry =
+    saveIssue?.kind === "key_unavailable" && saveIssue.operationKey
+      ? findSoapSaveOperationByKey(saveIssue.operationKey)
+      : null;
+  const refusedSaveIdsDiffer = soapSaveOperationMismatch(refusedSaveEntry, {
+    userId: saveUserId,
+    patientId: selectedPatient,
+  });
+  const discardRefusedSave = () => {
+    if (!refusedSaveEntry || createSoapNoteMutation.isPending) return;
+    if (!window.confirm(SOAP_SAVE_DISCARD_CONFIRM)) return;
+    discardSoapSaveOperation(refusedSaveEntry.operationKey);
+    setSaveIssue(null);
+    toast({
+      title: "Save request discarded",
+      description: "Nothing was saved. Press Save to save this note with a fresh save request.",
+    });
+  };
 
   if (patientsLoading) {
     return (
@@ -1480,23 +1740,83 @@ export default function SoapNotes() {
 
         <AiDisclaimerBanner />
 
-        {/* Post-save confirmation banner */}
+        {/* A save whose outcome is still open, read back from the stored save
+            operation (after a reload, or on returning to this patient). The
+            full notice with its actions sits next to the Save button; that
+            only exists once a note is on screen, so until then it is said
+            here. */}
+        {saveIssue && saveIssueMessages && !savedNoteInfo && !generatedNote && (
+          <div
+            className="mb-6 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
+            role="alert"
+            data-testid="save-issue-banner"
+            data-save-issue={saveIssue.kind}
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">{saveIssueMessages.title}</div>
+                <div className="mt-0.5">{saveIssueMessages.message}</div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Post-save confirmation banner. When the note saved but its goal
+            links could not be confirmed, this is a warning, not a plain confirmation, and it
+            stays until the user starts a new note. */}
         {savedNoteInfo && (
-          <div className="mb-6 rounded-lg border border-green-200 bg-green-50 p-4">
+          <div
+            className={`mb-6 rounded-lg border p-4 ${
+              savedSaveMessages?.goalLinkWarning ? "border-amber-300 bg-amber-50" : "border-green-200 bg-green-50"
+            }`}
+            data-testid="saved-note-banner"
+          >
             <div className="flex items-start gap-3 flex-wrap">
-              <CheckCircle className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
+              {savedSaveMessages?.goalLinkWarning ? (
+                <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
+              )}
               <div className="flex-1 min-w-[220px]">
-                <div className="text-sm font-semibold text-green-800">
-                  SOAP Note Saved
-                  {savedNoteInfo.patientName ? ` — ${savedNoteInfo.patientName}` : ""}
+                <div className={`text-sm font-semibold ${savedSaveMessages?.goalLinkWarning ? "text-amber-900" : "text-green-800"}`}>
+                  {savedSaveMessages?.bannerTitle}
+                  {savedNotePatientName ? ` — ${savedNotePatientName}` : ""}
                 </div>
-                <div className="text-xs text-green-700 mt-0.5">
-                  {savedNoteInfo.claimNumber
-                    ? `Claim ${savedNoteInfo.claimNumber} created for $${savedNoteInfo.claimAmount}. Ready for submission.`
-                    : "Session documented. Claim can be generated from the Claims page."}
+                {savedSaveMessages?.goalLinkWarning && (
+                  <div className="text-sm text-amber-900 mt-1" role="alert" data-testid="goal-link-warning">
+                    {savedSaveMessages.goalLinkWarning}
+                  </div>
+                )}
+                <div
+                  className={`text-xs mt-0.5 ${savedSaveMessages?.goalLinkWarning ? "text-amber-800" : "text-green-700"}`}
+                  data-testid={savedNoteInfo.restored ? "saved-note-restored" : undefined}
+                >
+                  {savedNoteInfo.restored
+                    ? RESTORED_SAVED_NOTE_MESSAGE
+                    : savedNoteInfo.claimNumber
+                      ? `Claim ${savedNoteInfo.claimNumber} created for $${savedNoteInfo.claimAmount}. Ready for submission.`
+                      : "Session documented. Claim can be generated from the Claims page."}
                 </div>
+                {goalLinksCanRetry(savedNoteInfo.goalLinkStatus) && goalProgressEntries.length === 0 && (
+                  <div className="text-xs text-amber-800 mt-1" data-testid="retry-goal-links-hint">
+                    {GOAL_LINKS_RETRY_AFTER_RELOAD_HINT}
+                  </div>
+                )}
               </div>
               <div className="flex gap-2">
+                {goalLinksCanRetry(savedNoteInfo.goalLinkStatus) && savedNoteInfo.soapNoteId && savedNoteInfo.operationKey && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={retryGoalLinks}
+                    disabled={retryingGoalLinks || goalProgressEntries.length === 0}
+                    title="Sends the goal links for this saved note again. The same links are never added twice."
+                    data-testid="button-retry-goal-links"
+                  >
+                    {retryingGoalLinks ? "Checking goal links..." : "Retry goal links"}
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -1512,6 +1832,14 @@ export default function SoapNotes() {
                 <Button
                   size="sm"
                   onClick={() => {
+                    // While the goal links of the saved note are unconfirmed,
+                    // starting over gives up the only safe way to retry them.
+                    if (
+                      savedNoteInfo.goalLinkStatus === "unconfirmed" &&
+                      !window.confirm(START_NEW_NOTE_LINKS_UNCONFIRMED_CONFIRM)
+                    ) {
+                      return;
+                    }
                     setSelectedPatient(null);
                     setMood("");
                     setCaregiverReport("");
@@ -1531,6 +1859,10 @@ export default function SoapNotes() {
                     setGeneratedNote(null);
                     generatedNoteForPatientRef.current = null;
                     setSavedNoteInfo(null);
+                    // A new note is a new operation: the stored operation of
+                    // the note just left is removed, and only that one.
+                    if (savedNoteInfo.operationKey) discardSoapSaveOperation(savedNoteInfo.operationKey);
+                    setSaveIssue(null);
                     window.scrollTo({ top: 0, behavior: "smooth" });
                   }}
                   data-testid="button-start-new-note"
@@ -3173,8 +3505,12 @@ export default function SoapNotes() {
                     </>
                   ) : savedNoteInfo ? (
                     <>
-                      <CheckCircle className="w-5 h-5 mr-2" />
-                      Saved
+                      {savedSaveMessages?.goalLinkWarning ? (
+                        <AlertTriangle className="w-5 h-5 mr-2" />
+                      ) : (
+                        <CheckCircle className="w-5 h-5 mr-2" />
+                      )}
+                      {savedSaveMessages?.buttonLabel}
                     </>
                   ) : (
                     <>
@@ -3183,6 +3519,74 @@ export default function SoapNotes() {
                     </>
                   )}
                 </Button>
+
+                {/* A save request that did not come back "saved". Pressing Save
+                    again repeats the SAME operation, so it cannot create a
+                    second note. Saving a separate note is offered only after
+                    a definite answer that the original differs or is gone. */}
+                {saveIssue && saveIssueMessages && !savedNoteInfo && (
+                  <div
+                    className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
+                    role="alert"
+                    data-testid="save-issue"
+                    data-save-issue={saveIssue.kind}
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                      <div>
+                        <div className="font-semibold">{saveIssueMessages.title}</div>
+                        <div className="mt-0.5">{saveIssueMessages.message}</div>
+                        {refusedSaveEntry && (
+                          <div
+                            className="mt-2"
+                            data-testid="save-issue-refused"
+                            data-ids-differ={refusedSaveIdsDiffer ? "true" : "false"}
+                          >
+                            <div>
+                              {SOAP_SAVE_REFUSED_MESSAGE}
+                              {refusedSaveIdsDiffer ? ` ${SOAP_SAVE_REFUSED_IDS_DIFFER_NOTE}` : ""}
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="mt-2"
+                              onClick={discardRefusedSave}
+                              disabled={createSoapNoteMutation.isPending}
+                              data-testid="button-discard-save-request"
+                            >
+                              {SOAP_SAVE_DISCARD_ACTION}
+                            </Button>
+                          </div>
+                        )}
+                        {saveIssueMessages.offerSeparateSave && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="mt-2"
+                            onClick={saveAsSeparateNote}
+                            disabled={createSoapNoteMutation.isPending}
+                            data-testid="button-save-separate-note"
+                          >
+                            Save as a separate new note
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* The save button sits far below the banner at the top of
+                    the page, so the same warning is repeated here. */}
+                {savedSaveMessages?.goalLinkWarning && (
+                  <div
+                    className="rounded-lg border border-amber-300 bg-amber-50 p-3 flex items-start gap-2 text-sm text-amber-900"
+                    role="alert"
+                    data-testid="goal-link-warning-inline"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                    <span>{savedSaveMessages.goalLinkWarning}</span>
+                  </div>
+                )}
 
                 {/* Save-time documentation check popup (advisory) */}
                 <Dialog open={docCheckDialogOpen} onOpenChange={setDocCheckDialogOpen}>
@@ -3244,7 +3648,7 @@ export default function SoapNotes() {
                         Review & edit first
                       </Button>
                       <Button
-                        onClick={() => { setDocCheckDialogOpen(false); createSoapNoteMutation.mutate(); }}
+                        onClick={() => { setDocCheckDialogOpen(false); startSave(); }}
                         data-testid="button-save-anyway"
                       >
                         Save anyway

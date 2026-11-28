@@ -5,6 +5,7 @@ import { storage } from '../../storage';
 import { withAudit } from '../audit';
 import { withMcpMutationGate } from '../confirmation';
 import type { McpPracticeContext } from '../types';
+import { checkSoapNoteSigning, type SoapNoteSigningCheck } from '../../utils/soapNoteSigning';
 
 export function registerSoapTools(
   server: McpServer,
@@ -227,26 +228,43 @@ export function registerSoapTools(
       if (!context.userId) {
         throw new Error('Cannot sign a SOAP note without an authenticated therapist');
       }
-      const note: any = await storage.getSoapNote(input.noteId);
-      if (!note) throw new Error(`SOAP note ${input.noteId} not found`);
-      const session = await storage.getTreatmentSession(note.sessionId);
-      if (!session || session.practiceId !== context.practiceId) {
-        throw new Error('Access denied: SOAP note belongs to a different practice');
-      }
-      if (note.therapistSignedAt) {
-        return {
-          alreadySigned: true,
-          noteId: input.noteId,
-          signedAt: note.therapistSignedAt,
-          signedBy: note.therapistSignedName,
-        };
-      }
+      // One decision for every signing path (utils/soapNoteSigning.ts): a
+      // signed note is never signed again, and a note with a recorded author
+      // is signed only by that author. `refuse` words each outcome the same
+      // whether it was found before the attempt or reported by the write
+      // itself (a request that lost a race).
+      const refuse = (check: Exclude<SoapNoteSigningCheck, { outcome: 'signable' }> | { outcome: 'conflict' }) => {
+        switch (check.outcome) {
+          case 'missing':
+            throw new Error(`SOAP note ${input.noteId} not found`);
+          case 'foreign':
+            throw new Error('Access denied: SOAP note belongs to a different practice');
+          case 'already_signed':
+            return {
+              alreadySigned: true,
+              noteId: input.noteId,
+              signedAt: check.signedAt,
+              signedBy: check.signedBy,
+            };
+          case 'not_author':
+            throw new Error("Only the therapist recorded as this note's author can sign it");
+          default:
+            throw new Error('The note could not be signed — please retry');
+        }
+      };
+      const check = checkSoapNoteSigning(
+        await storage.getSoapNoteSigningState(input.noteId),
+        context.practiceId,
+        context.userId,
+      );
+      if (check.outcome !== 'signable') return refuse(check);
+
       const therapist: any = await storage.getUser(context.userId);
       if (!therapist) throw new Error('Therapist account not found');
       if (!therapist.digitalSignature) {
         throw new Error('No digital signature on file. Go to Settings → Therapist Profile and upload your signature before signing notes.');
       }
-      const updated: any = await storage.signSoapNote(input.noteId, {
+      const result = await storage.signSoapNote(input.noteId, context.practiceId, {
         therapistId: context.userId,
         therapistSignature: therapist.digitalSignature,
         therapistSignedAt: new Date(),
@@ -256,7 +274,8 @@ export function registerSoapTools(
         // from web-UI signing (which records the request IP).
         signatureIpAddress: 'mcp',
       });
-      if (!updated) throw new Error('SOAP note disappeared during signing — please retry');
+      if (result.outcome !== 'signed') return refuse(result);
+      const updated: any = result.note;
       return {
         noteId: updated.id,
         signedAt: updated.therapistSignedAt,
