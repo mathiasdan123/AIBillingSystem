@@ -29,6 +29,13 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { hasRef, isOwnedByCaller, parseRefId, sessionBelongsTo } from '../utils/clinicalOwnership';
+import {
+  fingerprintGoalSelection,
+  isOperationKey,
+  writeGoalLinks,
+  writeGoalLinksForOperation,
+  type GoalLinkEntry,
+} from '../services/soapSaveService';
 
 const router = Router();
 
@@ -370,11 +377,25 @@ router.get('/treatment-plans/:id/goals/:goalId/soap-progress', isAuthenticated, 
 // ==================== SOAP NOTE GOAL PROGRESS LINKING ====================
 
 // POST /api/soap-notes/:id/goal-progress - Link goal progress to a SOAP note
+//
+// All links of one request (and the goal progress updates that go with them)
+// are written together or not at all.
+//
+// A request may carry the operationKey of the save that stored the note
+// (routes/soap-notes.ts POST /save). The links are then bound to that
+// operation: the same selection sent again returns what was written without
+// writing again, and a different selection is refused once links are
+// committed. A refused selection (a goal that may not be linked) writes
+// nothing and binds nothing, so a corrected selection can be sent with the
+// same key. Requests without a key behave as before.
 router.post('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, res) => {
   try {
-    const { goalProgressEntries } = req.body;
+    const { goalProgressEntries, operationKey } = req.body;
     if (!Array.isArray(goalProgressEntries) || goalProgressEntries.length === 0) {
       return res.status(400).json({ message: 'goalProgressEntries array is required' });
+    }
+    if (operationKey !== undefined && !isOperationKey(operationKey)) {
+      return res.status(400).json({ message: 'operationKey is not valid', code: 'INVALID_OPERATION_KEY' });
     }
 
     const owned = await loadOwnedSoapNoteSession(req, res);
@@ -384,28 +405,80 @@ router.post('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, r
     // Every goal must belong to the note's own practice and patient. All
     // entries are checked before anything is written (linking also updates
     // the goal's progress percentage), so a refused request changes nothing.
-    const entries: Array<{ goalId: number; progressNote: any; progressPercentage: any }> = [];
-    for (const entry of goalProgressEntries) {
-      if (!entry?.goalId) continue;
-      const goalId = parseRefId(entry.goalId);
-      const goal = goalId === null ? undefined : await storage.getTreatmentGoal(goalId);
-      if (!goal || goal.practiceId !== session.practiceId || goal.patientId !== session.patientId) {
+    // Returns null when any goal is refused.
+    const validateEntries = async (): Promise<GoalLinkEntry[] | null> => {
+      const entries: GoalLinkEntry[] = [];
+      for (const entry of goalProgressEntries) {
+        if (!entry?.goalId) continue;
+        const goalId = parseRefId(entry.goalId);
+        const goal = goalId === null ? undefined : await storage.getTreatmentGoal(goalId);
+        if (!goal || goal.practiceId !== session.practiceId || goal.patientId !== session.patientId) {
+          return null;
+        }
+        entries.push({
+          goalId: goal.id,
+          progressNote: entry.progressNote || null,
+          progressPercentage: entry.progressPercentage != null ? entry.progressPercentage : null,
+        });
+      }
+      return entries;
+    };
+
+    if (operationKey === undefined) {
+      const entries = await validateEntries();
+      if (entries === null) {
         return res.status(404).json({ message: 'Goal not found' });
       }
-      entries.push({
-        goalId: goal.id,
+      const results = await writeGoalLinks(soapNoteId, entries);
+      return res.status(201).json(results);
+    }
+
+    // With an operation key: the operation must be the one that saved THIS
+    // note, in the caller's own practice, by the caller. Anything else gets
+    // the answer a note that does not exist gets.
+    const userId = req.user?.claims?.sub;
+    const practiceId = req.userPracticeId;
+    if (!userId || !practiceId) {
+      return res.status(404).json({ message: 'SOAP note not found' });
+    }
+    const key = operationKey.toLowerCase();
+    // What was asked for, as sent: the comparison with an earlier committed
+    // selection must not depend on whether these goals still validate.
+    const selection = goalProgressEntries
+      .filter((entry: any) => entry?.goalId)
+      .map((entry: any) => ({
+        goalId: parseRefId(entry.goalId),
         progressNote: entry.progressNote || null,
         progressPercentage: entry.progressPercentage != null ? entry.progressPercentage : null,
-      });
+      }));
+    const result = await writeGoalLinksForOperation({
+      practiceId,
+      userId,
+      operationKey: key,
+      soapNoteId,
+      selectionFingerprint: fingerprintGoalSelection({ practiceId, operationKey: key }, selection),
+      validate: validateEntries,
+    });
+    switch (result.outcome) {
+      case 'written':
+        return res.status(201).json(result.links);
+      case 'replayed':
+        return res.status(200).json(result.links);
+      case 'goal_not_found':
+        return res.status(404).json({ message: 'Goal not found' });
+      case 'operation_not_found':
+        return res.status(404).json({ message: 'SOAP note not found' });
+      case 'changed':
+        return res.status(409).json({
+          code: 'GOAL_LINKS_CHANGED',
+          message: 'Goal links were already saved for this note with a different selection. Nothing was changed.',
+        });
+      case 'in_progress':
+        return res.status(409).json({
+          code: 'GOAL_LINKS_IN_PROGRESS',
+          message: 'Goal links for this note are still being saved. Checking again will not link them twice.',
+        });
     }
-
-    const results = [];
-    for (const entry of entries) {
-      const progress = await storage.createSoapNoteGoalProgress({ soapNoteId, ...entry });
-      results.push(progress);
-    }
-
-    res.status(201).json(results);
   } catch (error) {
     logger.error('Error linking goal progress to SOAP note', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to link goal progress' });

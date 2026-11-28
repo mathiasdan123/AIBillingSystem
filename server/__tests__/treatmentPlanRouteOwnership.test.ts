@@ -18,7 +18,7 @@ import request from 'supertest';
 import * as fs from 'fs';
 import * as path from 'path';
 
-const { mockStorage, dbRow } = vi.hoisted(() => {
+const { mockStorage, dbRow, writeGoalLinks } = vi.hoisted(() => {
   const names = [
     'getPatient', 'getPatientTreatmentPlans', 'createTreatmentPlan',
     'getTreatmentPlan', 'getTreatmentPlanWithDetails', 'updateTreatmentPlan',
@@ -33,7 +33,7 @@ const { mockStorage, dbRow } = vi.hoisted(() => {
   ];
   const mockStorage: Record<string, any> = {};
   for (const n of names) mockStorage[n] = vi.fn();
-  return { mockStorage, dbRow: { value: undefined as any } };
+  return { mockStorage, dbRow: { value: undefined as any }, writeGoalLinks: vi.fn() };
 });
 
 vi.mock('../storage', () => ({ storage: mockStorage }));
@@ -46,6 +46,12 @@ vi.mock('../db', () => {
   chain.where = () => Promise.resolve(dbRow.value ? [dbRow.value] : []);
   return { db: chain };
 });
+// The goal-link route writes all links of a request in one transaction
+// through this service function; the rest of the module stays real.
+vi.mock('../services/soapSaveService', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/soapSaveService')>()),
+  writeGoalLinks,
+}));
 vi.mock('../services/logger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
@@ -233,13 +239,16 @@ describe('treatment-plan routes, in registration order', () => {
       expect(res.body).toEqual({ message: 'Goal not found' });
     }
     expect(mockStorage.createSoapNoteGoalProgress).not.toHaveBeenCalled();
+    expect(writeGoalLinks).not.toHaveBeenCalled();
 
+    writeGoalLinks.mockResolvedValue([{ id: 1, soapNoteId: 61, goalId: 31, progressPercentage: 40 }]);
     const ok = await request(app).post('/api/soap-notes/61/goal-progress')
       .send({ goalProgressEntries: [{ goalId: 31, progressPercentage: 40 }] });
     expect(ok.status).toBe(201);
-    expect(mockStorage.createSoapNoteGoalProgress).toHaveBeenCalledWith(
-      expect.objectContaining({ soapNoteId: 61, goalId: 31, progressPercentage: 40 }),
-    );
+    expect(writeGoalLinks).toHaveBeenCalledTimes(1);
+    expect(writeGoalLinks).toHaveBeenCalledWith(61, [
+      expect.objectContaining({ goalId: 31, progressPercentage: 40 }),
+    ]);
   });
 });
 
