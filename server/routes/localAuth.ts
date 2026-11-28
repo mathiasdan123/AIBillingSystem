@@ -30,6 +30,11 @@ import {
 import logger from '../services/logger';
 import { sendEmail } from '../services/emailService';
 import { passwordReset, practiceWelcome } from '../services/emailTemplates';
+import {
+  isSelfSignupEnabled,
+  SELF_SIGNUP_DISABLED_CODE,
+  SELF_SIGNUP_DISABLED_MESSAGE,
+} from '../services/selfSignupGate';
 
 /**
  * Send password reset email using the new template system.
@@ -253,10 +258,24 @@ passport.use(
 );
 
 /**
+ * GET /api/auth/signup-status
+ * Public: lets the sign-up page say up front whether self-service sign-up
+ * is available, instead of refusing after the form is filled in.
+ */
+router.get('/signup-status', (_req, res) => {
+  res.json({ selfSignupEnabled: isSelfSignupEnabled() });
+});
+
+/**
  * POST /api/auth/signup
  * Self-service practice signup: creates a new practice + admin user in one step
  */
 router.post('/signup', registrationLimiter, async (req, res) => {
+  // Off unless SELF_SIGNUP_ENABLED=true (server/services/selfSignupGate.ts).
+  if (!isSelfSignupEnabled()) {
+    return res.status(403).json({ message: SELF_SIGNUP_DISABLED_MESSAGE, code: SELF_SIGNUP_DISABLED_CODE });
+  }
+
   try {
     const { practiceName, email, password, firstName, lastName } = req.body;
 
@@ -376,7 +395,14 @@ router.post('/signup', registrationLimiter, async (req, res) => {
  */
 router.post('/register', registrationLimiter, async (req, res) => {
   try {
-    const { email, password, firstName, lastName, inviteToken } = req.body;
+    const { email, password, firstName, lastName, inviteToken } = req.body ?? {};
+
+    // Registering without an invite is self-service sign-up: off unless
+    // SELF_SIGNUP_ENABLED=true. A request that carries an invite token is
+    // unaffected and is checked against the invite below, as before.
+    if (!inviteToken && !isSelfSignupEnabled()) {
+      return res.status(403).json({ message: SELF_SIGNUP_DISABLED_MESSAGE, code: SELF_SIGNUP_DISABLED_CODE });
+    }
 
     if (!email || !password) {
       return res.status(400).json({ message: 'Email and password are required' });

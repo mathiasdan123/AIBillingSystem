@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express, { type Express } from 'express';
 import request from 'supertest';
 
@@ -14,6 +14,7 @@ const mockStorage = vi.hoisted(() => ({
   resetFailedLoginAttempts: vi.fn(),
   updateLastLoginAt: vi.fn(),
   createUserWithPassword: vi.fn(),
+  createPractice: vi.fn(),
   getUserByPasswordResetToken: vi.fn(),
   clearPasswordResetToken: vi.fn(),
   updatePasswordHash: vi.fn(),
@@ -164,6 +165,11 @@ describe('localAuth Routes (/api/auth)', () => {
   // ---- POST /api/auth/register ----
 
   describe('POST /api/auth/register', () => {
+    // These cases register without an invite, which is self-service sign-up:
+    // run them with the switch on. The switch itself is covered below.
+    beforeEach(() => { process.env.SELF_SIGNUP_ENABLED = 'true'; });
+    afterEach(() => { delete process.env.SELF_SIGNUP_ENABLED; });
+
     it('should return 400 when email is missing', async () => {
       const res = await request(app)
         .post('/api/auth/register')
@@ -233,6 +239,157 @@ describe('localAuth Routes (/api/auth)', () => {
 
       expect(res.body.message).toBe('Password does not meet requirements');
       expect(res.body.errors).toContain('Too short');
+    });
+  });
+
+  // ---- Self-service sign-up switch (SELF_SIGNUP_ENABLED) ----
+
+  describe('self-service sign-up switch', () => {
+    const signupBody = {
+      practiceName: 'Synthetic Practice',
+      email: 'owner@example.com',
+      password: 'SecurePass1!',
+      firstName: 'Sam',
+      lastName: 'Sample',
+    };
+    const pendingInvite = {
+      id: 7,
+      email: 'invited@example.com',
+      status: 'pending',
+      practiceId: 42,
+      role: 'therapist',
+    };
+
+    beforeEach(() => { delete process.env.SELF_SIGNUP_ENABLED; });
+    afterEach(() => { delete process.env.SELF_SIGNUP_ENABLED; });
+
+    function expectNothingCreated() {
+      expect(mockStorage.getUserByEmail).not.toHaveBeenCalled();
+      expect(mockStorage.createPractice).not.toHaveBeenCalled();
+      expect(mockStorage.createUserWithPassword).not.toHaveBeenCalled();
+      expect(mockStorage.setEmailVerificationToken).not.toHaveBeenCalled();
+    }
+
+    it('reports the switch as off by default and on only for "true"', async () => {
+      let res = await request(app).get('/api/auth/signup-status').expect(200);
+      expect(res.body).toEqual({ selfSignupEnabled: false });
+
+      process.env.SELF_SIGNUP_ENABLED = '1';
+      res = await request(app).get('/api/auth/signup-status').expect(200);
+      expect(res.body).toEqual({ selfSignupEnabled: false });
+
+      process.env.SELF_SIGNUP_ENABLED = 'true';
+      res = await request(app).get('/api/auth/signup-status').expect(200);
+      expect(res.body).toEqual({ selfSignupEnabled: true });
+    });
+
+    it('refuses POST /signup with 403 and creates nothing when the switch is not set', async () => {
+      const res = await request(app).post('/api/auth/signup').send(signupBody).expect(403);
+
+      expect(res.body.code).toBe('SELF_SIGNUP_DISABLED');
+      expect(res.body.message).toMatch(/not available/i);
+      expect(res.body.user).toBeUndefined();
+      expectNothingCreated();
+    });
+
+    it('refuses POST /signup for any value other than "true"', async () => {
+      for (const value of ['false', '1', 'yes', '']) {
+        process.env.SELF_SIGNUP_ENABLED = value;
+        await request(app).post('/api/auth/signup').send(signupBody).expect(403);
+      }
+      expectNothingCreated();
+    });
+
+    it('lets POST /signup through to its own checks when the switch is "true"', async () => {
+      process.env.SELF_SIGNUP_ENABLED = 'true';
+
+      // Missing fields: the handler's own validation answers, not the switch.
+      const res = await request(app).post('/api/auth/signup').send({ email: 'owner@example.com' }).expect(400);
+      expect(res.body.code).toBeUndefined();
+      expect(res.body.message).toMatch(/All fields are required/);
+
+      // An existing address is still looked up and refused as before.
+      mockStorage.getUserByEmail.mockResolvedValue({ id: 'existing-user', email: 'owner@example.com' });
+      const taken = await request(app).post('/api/auth/signup').send(signupBody).expect(400);
+      expect(taken.body.message).toBe('Unable to create account with this email');
+      expect(mockStorage.getUserByEmail).toHaveBeenCalledWith('owner@example.com');
+      expect(mockStorage.createPractice).not.toHaveBeenCalled();
+    });
+
+    it('refuses POST /register without an invite when the switch is not set', async () => {
+      const res = await request(app)
+        .post('/api/auth/register')
+        .send({ email: 'walkup@example.com', password: 'SecurePass1!', firstName: 'Wal', lastName: 'Kup' })
+        .expect(403);
+
+      expect(res.body.code).toBe('SELF_SIGNUP_DISABLED');
+      expect(res.body.user).toBeUndefined();
+      expectNothingCreated();
+      expect(mockStorage.getInviteByToken).not.toHaveBeenCalled();
+    });
+
+    it('treats an empty invite token as no invite', async () => {
+      await request(app)
+        .post('/api/auth/register')
+        .send({ email: 'walkup@example.com', password: 'SecurePass1!', inviteToken: '' })
+        .expect(403);
+      expectNothingCreated();
+    });
+
+    it('still registers an invited user while the switch is off', async () => {
+      mockStorage.getUserByEmail.mockResolvedValue(undefined);
+      mockStorage.getInviteByToken.mockResolvedValue(pendingInvite);
+      mockStorage.createUserWithPassword.mockResolvedValue({
+        id: 'invited-user-1',
+        email: 'invited@example.com',
+        firstName: 'In',
+        lastName: 'Vited',
+      });
+      mockStorage.setEmailVerificationToken.mockResolvedValue(undefined);
+      mockStorage.updateInviteStatus.mockResolvedValue(undefined);
+
+      const res = await request(app)
+        .post('/api/auth/register')
+        .send({ email: 'invited@example.com', password: 'SecurePass1!', firstName: 'In', lastName: 'Vited', inviteToken: 'invite-token-1' })
+        .expect(201);
+
+      expect(res.body.user.email).toBe('invited@example.com');
+      expect(mockStorage.getInviteByToken).toHaveBeenCalledWith('invite-token-1');
+      expect(mockStorage.createUserWithPassword).toHaveBeenCalledWith(
+        expect.objectContaining({ email: 'invited@example.com', practiceId: 42, role: 'therapist' }),
+      );
+      expect(mockStorage.updateInviteStatus).toHaveBeenCalledWith(7, 'accepted', expect.any(Date));
+    });
+
+    it('still refuses an unknown or used invite token while the switch is off', async () => {
+      mockStorage.getUserByEmail.mockResolvedValue(undefined);
+      for (const invite of [null, { ...pendingInvite, status: 'accepted' }]) {
+        mockStorage.getInviteByToken.mockResolvedValue(invite);
+        const res = await request(app)
+          .post('/api/auth/register')
+          .send({ email: 'invited@example.com', password: 'SecurePass1!', inviteToken: 'invite-token-x' })
+          .expect(400);
+        expect(res.body.message).toBe('Invalid or expired invite');
+      }
+      expect(mockStorage.createUserWithPassword).not.toHaveBeenCalled();
+    });
+
+    it('still refuses an invite issued to a different address while the switch is off', async () => {
+      mockStorage.getUserByEmail.mockResolvedValue(undefined);
+      mockStorage.getInviteByToken.mockResolvedValue(pendingInvite);
+
+      const res = await request(app)
+        .post('/api/auth/register')
+        .send({ email: 'someone-else@example.com', password: 'SecurePass1!', inviteToken: 'invite-token-1' })
+        .expect(400);
+
+      expect(res.body.message).toBe('Email does not match invite');
+      expect(mockStorage.createUserWithPassword).not.toHaveBeenCalled();
+    });
+
+    it('leaves password reset for existing users working while the switch is off', async () => {
+      mockStorage.getUserByEmail.mockResolvedValue(undefined);
+      await request(app).post('/api/auth/forgot-password').send({ email: 'someone@example.com' }).expect(200);
     });
   });
 
