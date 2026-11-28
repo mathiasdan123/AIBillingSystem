@@ -17,6 +17,7 @@ import { RouteErrorBoundary as ErrorBoundary } from "@/components/RouteErrorBoun
 import AiBillingAssistant from "@/components/AiBillingAssistant";
 import VersionUpdateBanner from "@/components/VersionUpdateBanner";
 import { openBlanche } from "@/lib/blancheControl";
+import { clearSensitiveStorage } from "@/lib/clearSensitiveStorage";
 
 // Keep frequently used pages in the main bundle
 import Landing from "@/pages/landing";
@@ -381,6 +382,13 @@ function AuthErrorListener() {
         variant: 'destructive',
       });
       setTimeout(() => {
+        // The session is over: leave the tab as every other sign-out path
+        // leaves it (lib/clearSensitiveStorage). Only for a response whose
+        // status really is 401 -- the event is also raised for any error text
+        // that merely contains "401", and that must not wipe a draft.
+        if (typeof detail?.status === 'string' && /^401\b/.test(detail.status)) {
+          clearSensitiveStorage();
+        }
         window.location.href = '/api/login';
       }, 1500);
     };

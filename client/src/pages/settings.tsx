@@ -13,6 +13,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { isUnauthorizedError } from "@/lib/authUtils";
 import { apiRequest } from "@/lib/queryClient";
+import { clearSensitiveStorage } from "@/lib/clearSensitiveStorage";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -2328,7 +2329,7 @@ export default function Settings() {
                     </p>
                     <Button 
                       variant="outline"
-                      onClick={() => window.location.href = "/api/logout"}
+                      onClick={() => { clearSensitiveStorage(); window.location.href = "/api/logout"; }}
                     >
                       Sign Out
                     </Button>
