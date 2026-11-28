@@ -41,6 +41,7 @@ import { clearSensitiveStorage } from '@/lib/clearSensitiveStorage';
 import {
   GOAL_LINKS_CHANGED_WARNING,
   GOAL_LINKS_REJECTED_WARNING,
+  RESTORED_SAVED_NOTE_MESSAGE,
   SOAP_SAVE_DISCARD_ACTION,
   SOAP_SAVE_DISCARD_CONFIRM,
   SOAP_SAVE_REFUSED_IDS_DIFFER_NOTE,
@@ -582,6 +583,17 @@ describe('wording for a refused save request and for starting over', () => {
     expect(`${SOAP_SAVE_REFUSED_MESSAGE} ${SOAP_SAVE_DISCARD_CONFIRM}`).not.toMatch(/nothing was saved/i);
     expect(describeSoapSaveFailure({ kind: 'key_unavailable', soapNoteId: null }).message)
       .toBe('This save request could not be used. Nothing was saved by this attempt.');
+  });
+
+  it('every pointer to the earlier note names the Previous sessions panel for this patient, not the Recent Notes card', () => {
+    const pointer = /in the Previous sessions panel under Session Information for this patient/;
+    const changedContent = describeSoapSaveFailure({ kind: 'content_changed', soapNoteId: 600 }).message;
+    expect(changedContent).toMatch(/Review the saved note in the Previous sessions panel under Session Information for this patient\./);
+    expect(RESTORED_SAVED_NOTE_MESSAGE).toMatch(/Find it in the Previous sessions panel under Session Information for this patient;/);
+    for (const text of [changedContent, RESTORED_SAVED_NOTE_MESSAGE, SOAP_SAVE_DISCARD_CONFIRM]) {
+      expect(text).toMatch(pointer);
+      expect(text).not.toMatch(/Recent Notes/);
+    }
   });
 
   it('the "Start new note" confirmation is about unconfirmed goal links only', () => {

@@ -127,7 +127,7 @@ export const START_NEW_NOTE_LINKS_UNCONFIRMED_CONFIRM =
 
 /** The banner line for a saved note that was read back after a reload. */
 export const RESTORED_SAVED_NOTE_MESSAGE =
-  'This note was saved before the page was reloaded. Find it under Recent Notes; a claim created with it is on the Claims page. ' +
+  'This note was saved before the page was reloaded. Find it in the Previous sessions panel under Session Information for this patient; a claim created with it is on the Claims page. ' +
   'Use Start new note to write another note for this patient.';
 
 /**
@@ -312,7 +312,7 @@ export function describeSoapSaveFailure(failure: SoapSaveFailure): SoapSaveFailu
         title: 'A note was already saved from this form',
         message:
           'A note was already saved from this form, and its content differs from what is on screen now. ' +
-          'Nothing new was saved. Review the saved note under Recent Notes. ' +
+          'Nothing new was saved. Review the saved note in the Previous sessions panel under Session Information for this patient. ' +
           'If the content on screen should be kept as well, you can save it as a separate new note.',
         offerSeparateSave: true,
       };
