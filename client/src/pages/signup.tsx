@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -15,8 +15,26 @@ export default function SignupPage() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  // null while the availability check is in flight. If the check itself
+  // fails the form is shown; the server still decides on submit.
+  const [signupAvailable, setSignupAvailable] = useState<boolean | null>(null);
   const { toast } = useToast();
   const [, setLocation] = useLocation();
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/auth/signup-status')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!cancelled) setSignupAvailable(data ? data.selfSignupEnabled !== false : true);
+      })
+      .catch(() => {
+        if (!cancelled) setSignupAvailable(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,6 +93,35 @@ export default function SignupPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {signupAvailable === null && (
+            <p className="text-sm text-center text-slate-600" data-testid="signup-checking">
+              Loading...
+            </p>
+          )}
+          {signupAvailable === false && (
+            <div className="space-y-4" data-testid="signup-unavailable">
+              <p className="text-sm text-center text-slate-700">
+                New practice sign-up is by invitation at the moment. To get started, email{' '}
+                <a href="mailto:daniel@therapybillai.com" className="text-blue-600 hover:underline">
+                  daniel@therapybillai.com
+                </a>
+                .
+              </p>
+              <p className="text-sm text-center text-slate-600">
+                Already have an account?{' '}
+                <Link href="/" className="text-blue-600 hover:underline">
+                  Log in
+                </Link>
+              </p>
+              <Link href="/">
+                <Button variant="ghost" className="w-full">
+                  <ArrowLeft className="w-4 h-4 mr-2" />
+                  Back to Home
+                </Button>
+              </Link>
+            </div>
+          )}
+          {signupAvailable === true && (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="practiceName">Practice Name</Label>
@@ -177,6 +224,7 @@ export default function SignupPage() {
               </Button>
             </Link>
           </form>
+          )}
         </CardContent>
       </Card>
     </div>
