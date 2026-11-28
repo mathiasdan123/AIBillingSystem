@@ -571,6 +571,9 @@ describe('wording for a refused save request and for starting over', () => {
   it('the discard confirmation says the earlier save could not be re-checked and what discarding risks', () => {
     expect(SOAP_SAVE_DISCARD_CONFIRM).toMatch(/earlier save .* could not be re-checked/);
     expect(SOAP_SAVE_DISCARD_CONFIRM).toMatch(/second note/);
+    // Where to look for the earlier note: the selected patient's own notes, not the three-row Recent Notes card.
+    expect(SOAP_SAVE_DISCARD_CONFIRM).toMatch(/look in the Previous sessions panel under Session Information for this patient first/);
+    expect(SOAP_SAVE_DISCARD_CONFIRM).not.toMatch(/Recent Notes/);
     expect(SOAP_SAVE_DISCARD_CONFIRM).toMatch(/Discard this save request and start fresh\?$/);
     expect(SOAP_SAVE_REFUSED_MESSAGE).toMatch(/could not be re-checked/);
     expect(SOAP_SAVE_DISCARD_ACTION).toBe('Discard and start fresh');

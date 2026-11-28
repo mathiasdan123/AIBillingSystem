@@ -145,7 +145,7 @@ export const SOAP_SAVE_REFUSED_IDS_DIFFER_NOTE =
 export const SOAP_SAVE_DISCARD_ACTION = 'Discard and start fresh';
 export const SOAP_SAVE_DISCARD_CONFIRM =
   'The earlier save made with this save request could not be re-checked. ' +
-  'If it did go through, saving again can create a second note -- look under Recent Notes first. ' +
+  'If it did go through, saving again can create a second note -- look in the Previous sessions panel under Session Information for this patient first. ' +
   'Discard this save request and start fresh?';
 
 /** Shown instead of saving when the signed-in user is not known to the page. */
