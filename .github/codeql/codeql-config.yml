@@ -20,3 +20,27 @@
 query-filters:
   - exclude:
       id: js/sensitive-get-query
+
+# Test files are not scanned, approved by Daniel 2026-12-01.
+#
+# Why: the database-backed suites build a local supertest app with an
+# in-memory session and a plain-HTTP cookie, which is what a test harness
+# needs and exactly what "missing CSRF middleware" and "clear text
+# transmission of sensitive cookie" flag. Each new suite raised the same two
+# alerts on its own setup lines, and each had to be dismissed by hand.
+#
+# What this covers: every __tests__ directory and any *.test.ts / *.test.tsx
+# file. None of it ships: .dockerignore drops `*.test.*` and `__tests__`,
+# tsconfig excludes `**/*.test.ts`, and no application file imports from a
+# test path. The one non-test file in those directories is the client
+# suite's jsdom setup (client/src/__tests__/setup.ts).
+#
+# What it costs: anything placed in a __tests__ directory or named
+# *.test.ts(x) is invisible to CodeQL, so application code must never live
+# there. The Playwright specs under e2e/ are still scanned, as is everything
+# under server/, client/, shared/, scripts/ and lambda/ outside these
+# patterns.
+paths-ignore:
+  - '**/__tests__/**'
+  - '**/*.test.ts'
+  - '**/*.test.tsx'
