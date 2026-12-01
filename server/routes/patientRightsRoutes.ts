@@ -5,6 +5,7 @@ import { auditLog, patients } from '@shared/schema';
 import { eq, and, desc } from 'drizzle-orm';
 import { logAuditEvent } from '../middleware/auditMiddleware';
 import { isAuthenticated } from '../replitAuth';
+import { isOwnedByCaller } from '../utils/clinicalOwnership';
 
 async function isAdmin(req: Request, res: Response, next: NextFunction) {
   try {
@@ -20,6 +21,17 @@ async function isAdmin(req: Request, res: Response, next: NextFunction) {
   } catch (err) {
     return res.status(500).json({ error: 'Failed to verify admin status' });
   }
+}
+
+/** The decisions a reviewer may record on an amendment request. */
+const AMENDMENT_REVIEW_STATUSES = ['approved', 'denied', 'extended'];
+
+/** A positive whole-number id from a route or query value; null for anything else. */
+function parseRouteId(value: unknown): number | null {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  if (!/^[1-9]\d{0,9}$/.test(text)) return null;
+  const id = Number(text);
+  return id <= 2147483647 ? id : null;
 }
 
 function verifyPracticeAccess(user: any, patient: any, res: Response): boolean {
@@ -223,15 +235,23 @@ export function registerPatientRightsRoutes(app: Express) {
   // PATCH /api/amendment-requests/:id — admin approve/deny/extend
   app.patch('/api/amendment-requests/:id', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseRouteId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
+      // The request must belong to the caller's practice (platform admin
+      // exempt). Another practice's request is answered exactly like a
+      // missing one, and nothing else about it is read, written or audited.
       const existing = await storage.getAmendmentRequest(id);
-      if (!existing) return res.status(404).json({ error: 'Amendment request not found' });
+      if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
+        return res.status(404).json({ error: 'Amendment request not found' });
+      }
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
-      const { status, denialReason } = req.body;
+      const { status, denialReason } = req.body ?? {};
 
+      if (!AMENDMENT_REVIEW_STATUSES.includes(status)) {
+        return res.status(400).json({ error: `Invalid status. Must be one of: ${AMENDMENT_REVIEW_STATUSES.join(', ')}` });
+      }
       if (status === 'denied' && !denialReason) {
         return res.status(400).json({ error: 'denialReason is required when denying an amendment' });
       }
@@ -277,7 +297,14 @@ export function registerPatientRightsRoutes(app: Express) {
   // GET /api/admin/audit-integrity-check — verify hash chain
   app.get('/api/admin/audit-integrity-check', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+      // The audit log is one hash chain across every practice, and the
+      // result names a row of that chain, so there is no practice-scoped
+      // version of this check: only a platform admin may run it.
+      if (!(req as any).isPlatformAdmin) {
+        return res.status(403).json({ error: 'Forbidden: platform admin access required' });
+      }
+
+      const limit = parseRouteId(req.query.limit) ?? undefined;
       const result = await storage.verifyAuditLogIntegrity(limit);
 
       await logAuditEvent({
