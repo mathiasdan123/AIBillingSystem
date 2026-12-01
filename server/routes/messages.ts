@@ -21,8 +21,30 @@ import { Router } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { isOwnedByCaller } from '../utils/clinicalOwnership';
 
 const router = Router();
+
+/** A positive whole-number id from a route or body value; null for anything else. */
+function parseRecordId(value: unknown): number | null {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  if (!/^[1-9]\d{0,9}$/.test(text)) return null;
+  const id = Number(text);
+  return Number.isSafeInteger(id) && id <= 2147483647 ? id : null;
+}
+
+/**
+ * The conversation with this id when the caller may act on it, else null.
+ * A conversation of another practice is answered exactly like one that does
+ * not exist, and nothing else about it is loaded or changed.
+ */
+async function loadOwnedConversation(req: any, rawId: unknown) {
+  const id = parseRecordId(rawId);
+  if (id === null) return null;
+  const conversation = await storage.getConversation(id);
+  if (!conversation || !isOwnedByCaller(req, conversation.practiceId)) return null;
+  return conversation;
+}
 
 // Helper to get authorized practiceId from request
 const getAuthorizedPracticeId = (req: any): number => {
@@ -78,7 +100,11 @@ router.get('/messages/conversations', isAuthenticated, async (req: any, res) => 
 // Get a single conversation with messages
 router.get('/messages/conversations/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const id = parseInt(req.params.id);
+    const owned = await loadOwnedConversation(req, req.params.id);
+    if (!owned) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+    const id = owned.id;
     const data = await storage.getConversationWithMessages(id);
 
     if (!data) {
@@ -100,15 +126,17 @@ router.post('/messages/conversations', isAuthenticated, async (req: any, res) =>
   try {
     const practiceId = getAuthorizedPracticeId(req);
     const therapistId = req.user?.claims?.sub;
-    const { patientId, subject, initialMessage } = req.body;
+    const { subject, initialMessage } = req.body;
 
-    if (!patientId) {
+    if (!req.body.patientId) {
       return res.status(400).json({ message: 'Patient ID is required' });
     }
+    const patientId = parseRecordId(req.body.patientId);
 
-    // Get patient to verify they exist
-    const patient = await storage.getPatient(patientId);
-    if (!patient) {
+    // The patient must exist and belong to the practice the conversation is
+    // created in; another practice's patient is answered like a missing one.
+    const patient = patientId === null ? undefined : await storage.getPatient(patientId);
+    if (!patient || patientId === null || patient.practiceId !== practiceId) {
       return res.status(404).json({ message: 'Patient not found' });
     }
 
@@ -170,7 +198,6 @@ router.post('/messages/conversations', isAuthenticated, async (req: any, res) =>
 // Send a message in a conversation
 router.post('/messages/conversations/:id/messages', isAuthenticated, async (req: any, res) => {
   try {
-    const conversationId = parseInt(req.params.id);
     const therapistId = req.user?.claims?.sub;
     const { content, attachments } = req.body;
 
@@ -178,10 +205,11 @@ router.post('/messages/conversations/:id/messages', isAuthenticated, async (req:
       return res.status(400).json({ message: 'Message content is required' });
     }
 
-    const conversation = await storage.getConversation(conversationId);
+    const conversation = await loadOwnedConversation(req, req.params.id);
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
     }
+    const conversationId = conversation.id;
 
     const user = await storage.getUser(therapistId);
 
@@ -214,8 +242,11 @@ router.post('/messages/conversations/:id/messages', isAuthenticated, async (req:
 // Archive a conversation
 router.patch('/messages/conversations/:id/archive', isAuthenticated, async (req: any, res) => {
   try {
-    const id = parseInt(req.params.id);
-    const conversation = await storage.archiveConversation(id);
+    const owned = await loadOwnedConversation(req, req.params.id);
+    if (!owned) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+    const conversation = await storage.archiveConversation(owned.id);
     res.json(conversation);
   } catch (error) {
     logger.error('Error archiving conversation', { error: error instanceof Error ? error.message : String(error) });
