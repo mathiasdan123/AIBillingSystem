@@ -3,6 +3,7 @@ import { storage } from '../storage';
 import { stripImmutable } from '../utils/sanitizeUpdate';
 import { logAuditEvent } from '../middleware/auditMiddleware';
 import { isAuthenticated } from '../replitAuth';
+import { parseIncidentId, loadOwnedIncident } from '../utils/incidentAccess';
 import {
   sendPatientBreachNotification,
   generateStateAgNotificationLetter,
@@ -263,10 +264,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // GET /api/breach-management/incidents/:id — get single incident
   app.get('/api/breach-management/incidents/:id', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const incident = await storage.getBreachIncident(id);
+      const incident = await loadOwnedIncident(req, id);
       if (!incident) return res.status(404).json({ error: 'Breach incident not found' });
 
       return res.json(incident);
@@ -279,10 +280,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // PATCH /api/breach-management/incidents/:id — update incident (status transitions, fields)
   app.patch('/api/breach-management/incidents/:id', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const existing = await storage.getBreachIncident(id);
+      const existing = await loadOwnedIncident(req, id);
       if (!existing) return res.status(404).json({ error: 'Breach incident not found' });
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
@@ -328,10 +329,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // POST /api/breach-management/incidents/:id/notify-individuals — send patient notifications
   app.post('/api/breach-management/incidents/:id/notify-individuals', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const incident = await storage.getBreachIncident(id);
+      const incident = await loadOwnedIncident(req, id);
       if (!incident) return res.status(404).json({ error: 'Breach incident not found' });
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
@@ -395,10 +396,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // POST /api/breach-management/incidents/:id/notify-hhs — generate HHS report data
   app.post('/api/breach-management/incidents/:id/notify-hhs', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const incident = await storage.getBreachIncident(id);
+      const incident = await loadOwnedIncident(req, id);
       if (!incident) return res.status(404).json({ error: 'Breach incident not found' });
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
@@ -465,10 +466,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // POST /api/breach-management/incidents/:id/notify-state-ag — generate state AG letter
   app.post('/api/breach-management/incidents/:id/notify-state-ag', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const incident = await storage.getBreachIncident(id);
+      const incident = await loadOwnedIncident(req, id);
       if (!incident) return res.status(404).json({ error: 'Breach incident not found' });
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
@@ -534,10 +535,10 @@ export function registerBreachManagementRoutes(app: Express) {
   // POST /api/breach-management/incidents/:id/notify-media — flag media notification
   app.post('/api/breach-management/incidents/:id/notify-media', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
+      const id = parseIncidentId(req.params.id);
+      if (id === null) return res.status(400).json({ error: 'Invalid ID' });
 
-      const incident = await storage.getBreachIncident(id);
+      const incident = await loadOwnedIncident(req, id);
       if (!incident) return res.status(404).json({ error: 'Breach incident not found' });
 
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
