@@ -102,10 +102,10 @@ jobs:
           CLAIM_COHORT_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/demo_provision
         run: npm run test:claim-cohort
 
-      # Eleven more database-backed suites against the same Postgres service:
+      # Twelve more database-backed suites against the same Postgres service:
       # practice ownership checks on the clinical, treatment-plan, session,
-      # SOAP note, messaging, incident and review routes, the SOAP signing
-      # rules, and SOAP save operations.
+      # SOAP note, messaging, incident, review, invite and insight routes, the
+      # SOAP signing rules, and SOAP save operations.
       # Each suite needs its own EMPTY database: it generates the schema from
       # shared/schema.ts, runs, and drops it again. Like the two suites above
       # they self-skip without their variable, so `npm test` never needs a
@@ -121,11 +121,11 @@ jobs:
             for (const name of process.argv.slice(1)) await client.query('CREATE DATABASE ' + name);
             await client.end();
           })().catch((error) => { console.error(error); process.exit(1); });
-          " ci_clinical ci_clinical_routing ci_soap_ownership ci_soap_list_sign ci_soap_cosign ci_soap_pending_cosign ci_soap_signing ci_soap_save ci_messaging ci_incident_routes ci_review_routes
+          " ci_clinical ci_clinical_routing ci_soap_ownership ci_soap_list_sign ci_soap_cosign ci_soap_pending_cosign ci_soap_signing ci_soap_save ci_messaging ci_incident_routes ci_review_routes ci_account_scope
 
       # One file at a time: the suites open their own connection pools, and
       # together they could exceed the service's connection limit. The last
-      # command fails the step if any of the eleven files, or any single test
+      # command fails the step if any of the twelve files, or any single test
       # in them, was skipped -- a mistyped variable name here would otherwise
       # turn a suite back into a silent pass. It reads each test's own status
       # because the report's summary counts skipped tests as passed.
@@ -142,6 +142,7 @@ jobs:
           MESSAGING_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_messaging
           INCIDENT_ROUTES_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_incident_routes
           REVIEW_ROUTES_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_review_routes
+          ACCOUNT_SCOPE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_account_scope
           # Quoted: an all-digit value is a YAML integer, which arrived as "0".
           PHI_ENCRYPTION_KEY: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
           SESSION_SECRET: ci-database-suites-session-secret-not-a-real-secret
@@ -154,8 +155,8 @@ jobs:
           const passed = report.testResults.reduce((n, file) => n + passedIn(file), 0);
           const files = report.testResults.filter((file) => passedIn(file) > 0).length;
           console.log('files with passing tests: ' + files + ', tests passed: ' + passed + ', not passed: ' + (tests - passed));
-          if (files !== 11 || passed !== tests) {
-            console.error('Expected all 11 database-backed suites to run with nothing skipped.');
+          if (files !== 12 || passed !== tests) {
+            console.error('Expected all 12 database-backed suites to run with nothing skipped.');
             process.exit(1);
           }
           " "$RUNNER_TEMP/database-suites.json"

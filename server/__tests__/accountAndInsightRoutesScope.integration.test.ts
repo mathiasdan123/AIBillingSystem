@@ -1,0 +1,441 @@
+/**
+ * Practice scope on the staff invite routes (routes/auth.ts) and the AI
+ * insights routes (routes/ai-insights.ts), against a real PostgreSQL with
+ * real signed-in sessions:
+ *
+ *   POST /api/invites                 an invite is created only in the
+ *                                     inviter's own practice
+ *   POST /api/invites/:token/accept   an invite is accepted only by the
+ *                                     account it was addressed to, in the
+ *                                     invite's practice
+ *   /api/ai-insights/*                act in the caller's own practice only
+ *
+ * What is real here:
+ *  - both routers, mounted at the prefixes server/routes.ts registers them
+ *    under, and the REAL /api/auth/register route that turns an invite into
+ *    an account;
+ *  - authentication: express-session + passport with the same pass-through
+ *    serializers as setupAuth(), the REAL /api/auth/login route (password
+ *    login, argon2 hashes), the REAL isAuthenticated middleware and the
+ *    invite routes' own admin guard, so the caller's practice and role are
+ *    re-read from the database on every request;
+ *  - storage, PHI encryption and the database.
+ *
+ * What is not (by design):
+ *  - the insight generation service is a stub, so no model is ever called;
+ *  - the logger and outbound email are mocked;
+ *  - the login and registration rate limiters are pass-throughs (this file
+ *    signs in more accounts from one address than the login limiter allows);
+ *  - the session store is in-memory with a non-secure cookie (supertest
+ *    speaks plain HTTP);
+ *  - the global /api middleware (audit, MFA) and the other routers from
+ *    registerRoutes() are not mounted. Where the two routers are mounted is
+ *    checked by a source scan below.
+ *
+ * Refusals are asserted as a status plus unchanged rows. Synthetic data only.
+ *
+ * Self-skips unless ACCOUNT_SCOPE_DATABASE_URL is set (an EMPTY local scratch
+ * Postgres). The full schema is generated into it and dropped after.
+ */
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import express, { type Express } from 'express';
+import request from 'supertest';
+import session from 'express-session';
+import passport from 'passport';
+import { execFileSync } from 'child_process';
+import { mkdtempSync, readdirSync, readFileSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
+import { Client, Pool } from 'pg';
+
+const DB_URL = process.env.ACCOUNT_SCOPE_DATABASE_URL ?? '';
+const run = DB_URL ? describe : describe.skip;
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat(64);
+// Deterministic allowlist for this file rather than the real default.
+process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test';
+
+const { generateInsights } = vi.hoisted(() => ({ generateInsights: vi.fn() }));
+
+vi.mock('../services/logger', () => ({
+  default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+}));
+vi.mock('../email', () => ({
+  sendPasswordResetEmail: vi.fn(),
+  sendEmailVerificationEmail: vi.fn(),
+  sendSecurityAlertEmail: vi.fn(),
+}));
+vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../services/aiLearningService', () => ({
+  generateInsights,
+  getRecommendationsForClaim: vi.fn().mockResolvedValue([]),
+}));
+vi.mock('../middleware/rate-limiter', async (importOriginal) => {
+  const pass = (_req: any, _res: any, next: any) => next();
+  return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass };
+});
+vi.mock('../db', async () => {
+  const url = process.env.ACCOUNT_SCOPE_DATABASE_URL ?? '';
+  if (!url) return { db: {}, pool: null, dbReady: Promise.resolve(), getDb: async () => ({}), getPool: () => null };
+  const { Pool: P } = await import('pg');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const pool = new P({ connectionString: url });
+  const db = drizzle(pool);
+  return { db, pool, dbReady: Promise.resolve(), getDb: async () => db, getPool: () => pool };
+});
+
+async function applySchema(url: string): Promise<void> {
+  const out = mkdtempSync(path.join(tmpdir(), 'account-scope-schema-'));
+  execFileSync(
+    'npx',
+    ['drizzle-kit', 'generate', '--dialect', 'postgresql', '--schema', 'shared/schema.ts', '--out', out],
+    { cwd: REPO_ROOT, stdio: 'pipe', timeout: 180_000 },
+  );
+  const sqlFile = readdirSync(out).find((f) => f.endsWith('.sql'));
+  if (!sqlFile) throw new Error(`drizzle-kit generate produced no SQL in ${out}`);
+  const statements = readFileSync(path.join(out, sqlFile), 'utf8')
+    .split('--> statement-breakpoint')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const existing = await client.query(
+      "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'",
+    );
+    if (existing.rows[0].n > 0) throw new Error('ACCOUNT_SCOPE_DATABASE_URL must point at an empty database');
+    for (const statement of statements) await client.query(statement);
+  } finally {
+    await client.end();
+  }
+}
+
+type Agent = request.SuperAgentTest;
+
+run('invite and insight routes: practice scope against real Postgres', () => {
+  let pool: Pool;
+  let app: Express;
+  let storage: any;
+  let asAdminA: Agent;
+  let asTherapistA: Agent;
+  let asAdminB: Agent;
+  let asTherapistB: Agent;
+  let asPlatform: Agent; // platform admin, member of practice B
+  let asNoPractice: Agent; // admin who belongs to no practice
+
+  const PRACTICE_A = 99001;
+  const PRACTICE_B = 99002;
+  const PASSWORD = 'Synthetic-Fixture-Passw0rd!';
+  const PAYER_A = 'SYN-PAYER-A';
+  const PAYER_B = 'SYN-PAYER-B';
+
+  const ids: Record<string, string> = {};
+  let insightA: number;
+  let insightA2: number; // dismissed by its own practice below
+  let insightB: number;
+
+  async function q(sql: string, params: any[] = []) {
+    return (await pool.query(sql, params)).rows;
+  }
+  /** Everything a refused request could have changed, as one comparable value. */
+  async function snapshot() {
+    return {
+      invites: await q('SELECT id, practice_id, email, role, status, invited_by_id, accepted_at FROM invites ORDER BY id'),
+      users: await q('SELECT id, practice_id, role FROM users ORDER BY id'),
+      insights: await q('SELECT id, practice_id, is_active FROM ai_model_insights ORDER BY id'),
+      learning: (await q('SELECT count(*)::int AS n FROM ai_learning_data'))[0].n,
+    };
+  }
+  async function expectNoChange(attempt: () => Promise<void>) {
+    const before = await snapshot();
+    await attempt();
+    expect(await snapshot()).toEqual(before);
+  }
+  const userRow = async (id: string) => (await q('SELECT id, practice_id, role FROM users WHERE id = $1', [id]))[0];
+  const inviteRow = async (id: number) => (await q('SELECT * FROM invites WHERE id = $1', [id]))[0];
+  const pendingInvitesIn = async (practiceId: number) =>
+    (await q("SELECT count(*)::int AS n FROM invites WHERE practice_id = $1 AND status = 'pending'", [practiceId]))[0].n as number;
+  /** A pending invite written straight to the table, as if created earlier. */
+  const seedInvite = async (practiceId: number, email: string, role: string, invitedBy: string, token: string) =>
+    (await storage.createInvite({
+      practiceId, email, role, token, invitedById: invitedBy, status: 'pending', expiresAt: new Date(Date.now() + 86_400_000),
+    })).id as number;
+
+  beforeAll(async () => {
+    await applySchema(DB_URL);
+    pool = new Pool({ connectionString: DB_URL });
+
+    ({ storage } = await import('../storage'));
+    const { hashPassword } = await import('../services/passwordService');
+
+    await q('INSERT INTO practices (id, name) VALUES ($1,$2), ($3,$4)', [PRACTICE_A, 'Synthetic A', PRACTICE_B, 'Synthetic B']);
+
+    const passwordHash = await hashPassword(PASSWORD);
+    const mkUser = async (key: string, practiceId: number | undefined, role: string) => {
+      ids[key] = (await storage.createUserWithPassword({
+        email: `${key}@synthetic.test`, passwordHash, firstName: 'Syn', lastName: key, practiceId, role,
+      })).id as string;
+    };
+    await mkUser('admin-a', PRACTICE_A, 'admin');
+    await mkUser('therapist-a', PRACTICE_A, 'therapist');
+    await mkUser('admin-b', PRACTICE_B, 'admin');
+    await mkUser('therapist-b', PRACTICE_B, 'therapist');
+    await mkUser('platform-admin', PRACTICE_B, 'admin');
+    await mkUser('no-practice', undefined, 'admin');
+
+    const mkInsight = async (practiceId: number, payer: string) =>
+      (await q(
+        `INSERT INTO ai_model_insights (practice_id, insight_type, payer_name, title, description, confidence, data_points)
+         VALUES ($1, 'denial_pattern', $2, $3, 'synthetic description', 0.80, 5) RETURNING id`,
+        [practiceId, payer, `synthetic insight ${payer}`],
+      ))[0].id as number;
+    insightA = await mkInsight(PRACTICE_A, PAYER_A);
+    insightA2 = await mkInsight(PRACTICE_A, PAYER_A);
+    insightB = await mkInsight(PRACTICE_B, PAYER_B);
+    for (const [practiceId, payer] of [[PRACTICE_A, PAYER_A], [PRACTICE_A, PAYER_A], [PRACTICE_B, PAYER_B]] as Array<[number, string]>) {
+      await q(
+        `INSERT INTO ai_learning_data (practice_id, cpt_code, icd10_code, payer_name, submitted_amount, paid_amount, outcome, denial_reason)
+         VALUES ($1, '97530', 'F84.0', $2, 100.00, 0.00, 'denied', $3)`,
+        [practiceId, payer, `synthetic reason ${payer}`],
+      );
+    }
+
+    generateInsights.mockResolvedValue({ generated: 0, openAiAvailable: false });
+
+    const { default: localAuthRoutes } = await import('../routes/localAuth');
+    const { default: authRouter } = await import('../routes/auth');
+    const { default: aiInsightsRouter } = await import('../routes/ai-insights');
+
+    app = express();
+    app.use(express.json());
+    app.use(session({
+      secret: 'synthetic-test-session-secret-at-least-32-characters',
+      resave: false,
+      saveUninitialized: false,
+      rolling: true,
+      name: 'therapybill.sid',
+      cookie: { httpOnly: true, secure: false, sameSite: 'lax' },
+    }));
+    app.use(passport.initialize());
+    app.use(passport.session());
+    passport.serializeUser((user: any, cb) => cb(null, user));
+    passport.deserializeUser((user: any, cb) => cb(null, user));
+    app.use('/api/auth', localAuthRoutes);
+    app.use('/api', authRouter);
+    app.use('/api/ai-insights', aiInsightsRouter);
+
+    const login = async (key: string) => {
+      const agent = request.agent(app);
+      const res = await agent.post('/api/auth/login').send({ email: `${key}@synthetic.test`, password: PASSWORD });
+      expect(res.status, `login ${key}`).toBe(200);
+      return agent;
+    };
+    asAdminA = await login('admin-a');
+    asTherapistA = await login('therapist-a');
+    asAdminB = await login('admin-b');
+    asTherapistB = await login('therapist-b');
+    asPlatform = await login('platform-admin');
+    asNoPractice = await login('no-practice');
+  }, 180_000);
+
+  afterAll(async () => {
+    if (pool) {
+      await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;').catch(() => {});
+      await pool.end();
+    }
+    const mocked: any = await import('../db');
+    if (mocked.pool) await mocked.pool.end().catch(() => {});
+  });
+
+  it('the two routers are mounted where this file mounts them', () => {
+    const routesTs = readFileSync(path.join(REPO_ROOT, 'server', 'routes.ts'), 'utf8');
+    expect([...routesTs.matchAll(/app\.use\('([^']+)',\s*authRouter\)/g)].map((m) => m[1])).toEqual(['/api']);
+    expect([...routesTs.matchAll(/app\.use\('([^']+)',\s*aiInsightsRouter\)/g)].map((m) => m[1])).toEqual(['/api/ai-insights']);
+    const dir = path.join(REPO_ROOT, 'server', 'routes');
+    const declaring = readdirSync(dir)
+      .filter((f) => f.endsWith('.ts'))
+      .filter((f) => /\.post\(\s*['"`]\/invites/.test(readFileSync(path.join(dir, f), 'utf8')));
+    expect(declaring).toEqual(['auth.ts']);
+  });
+
+  it('an unauthenticated request is refused everywhere', async () => {
+    await expectNoChange(async () => {
+      expect((await request(app).post('/api/invites').send({ email: 'x@synthetic.test' })).status).toBe(401);
+      expect((await request(app).post('/api/invites/any-token/accept').send({})).status).toBe(401);
+      expect((await request(app).get('/api/ai-insights')).status).toBe(401);
+      expect((await request(app).delete(`/api/ai-insights/${insightA}`)).status).toBe(401);
+    });
+  });
+
+  describe('creating an invite', () => {
+    it('is refused when it names another practice: no invite exists there and no account can be made from it', async () => {
+      await expectNoChange(async () => {
+        const res = await asAdminA.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_B });
+        expect(res.status).toBe(403);
+        expect(res.body).not.toHaveProperty('invite');
+        expect((await asAdminA.post(`/api/invites?practiceId=${PRACTICE_B}`).send({ email: 'outsider@synthetic.test', role: 'therapist', practiceId: String(PRACTICE_B) })).status).toBe(403);
+        expect((await asAdminB.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_A })).status).toBe(403);
+      });
+      expect(await pendingInvitesIn(PRACTICE_B)).toBe(0);
+      expect(await pendingInvitesIn(PRACTICE_A)).toBe(0);
+
+      // With no invite, the address cannot be registered into either practice.
+      await expectNoChange(async () => {
+        const res = await request(app).post('/api/auth/register').send({
+          email: 'outsider@synthetic.test', password: PASSWORD, firstName: 'Syn', lastName: 'Outsider', inviteToken: 'not-a-real-token',
+        });
+        expect(res.status).toBe(400);
+      });
+    });
+
+    it('a platform admin and an admin with no practice are held to the same rule', async () => {
+      await expectNoChange(async () => {
+        expect((await asPlatform.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_A })).status).toBe(403);
+        expect((await asNoPractice.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_A })).status).toBe(403);
+        expect((await asNoPractice.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin' })).status).toBe(400);
+      });
+    });
+
+    it('a non-admin cannot create one', async () => {
+      await expectNoChange(async () => {
+        expect((await asTherapistA.post('/api/invites').send({ email: 'outsider@synthetic.test' })).status).toBe(403);
+      });
+    });
+
+    it("in the inviter's own practice it works, and registering with it lands the account in that practice", async () => {
+      const res = await asAdminA.post('/api/invites').send({ email: 'new-hire-a@synthetic.test', role: 'billing', practiceId: PRACTICE_A });
+      expect(res.status).toBe(200);
+      const row = await inviteRow(res.body.invite.id);
+      expect(row).toMatchObject({ practice_id: PRACTICE_A, email: 'new-hire-a@synthetic.test', role: 'billing', status: 'pending', invited_by_id: ids['admin-a'] });
+      expect(await pendingInvitesIn(PRACTICE_B)).toBe(0);
+
+      const registered = await request(app).post('/api/auth/register').send({
+        email: 'new-hire-a@synthetic.test', password: PASSWORD, firstName: 'Syn', lastName: 'NewHire', inviteToken: res.body.invite.token,
+      });
+      expect(registered.status).toBe(201);
+      expect(await userRow(registered.body.user.id)).toMatchObject({ practice_id: PRACTICE_A, role: 'billing' });
+      expect((await inviteRow(res.body.invite.id)).status).toBe('accepted');
+
+      // Omitting the practice defaults to the inviter's own.
+      const omitted = await asAdminB.post('/api/invites').send({ email: 'new-hire-b@synthetic.test', role: 'therapist' });
+      expect(omitted.status).toBe(200);
+      expect(await inviteRow(omitted.body.invite.id)).toMatchObject({ practice_id: PRACTICE_B, role: 'therapist' });
+    });
+  });
+
+  describe('accepting an invite', () => {
+    it("is refused for a signed-in user of another practice: their role and the invite are unchanged", async () => {
+      const inviteId = await seedInvite(PRACTICE_A, 'someone-new@synthetic.test', 'admin', ids['admin-a'], 'tok-a-admin');
+      await expectNoChange(async () => {
+        const res = await asTherapistB.post('/api/invites/tok-a-admin/accept').send({});
+        expect(res.status).toBe(403);
+        expect(res.body).not.toHaveProperty('role');
+        expect((await asAdminB.post('/api/invites/tok-a-admin/accept').send({})).status).toBe(403);
+        expect((await asPlatform.post('/api/invites/tok-a-admin/accept').send({})).status).toBe(403);
+        expect((await asNoPractice.post('/api/invites/tok-a-admin/accept').send({})).status).toBe(403);
+      });
+      expect(await userRow(ids['therapist-b'])).toMatchObject({ practice_id: PRACTICE_B, role: 'therapist' });
+      expect((await inviteRow(inviteId)).status).toBe('pending');
+    });
+
+    it('is refused when the address matches but the account is in another practice', async () => {
+      const inviteId = await seedInvite(PRACTICE_A, 'therapist-b@synthetic.test', 'admin', ids['admin-a'], 'tok-a-for-b');
+      await expectNoChange(async () => {
+        expect((await asTherapistB.post('/api/invites/tok-a-for-b/accept').send({})).status).toBe(403);
+      });
+      expect(await userRow(ids['therapist-b'])).toMatchObject({ practice_id: PRACTICE_B, role: 'therapist' });
+      expect((await inviteRow(inviteId)).status).toBe('pending');
+    });
+
+    it('is refused when the practice matches but the invite was addressed to someone else', async () => {
+      await expectNoChange(async () => {
+        expect((await asTherapistA.post('/api/invites/tok-a-admin/accept').send({})).status).toBe(403);
+      });
+      expect((await userRow(ids['therapist-a'])).role).toBe('therapist');
+    });
+
+    it("is accepted by the account it was addressed to, in the invite's practice", async () => {
+      const inviteId = await seedInvite(PRACTICE_A, 'Therapist-A@Synthetic.Test', 'billing', ids['admin-a'], 'tok-a-match');
+      const res = await asTherapistA.post('/api/invites/tok-a-match/accept').send({});
+      expect(res.status).toBe(200);
+      expect(await userRow(ids['therapist-a'])).toMatchObject({ practice_id: PRACTICE_A, role: 'billing' });
+      expect((await inviteRow(inviteId)).status).toBe('accepted');
+      expect(await userRow(ids['therapist-b'])).toMatchObject({ practice_id: PRACTICE_B, role: 'therapist' });
+    });
+  });
+
+  describe('AI insights', () => {
+    const NAMED: Array<[string, () => Agent, number, string, string]> = [
+      ['an admin', () => asAdminB, PRACTICE_A, PAYER_B, PAYER_A],
+      ['a non-admin', () => asTherapistB, PRACTICE_A, PAYER_B, PAYER_A],
+      ['a platform admin', () => asPlatform, PRACTICE_A, PAYER_B, PAYER_A],
+      ['an admin, in the other direction', () => asAdminA, PRACTICE_B, PAYER_A, PAYER_B],
+    ];
+    for (const [who, agent, named, ownPayer, otherPayer] of NAMED) {
+      it(`${who} naming another practice still gets only their own practice's data`, async () => {
+        const own = named === PRACTICE_A ? PRACTICE_B : PRACTICE_A;
+        await expectNoChange(async () => {
+          const list = await agent().get(`/api/ai-insights?practiceId=${named}`);
+          expect(list.status).toBe(200);
+          expect(list.body.insights.length).toBeGreaterThan(0);
+          expect(list.body.insights.map((i: any) => i.practiceId)).toEqual(list.body.insights.map(() => own));
+          expect(list.text).not.toContain(otherPayer);
+
+          const outcomes = await agent().get(`/api/ai-insights/historical-outcomes?practiceId=${named}`);
+          expect(outcomes.status).toBe(200);
+          expect(outcomes.body.meta.practiceId).toBe(own);
+          expect(outcomes.body.outcomes.length).toBeGreaterThan(0);
+          expect(outcomes.body.outcomes.map((o: any) => o.practiceId)).toEqual(outcomes.body.outcomes.map(() => own));
+          expect(outcomes.text).toContain(ownPayer);
+          expect(outcomes.text).not.toContain(otherPayer);
+
+          const dashboard = await agent().get(`/api/ai-insights/dashboard?practiceId=${named}`);
+          expect(dashboard.status).toBe(200);
+          expect(dashboard.text).not.toContain(otherPayer);
+
+          generateInsights.mockClear();
+          const generated = await agent().post(`/api/ai-insights/generate?practiceId=${named}`).send({ practiceId: named });
+          expect(generated.status).toBe(200);
+          expect(generateInsights.mock.calls).toEqual([[own]]);
+        });
+      });
+    }
+
+    it("dismissing another practice's insight is answered as not found and leaves it active", async () => {
+      await expectNoChange(async () => {
+        for (const agent of [asAdminB, asTherapistB, asPlatform]) {
+          expect((await agent.delete(`/api/ai-insights/${insightA}?practiceId=${PRACTICE_A}`)).status).toBe(404);
+          expect((await agent.delete(`/api/ai-insights/${insightA}`)).status).toBe(404);
+        }
+        expect((await asAdminA.delete(`/api/ai-insights/${insightB}?practiceId=${PRACTICE_B}`)).status).toBe(404);
+      });
+    });
+
+    it('a caller who belongs to no practice is refused on every route', async () => {
+      generateInsights.mockClear();
+      await expectNoChange(async () => {
+        for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
+          expect((await asNoPractice.get(`/api/ai-insights${query}`)).status, query).toBe(403);
+          expect((await asNoPractice.get(`/api/ai-insights/dashboard${query}`)).status, query).toBe(403);
+          expect((await asNoPractice.get(`/api/ai-insights/historical-outcomes${query}`)).status, query).toBe(403);
+          expect((await asNoPractice.post(`/api/ai-insights/generate${query}`)).status, query).toBe(403);
+          expect((await asNoPractice.delete(`/api/ai-insights/${insightA}${query}`)).status, query).toBe(403);
+        }
+      });
+      expect(generateInsights).not.toHaveBeenCalled();
+    });
+
+    it("the caller's own practice is unchanged: the page data loads and an insight can be dismissed", async () => {
+      const list = await asAdminA.get('/api/ai-insights');
+      expect(list.status).toBe(200);
+      expect(list.body.insights.map((i: any) => i.id).sort()).toEqual([insightA, insightA2].sort());
+      expect(list.body.summary.dataPointsAnalyzed).toBe(2);
+
+      expect((await asAdminA.delete(`/api/ai-insights/${insightA2}`)).status).toBe(200);
+      expect(await q('SELECT id, is_active FROM ai_model_insights ORDER BY id')).toEqual([
+        { id: insightA, is_active: true }, { id: insightA2, is_active: false }, { id: insightB, is_active: true },
+      ]);
+    });
+  });
+});

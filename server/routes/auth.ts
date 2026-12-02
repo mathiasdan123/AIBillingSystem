@@ -569,11 +569,24 @@ router.get('/mfa/status', isAuthenticated, async (req: any, res) => {
 
 router.post('/invites', isAuthenticated, isAdmin, async (req: any, res) => {
   try {
-    // Default to the inviter's own practice — the onboarding wizard (and any
-    // sane client) invites into the practice it belongs to.
+    // An invite is always created in the inviter's own practice. The clients
+    // send their own practice id (the onboarding wizard may omit it); a
+    // request that names any other practice is refused, for every caller.
     const { email, role } = req.body;
-    const practiceId = req.body.practiceId ?? req.userPracticeId ?? null;
+    const practiceId: number | null = req.userPracticeId ?? null;
     const invitedById = req.user?.claims?.sub;
+
+    const named = req.body.practiceId;
+    const namedPracticeId =
+      typeof named === 'number' ? named
+      : typeof named === 'string' && /^\d+$/.test(named.trim()) ? Number(named.trim())
+      : NaN;
+    if (named !== undefined && named !== null && namedPracticeId !== practiceId) {
+      logger.warn('Invite refused: the request named a practice other than the inviter\'s own', {
+        invitedById, practiceId,
+      });
+      return res.status(403).json({ message: "Invites can only be created for your own practice" });
+    }
 
     logger.info("Creating invite for:", { email, role, practiceId, invitedById });
 
@@ -714,6 +727,26 @@ router.post('/invites/:token/accept', isAuthenticated, async (req: any, res) => 
       return res.status(404).json({ message: "Invite not found" });
     }
 
+    const user = await storage.getUser(userId);
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    // An invite is for one person in one practice: it is accepted only by the
+    // signed-in account it was addressed to, and only when that account
+    // belongs to the invite's practice. Checked before anything about the
+    // invite is reported or changed.
+    const sameEmail =
+      typeof user.email === 'string' && typeof invite.email === 'string' &&
+      user.email.trim().toLowerCase() === invite.email.trim().toLowerCase();
+    const samePractice = user.practiceId != null && user.practiceId === invite.practiceId;
+    if (!sameEmail || !samePractice) {
+      logger.warn('Invite acceptance refused: the invite was issued for a different account or practice', {
+        userId, inviteId: invite.id, sameEmail, samePractice,
+      });
+      return res.status(403).json({ message: "This invite was issued for a different account" });
+    }
+
     if (invite.status === 'accepted') {
       return res.status(400).json({ message: "This invite has already been used" });
     }
@@ -721,11 +754,6 @@ router.post('/invites/:token/accept', isAuthenticated, async (req: any, res) => 
     if (new Date() > invite.expiresAt) {
       await storage.updateInviteStatus(invite.id, 'expired');
       return res.status(400).json({ message: "This invite has expired" });
-    }
-
-    const user = await storage.getUser(userId);
-    if (!user) {
-      return res.status(404).json({ message: "User not found" });
     }
 
     await storage.updateUserRole(userId, invite.role || 'therapist');
