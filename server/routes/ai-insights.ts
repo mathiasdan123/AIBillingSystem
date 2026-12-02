@@ -21,28 +21,28 @@ import logger from "../services/logger";
 
 const router = Router();
 
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
+/** Raised when the caller belongs to no practice; answered as 403. */
+class NoPracticeError extends Error {}
 
-  if (userRole === "admin") {
-    return requestedPracticeId || userPracticeId || 1;
-  }
+/**
+ * The practice these routes act in: always the caller's own. A practice
+ * named in the request is not read, for any caller, and there is no default
+ * practice for a caller who belongs to none.
+ */
+const getAuthorizedPracticeId = (req: any): number => {
+  const userPracticeId = req.userPracticeId;
   if (!userPracticeId) {
-    throw new Error("User not assigned to a practice. Contact administrator.");
+    throw new NoPracticeError("User not assigned to a practice. Contact administrator.");
   }
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-  return requestedPracticeId || userPracticeId;
+  return userPracticeId;
 };
+
+/** Answers a NoPracticeError; returns false for any other error. */
+function refusedForNoPractice(error: unknown, res: Response): boolean {
+  if (!(error instanceof NoPracticeError)) return false;
+  res.status(403).json({ message: error.message });
+  return true;
+}
 
 // GET /api/ai-insights - List active insights for the practice
 router.get("/", isAuthenticated, async (req: any, res) => {
@@ -92,6 +92,7 @@ router.get("/", isAuthenticated, async (req: any, res) => {
       },
     });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error fetching AI insights", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -114,6 +115,7 @@ router.post("/generate", isAuthenticated, async (req: any, res) => {
       openAiAvailable: result.openAiAvailable,
     });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error generating AI insights", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -252,6 +254,7 @@ router.get("/dashboard", isAuthenticated, async (req: any, res) => {
       },
     });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error fetching AI dashboard stats", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -311,6 +314,7 @@ router.get("/historical-outcomes", isAuthenticated, async (req: any, res) => {
       },
     });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error fetching historical outcomes", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -351,6 +355,7 @@ router.delete("/:id", isAuthenticated, async (req: any, res) => {
 
     res.json({ message: "Insight dismissed" });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error dismissing AI insight", {
       error: error instanceof Error ? error.message : String(error),
     });
