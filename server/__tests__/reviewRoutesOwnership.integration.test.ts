@@ -271,7 +271,7 @@ run('admin review routes: practice scope against real Postgres', () => {
 
     it('an admin who belongs to no practice is refused for every request', async () => {
       await expectNoChange(async () => {
-        for (const id of [reqA, reqB]) expect((await review(asNoPractice, id)).status).toBe(404);
+        for (const id of [reqA, reqB]) expect((await review(asNoPractice, id)).status).toBe(403);
       });
     });
 

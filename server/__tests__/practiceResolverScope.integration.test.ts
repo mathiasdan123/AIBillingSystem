@@ -1,0 +1,521 @@
+/**
+ * Which practice the route files on the shared helper act in, against a real
+ * PostgreSQL with real signed-in sessions. This suite grows as more route
+ * files move onto utils/practiceScope.ts.
+ *
+ * Covered so far:
+ *   routes/appointments.ts      routes/notifications.ts   routes/treatment-plans.ts (goal bank)
+ *   routes/onboarding.ts        routes/billing-tasks.ts   routes/daily-report.ts
+ *   routes/payerContracts.ts    routes/locations.ts       routes/data-import.ts
+ *   routes/baaRoutes.ts
+ * and the no-practice check in the real isAuthenticated (replitAuth.ts), which
+ * is also exercised against routes/patients.ts (not yet on the helper) and the
+ * platform functions (support queue, vendor agreements, billing engine, audit
+ * integrity check).
+ *
+ * The database holds a practice with id 1 next to two others, each with rows
+ * carrying its own marker. Every assertion comes down to: a response holds
+ * the caller's own marker and nobody else's -- in particular never practice
+ * 1's -- whatever practice the request names, and an account that belongs to
+ * no practice gets no data at all.
+ *
+ * What is real here:
+ *  - the route files, mounted at the prefixes server/routes.ts uses;
+ *  - authentication: express-session + passport with the same pass-through
+ *    serializers as setupAuth(), the REAL /api/auth/login and
+ *    /api/demo-login routes and the REAL isAuthenticated middleware;
+ *  - demo provisioning (ensureDemoPractice) behind /api/demo-login;
+ *  - storage, PHI encryption and the database.
+ *
+ * What is not (by design):
+ *  - the logger and outbound email are mocked;
+ *  - the login and second-factor rate limiters are pass-throughs (this file
+ *    signs in more accounts from one address than they allow);
+ *  - the session store is in-memory with a non-secure cookie (supertest
+ *    speaks plain HTTP);
+ *  - the global /api middleware (audit, MFA, role gates) and the other
+ *    routers from registerRoutes() are not mounted.
+ *
+ * Synthetic data only.
+ *
+ * Self-skips unless PRACTICE_SCOPE_DATABASE_URL is set (an EMPTY local
+ * scratch Postgres). The full schema is generated into it and dropped after.
+ */
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import express, { type Express } from 'express';
+import request from 'supertest';
+import session from 'express-session';
+import passport from 'passport';
+import { execFileSync } from 'child_process';
+import { mkdtempSync, readdirSync, readFileSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
+import { Client, Pool } from 'pg';
+
+const DB_URL = process.env.PRACTICE_SCOPE_DATABASE_URL ?? '';
+const run = DB_URL ? describe : describe.skip;
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat(64);
+// Deterministic allowlist for this file.
+process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test,platform-orphan@synthetic.test';
+process.env.DEMO_LOGIN_ENABLED = 'true';
+
+vi.mock('../services/logger', () => ({
+  default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+}));
+vi.mock('../email', () => ({
+  sendPasswordResetEmail: vi.fn(),
+  sendEmailVerificationEmail: vi.fn(),
+  sendSecurityAlertEmail: vi.fn(),
+}));
+vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined), isSmtpConfigured: () => false }));
+vi.mock('../middleware/rate-limiter', async (importOriginal) => {
+  const pass = (_req: any, _res: any, next: any) => next();
+  return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass, mfaChallengeLimiter: pass };
+});
+vi.mock('../db', async () => {
+  const url = process.env.PRACTICE_SCOPE_DATABASE_URL ?? '';
+  if (!url) return { db: {}, pool: null, dbReady: Promise.resolve(), getDb: async () => ({}), getPool: () => null };
+  const { Pool: P } = await import('pg');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const pool = new P({ connectionString: url });
+  const db = drizzle(pool);
+  return { db, pool, dbReady: Promise.resolve(), getDb: async () => db, getPool: () => pool };
+});
+
+async function applySchema(url: string): Promise<void> {
+  const out = mkdtempSync(path.join(tmpdir(), 'practice-scope-schema-'));
+  execFileSync(
+    'npx',
+    ['drizzle-kit', 'generate', '--dialect', 'postgresql', '--schema', 'shared/schema.ts', '--out', out],
+    { cwd: REPO_ROOT, stdio: 'pipe', timeout: 180_000 },
+  );
+  const sqlFile = readdirSync(out).find((f) => f.endsWith('.sql'));
+  if (!sqlFile) throw new Error(`drizzle-kit generate produced no SQL in ${out}`);
+  const statements = readFileSync(path.join(out, sqlFile), 'utf8')
+    .split('--> statement-breakpoint')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const existing = await client.query(
+      "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'",
+    );
+    if (existing.rows[0].n > 0) throw new Error('PRACTICE_SCOPE_DATABASE_URL must point at an empty database');
+    for (const statement of statements) await client.query(statement);
+  } finally {
+    await client.end();
+  }
+}
+
+type Agent = request.SuperAgentTest;
+const NO_PRACTICE = { message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' };
+
+/** GET routes that return a practice's own rows. */
+const LIST_ROUTES = [
+  '/api/locations',
+  '/api/payer-contracts',
+  '/api/goal-templates',
+  '/api/billing-tasks/summary',
+  '/api/daily-report',
+  '/api/onboarding/status',
+  '/api/onboarding/checklist',
+  '/api/appointments',
+  '/api/reminders/upcoming',
+  '/api/data-import/history',
+  '/api/notification-preferences/me',
+  '/api/baa',
+];
+/**
+ * Asserted for the refusal only. The worklist's own-practice answer is
+ * covered through its summary route (the denied-claim count differs per
+ * practice below).
+ */
+const REFUSAL_ONLY_ROUTES = ['/api/billing-tasks'];
+/** Requests that would write, as [method, url, body]. */
+const WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
+  ['put', '/api/onboarding/step', { step: 5 }],
+  ['post', '/api/onboarding/complete', {}],
+  ['post', '/api/locations', { name: 'TAG-NEW location' }],
+  ['post', '/api/payer-contracts', { payerName: 'TAG-NEW payer', contractName: 'TAG-NEW contract', effectiveDate: '2026-01-02' }],
+  ['patch', '/api/notification-preferences/me', {}],
+  ['post', '/api/baa', { vendorName: 'TAG-NEW vendor', vendorType: 'other', signedDate: '2026-01-02', expirationDate: '2027-01-02' }],
+  ['post', '/api/data-import/consents/migrate', { patientIds: [1], consentTypes: ['treatment'], signatureName: 'Syn', originalDate: '2026-01-02', attestationSource: 'synthetic' }],
+];
+
+run('route files on the shared practice helper, against real Postgres', () => {
+  let pool: Pool;
+  let app: Express;
+  let storage: any;
+  let asAdminA: Agent;
+  let asAdminB: Agent;
+  let asTherapistB: Agent;
+  let asPlatform: Agent; // platform admin, member of practice B
+  let asPlatformOrphan: Agent; // platform admin who belongs to no practice
+  const orphans: Record<string, Agent> = {}; // accounts that belong to no practice, one per role
+
+  const ONE = 1;
+  const PRACTICE_A = 94001;
+  const PRACTICE_B = 94002;
+  const TAG: Record<number, string> = { [ONE]: 'TAG-ONE', [PRACTICE_A]: 'TAG-AAA', [PRACTICE_B]: 'TAG-BBB' };
+  const STEP: Record<number, number> = { [ONE]: 4, [PRACTICE_A]: 1, [PRACTICE_B]: 2 };
+  const DENIED: Record<number, number> = { [ONE]: 3, [PRACTICE_A]: 2, [PRACTICE_B]: 1 };
+  const PASSWORD = 'Synthetic-Fixture-Passw0rd!';
+
+  async function q(sql: string, params: any[] = []) {
+    return (await pool.query(sql, params)).rows;
+  }
+  /** Everything a refused or misdirected request could have changed in a practice. */
+  async function stateOf(practiceId: number) {
+    return {
+      practice: (await q('SELECT onboarding_step, onboarding_completed FROM practices WHERE id = $1', [practiceId]))[0],
+      locations: await q('SELECT id, name FROM practice_locations WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      contracts: await q('SELECT id, payer_name FROM payer_contracts WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      baa: await q('SELECT id, vendor_name FROM baa_records WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      consents: (await q('SELECT count(*)::int AS n FROM patient_consents WHERE practice_id = $1', [practiceId]))[0].n,
+      users: await q('SELECT id, role FROM users WHERE practice_id = $1 ORDER BY id', [practiceId]),
+    };
+  }
+  const otherTags = (own: number) => Object.entries(TAG).filter(([id]) => Number(id) !== own).map(([, tag]) => tag);
+  /** The response carries no other practice's marker. */
+  function expectOnlyOwn(res: request.Response, own: number, label: string) {
+    for (const tag of otherTags(own)) expect(res.text, `${label}: ${tag}`).not.toContain(tag);
+  }
+
+  beforeAll(async () => {
+    await applySchema(DB_URL);
+    pool = new Pool({ connectionString: DB_URL });
+
+    ({ storage } = await import('../storage'));
+    const { hashPassword } = await import('../services/passwordService');
+    const passwordHash = await hashPassword(PASSWORD);
+
+    const soon = new Date(Date.now() + 6 * 60 * 60 * 1000);
+    for (const [id, tag] of Object.entries(TAG).map(([k, v]) => [Number(k), v] as const)) {
+      await q('INSERT INTO practices (id, name, onboarding_step) VALUES ($1, $2, $3)', [id, `${tag} practice`, STEP[id]]);
+      await q('INSERT INTO patients (id, practice_id, first_name, last_name) VALUES ($1, $2, $3, $4)', [id, id, 'Fake', `${tag} patient`]);
+      await q('INSERT INTO practice_locations (practice_id, name) VALUES ($1, $2)', [id, `${tag} location`]);
+      await q("INSERT INTO payer_contracts (practice_id, payer_name, contract_name, effective_date) VALUES ($1, $2, $3, '2026-01-02')", [id, `${tag} payer`, `${tag} contract`]);
+      await q("INSERT INTO goal_templates (practice_id, discipline, category, goal_text) VALUES ($1, 'OT', 'fine_motor', $2)", [id, `${tag} goal`]);
+      await q("INSERT INTO baa_records (practice_id, vendor_name, vendor_type, signed_date, expiration_date) VALUES ($1, $2, 'other', '2026-01-02', '2027-01-02')", [id, `${tag} vendor`]);
+      for (let n = 0; n < DENIED[id]; n++) {
+        await q("INSERT INTO claims (practice_id, patient_id, claim_number, total_amount, status, submitted_at) VALUES ($1, $2, $3, 100.00, 'denied', now())", [id, id, `${tag}-claim-${n}`]);
+      }
+      await storage.createAppointment({
+        practiceId: id, patientId: id, title: `${tag} appointment`, startTime: soon, endTime: new Date(soon.getTime() + 3_600_000), status: 'scheduled',
+      });
+    }
+
+    // Rows above were given explicit ids; move the sequences past them so
+    // rows created later (the demo practice and its patients) get fresh ids.
+    await q("SELECT setval(pg_get_serial_sequence('practices', 'id'), 200000)");
+    await q("SELECT setval(pg_get_serial_sequence('patients', 'id'), 200000)");
+
+    const mkUser = async (key: string, practiceId: number | undefined, role: string) =>
+      storage.createUserWithPassword({ email: `${key}@synthetic.test`, passwordHash, firstName: 'Syn', lastName: key, practiceId, role });
+    await mkUser('admin-one', ONE, 'admin');
+    await mkUser('admin-a', PRACTICE_A, 'admin');
+    await mkUser('admin-b', PRACTICE_B, 'admin');
+    await mkUser('therapist-b', PRACTICE_B, 'therapist');
+    await mkUser('platform-admin', PRACTICE_B, 'admin');
+    await mkUser('platform-orphan', undefined, 'admin');
+    for (const role of ['admin', 'billing', 'therapist']) await mkUser(`orphan-${role}`, undefined, role);
+
+    const { default: localAuthRoutes } = await import('../routes/localAuth');
+    const { default: authRouter } = await import('../routes/auth');
+    const { default: appointmentsRouter } = await import('../routes/appointments');
+    const { default: payerContractsRouter } = await import('../routes/payerContracts');
+    const { default: treatmentPlansRouter } = await import('../routes/treatment-plans');
+    const { default: locationsRouter } = await import('../routes/locations');
+    const { default: onboardingRouter } = await import('../routes/onboarding');
+    const { default: notificationsRouter } = await import('../routes/notifications');
+    const { default: dataImportRouter } = await import('../routes/data-import');
+    const { default: dailyReportRouter } = await import('../routes/daily-report');
+    const { default: billingTasksRouter } = await import('../routes/billing-tasks');
+    const { registerBaaRoutes } = await import('../routes/baaRoutes');
+    const { default: patientsRouter } = await import('../routes/patients');
+    const { default: supportRouter } = await import('../routes/support');
+    const { default: billingEngineRouter } = await import('../routes/billing-engine');
+    const { registerPatientRightsRoutes } = await import('../routes/patientRightsRoutes');
+
+    app = express();
+    app.use(express.json());
+    app.use(session({
+      secret: 'synthetic-test-session-secret-at-least-32-characters',
+      resave: false,
+      saveUninitialized: false,
+      rolling: true,
+      name: 'therapybill.sid',
+      cookie: { httpOnly: true, secure: false, sameSite: 'lax' },
+    }));
+    app.use(passport.initialize());
+    app.use(passport.session());
+    passport.serializeUser((user: any, cb) => cb(null, user));
+    passport.deserializeUser((user: any, cb) => cb(null, user));
+    app.use('/api/auth', localAuthRoutes);
+    const registered = express.Router();
+    registerPatientRightsRoutes(registered as unknown as Express);
+    registerBaaRoutes(registered as unknown as Express);
+    app.use(registered);
+    app.use('/api', authRouter);
+    app.use('/api/appointments', appointmentsRouter);
+    app.use('/api/payer-contracts', payerContractsRouter);
+    app.use('/api', treatmentPlansRouter);
+    app.use('/api/locations', locationsRouter);
+    app.use('/api/onboarding', onboardingRouter);
+    app.use('/api', notificationsRouter);
+    app.use('/api/data-import', dataImportRouter);
+    app.use('/api/daily-report', dailyReportRouter);
+    app.use('/api/billing-tasks', billingTasksRouter);
+    app.use('/api/patients', patientsRouter);
+    app.use('/api/support', supportRouter);
+    app.use('/api/billing-engine', billingEngineRouter);
+
+    const login = async (key: string) => {
+      const agent = request.agent(app);
+      const res = await agent.post('/api/auth/login').send({ email: `${key}@synthetic.test`, password: PASSWORD });
+      expect(res.status, `login ${key}`).toBe(200);
+      return agent;
+    };
+    asAdminA = await login('admin-a');
+    asAdminB = await login('admin-b');
+    asTherapistB = await login('therapist-b');
+    asPlatform = await login('platform-admin');
+    asPlatformOrphan = await login('platform-orphan');
+    for (const role of ['admin', 'billing', 'therapist']) orphans[role] = await login(`orphan-${role}`);
+  }, 240_000);
+
+  afterAll(async () => {
+    if (pool) {
+      await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;').catch(() => {});
+      await pool.end();
+    }
+    const mocked: any = await import('../db');
+    if (mocked.pool) await mocked.pool.end().catch(() => {});
+  });
+
+  it('the routers are mounted where this file mounts them', () => {
+    const routesTs = readFileSync(path.join(REPO_ROOT, 'server', 'routes.ts'), 'utf8');
+    const mounts = (name: string) => [...routesTs.matchAll(new RegExp(`app\\.use\\('([^']+)',\\s*${name}\\)`, 'g'))].map((m) => m[1]);
+    expect(mounts('appointmentsRouter')).toEqual(['/api/appointments']);
+    expect(mounts('payerContractsRouter')).toEqual(['/api/payer-contracts']);
+    expect(mounts('treatmentPlansRouter')).toEqual(['/api']);
+    expect(mounts('locationsRouter')).toEqual(['/api/locations']);
+    expect(mounts('onboardingRouter')).toEqual(['/api/onboarding']);
+    expect(mounts('notificationsRouter')).toEqual(['/api']);
+    expect(mounts('dataImportRouter')).toEqual(['/api/data-import']);
+    expect(mounts('dailyReportRouter')).toEqual(['/api/daily-report']);
+    expect(mounts('billingTasksRouter')).toEqual(['/api/billing-tasks']);
+  });
+
+  it('the fixtures are what the tests below assume', async () => {
+    // The markers really are reachable through these routes: practice 1's own admin sees them.
+    const agent = request.agent(app);
+    expect((await agent.post('/api/auth/login').send({ email: 'admin-one@synthetic.test', password: PASSWORD })).status).toBe(200);
+    for (const url of ['/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming', '/api/baa']) {
+      const res = await agent.get(url);
+      expect(res.status, url).toBe(200);
+      expect(res.text, url).toContain(TAG[ONE]);
+    }
+    expect((await agent.get('/api/onboarding/status')).body.step).toBe(STEP[ONE]);
+    expect((await agent.get('/api/billing-tasks/summary')).body.deniedClaims).toBe(DENIED[ONE]);
+    // A route file that is not on the shared helper yet answers with practice 1's rows too.
+    const patients = await agent.get('/api/patients');
+    expect(patients.status).toBe(200);
+    expect(patients.text).toContain(TAG[ONE]);
+  });
+
+  describe('an account that belongs to no practice', () => {
+    for (const role of ['admin', 'billing', 'therapist']) {
+      it(`${role}: is refused on every list route and sees no practice's rows`, async () => {
+        for (const url of [...LIST_ROUTES, ...REFUSAL_ONLY_ROUTES]) {
+          for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
+            const res = await orphans[role].get(`${url}${query}`);
+            expect(res.status, `${url}${query}`).toBe(403);
+            expect(res.body, `${url}${query}`).toEqual(NO_PRACTICE);
+            for (const tag of Object.values(TAG)) expect(res.text, `${url}${query}`).not.toContain(tag);
+          }
+        }
+      });
+
+      it(`${role}: can write to no practice`, async () => {
+        const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
+        for (const [method, url, body] of WRITE_ROUTES) {
+          for (const query of ['', '?practiceId=1']) {
+            const res = await (orphans[role] as any)[method](`${url}${query}`).send({ ...body, practiceId: 1 });
+            expect(res.status, `${method} ${url}${query}`).toBe(403);
+            expect(res.body, `${method} ${url}${query}`).toEqual(NO_PRACTICE);
+          }
+        }
+        expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
+      });
+
+      it(`${role}: still reaches its own sign-in state and second-factor routes`, async () => {
+        const me = await orphans[role].get('/api/auth/user');
+        expect(me.status).toBe(200);
+        expect(me.body.email).toBe(`orphan-${role}@synthetic.test`);
+        expect((await orphans[role].get('/api/mfa/status')).status).toBe(200);
+
+        // Each of these is answered by its own handler: setup succeeds, and a
+        // wrong code is turned down by the handler, not by the practice check.
+        const setup = await orphans[role].post('/api/mfa/setup').send({});
+        expect(setup.status).toBe(200);
+        const verify = await orphans[role].post('/api/mfa/verify').send({ token: '000000' });
+        expect(verify.status).toBe(400);
+        const challenge = await orphans[role].post('/api/mfa/challenge').send({ token: '000000' });
+        expect(challenge.status).toBe(400);
+        const disable = await orphans[role].post('/api/mfa/disable').send({ token: '000000' });
+        expect([401, 403]).toContain(disable.status);
+        expect(String(disable.body.code)).toMatch(/^MFA_/);
+        for (const res of [setup, verify, challenge, disable]) expect(res.body.code).not.toBe('NO_PRACTICE');
+      });
+    }
+
+    it('does not reach the platform functions either', async () => {
+      for (const url of ['/api/support/reports', '/api/baa', '/api/billing-engine/periods', '/api/admin/audit-integrity-check', '/api/patients']) {
+        const res = await orphans.admin.get(url);
+        expect(res.status, url).toBe(403);
+        expect(res.body, url).toEqual(NO_PRACTICE);
+      }
+    });
+  });
+
+  describe('a platform admin account that belongs to no practice', () => {
+    it("is refused on every practice-scoped route and sees no practice's rows", async () => {
+      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES, '/api/patients'];
+      for (const url of scoped) {
+        for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
+          const res = await asPlatformOrphan.get(`${url}${query}`);
+          expect(res.status, `${url}${query}`).toBe(403);
+          expect(res.body, `${url}${query}`).toEqual(NO_PRACTICE);
+          for (const tag of Object.values(TAG)) expect(res.text, `${url}${query}`).not.toContain(tag);
+        }
+      }
+    });
+
+    it('can write to no practice', async () => {
+      const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
+      for (const [method, url, body] of WRITE_ROUTES.filter(([, u]) => u !== '/api/baa')) {
+        for (const query of ['', '?practiceId=1']) {
+          const res = await (asPlatformOrphan as any)[method](`${url}${query}`).send({ ...body, practiceId: 1 });
+          expect(res.status, `${method} ${url}${query}`).toBe(403);
+          expect(res.body, `${method} ${url}${query}`).toEqual(NO_PRACTICE);
+        }
+      }
+      expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
+    });
+
+    it('still reaches the platform functions and its own sign-in state', async () => {
+      const me = await asPlatformOrphan.get('/api/auth/user');
+      expect(me.status).toBe(200);
+      expect(me.body.isPlatformAdmin).toBe(true);
+
+      const tickets = await asPlatformOrphan.get('/api/support/reports');
+      expect(tickets.status).toBe(200);
+      expect((await asPlatformOrphan.get('/api/billing-engine/periods')).status).toBe(200);
+      expect((await asPlatformOrphan.get('/api/admin/audit-integrity-check')).status).toBe(200);
+
+      // Vendor agreements: nothing by default, and the named practice's list as before.
+      const own = await asPlatformOrphan.get('/api/baa');
+      expect(own.status).toBe(200);
+      expect(own.body).toEqual([]);
+      const named = await asPlatformOrphan.get(`/api/baa?practiceId=${PRACTICE_A}`);
+      expect(named.status).toBe(200);
+      expect(named.text).toContain(TAG[PRACTICE_A]);
+    });
+  });
+
+  describe('a practice named in the request does not change the practice a route acts in', () => {
+    // The import routes are for admins only, whatever the practice.
+    const ADMIN_ONLY = ['/api/data-import/history'];
+    const CALLERS: Array<[string, () => Agent, number, boolean]> = [
+      ['an admin', () => asAdminB, PRACTICE_B, true],
+      ['a non-admin', () => asTherapistB, PRACTICE_B, false],
+      ['an admin of the other practice', () => asAdminA, PRACTICE_A, true],
+      ['a platform admin', () => asPlatform, PRACTICE_B, true],
+    ];
+    for (const [who, agent, own, isAdmin] of CALLERS) {
+      it(`${who} naming practice 1 or another practice gets only their own rows`, async () => {
+        const named = [ONE, own === PRACTICE_A ? PRACTICE_B : PRACTICE_A];
+        for (const url of LIST_ROUTES.filter((u) => u !== '/api/baa')) {
+          for (const practiceId of named) {
+            const res = await agent().get(`${url}?practiceId=${practiceId}`);
+            expect(res.status, `${url}?practiceId=${practiceId}`).toBe(!isAdmin && ADMIN_ONLY.includes(url) ? 403 : 200);
+            expectOnlyOwn(res, own, `${url}?practiceId=${practiceId}`);
+          }
+        }
+        // And the rows that do come back are the caller's own.
+        for (const url of ['/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming']) {
+          expect((await agent().get(`${url}?practiceId=${ONE}`)).text, url).toContain(TAG[own]);
+        }
+        expect((await agent().get(`/api/onboarding/status?practiceId=${ONE}`)).body.step).toBe(STEP[own]);
+        expect((await agent().get(`/api/billing-tasks/summary?practiceId=${ONE}`)).body.deniedClaims).toBe(DENIED[own]);
+      });
+    }
+
+    it('writes land in the caller’s own practice, and practice 1 and the named practice are untouched', async () => {
+      const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
+      for (const agent of [asAdminB, asPlatform]) {
+        expect((await agent.put(`/api/onboarding/step?practiceId=${ONE}`).send({ step: 3, practiceId: ONE })).status).toBe(200);
+        const location = await agent.post(`/api/locations?practiceId=${PRACTICE_A}`).send({ name: 'TAG-BBB second location', practiceId: PRACTICE_A });
+        expect(location.status).toBe(201);
+        const contract = await agent.post(`/api/payer-contracts?practiceId=${ONE}`).send({
+          payerName: 'TAG-BBB second payer', contractName: 'TAG-BBB second contract', effectiveDate: '2026-01-02', practiceId: ONE,
+        });
+        expect(contract.status).toBeLessThan(300);
+      }
+      expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A) }).toEqual(before);
+      const b = await stateOf(PRACTICE_B);
+      expect(b.practice.onboarding_step).toBe(3);
+      expect(b.locations.map((l: any) => l.name).filter((n: string) => n === 'TAG-BBB second location')).toHaveLength(2);
+      expect(b.contracts.map((c: any) => c.payer_name).filter((n: string) => n === 'TAG-BBB second payer')).toHaveLength(2);
+    });
+
+    it('the platform function on the vendor agreement list is unchanged; an ordinary admin stays in their own practice', async () => {
+      const ordinary = await asAdminB.get(`/api/baa?practiceId=${PRACTICE_A}`);
+      expect(ordinary.status).toBe(200);
+      expect(ordinary.text).toContain(TAG[PRACTICE_B]);
+      expectOnlyOwn(ordinary, PRACTICE_B, 'ordinary admin');
+      const platform = await asPlatform.get(`/api/baa?practiceId=${PRACTICE_A}`);
+      expect(platform.status).toBe(200);
+      expect(platform.text).toContain(TAG[PRACTICE_A]);
+    });
+  });
+
+  describe('a demo account', () => {
+    it('walks the onboarding routes in its own demo practice, and practice 1 is not touched', async () => {
+      const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
+      const demo = request.agent(app);
+      const login = await demo.post('/api/demo-login').send({});
+      expect(login.status).toBe(200);
+
+      const me = await demo.get('/api/auth/user');
+      expect(me.status).toBe(200);
+      const [demoPractice] = await q('SELECT id, is_demo FROM practices WHERE is_demo = true');
+      expect(demoPractice).toBeTruthy();
+      expect(me.body.practiceId).toBe(demoPractice.id);
+      expect(demoPractice.id).not.toBe(ONE);
+
+      const status = await demo.get('/api/onboarding/status');
+      expect(status.status).toBe(200);
+      const stepRow = async () => (await q('SELECT onboarding_step, onboarding_completed FROM practices WHERE id = $1', [demoPractice.id]))[0];
+      expect(status.body.step).toBe((await stepRow()).onboarding_step ?? 0);
+
+      expect((await demo.put('/api/onboarding/step').send({ step: 2 })).status).toBe(200);
+      expect((await stepRow()).onboarding_step).toBe(2);
+      expect((await demo.get('/api/onboarding/checklist')).status).toBe(200);
+      expect((await demo.post('/api/onboarding/complete').send({})).status).toBe(200);
+      expect((await stepRow()).onboarding_completed).toBe(true);
+
+      // The other routes in this batch answer for the demo practice too.
+      for (const url of LIST_ROUTES.filter((u) => u !== '/api/baa')) {
+        const res = await demo.get(`${url}?practiceId=${ONE}`);
+        expect(res.status, url).toBe(200);
+        for (const tag of Object.values(TAG)) expect(res.text, url).not.toContain(tag);
+      }
+      expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
+    }, 120_000);
+  });
+});

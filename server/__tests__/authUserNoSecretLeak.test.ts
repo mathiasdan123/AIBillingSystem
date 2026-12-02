@@ -11,6 +11,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express, { type Express } from 'express';
 import request from 'supertest';
 
+// The platform admin allowlist has no built-in default; this file names its own.
+process.env.PLATFORM_ADMIN_EMAILS = 'daniel@therapybillai.com';
+
 const { mockStorage } = vi.hoisted(() => ({
   mockStorage: { getUser: vi.fn() },
 }));

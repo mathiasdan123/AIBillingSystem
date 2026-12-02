@@ -4,6 +4,7 @@ import type { Express, RequestHandler } from "express";
 import connectPg from "connect-pg-simple";
 import { storage } from "./storage";
 import { isPlatformAdminEmail } from "./services/platformAdmin";
+import { isAllowedWithoutPractice, isPlatformFunctionPath, NO_PRACTICE_RESPONSE } from "./utils/practiceScope";
 import localAuthRoutes from "./routes/localAuth";
 
 // Detect environment for logging
@@ -161,6 +162,19 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
     }
   }
   // Local auth sessions don't have expires_at — session expiry is handled by express-session maxAge
+
+  // An account with no practice acts in none. Unless the route is one of the
+  // few such an account still needs (its own sign-in state and second-factor
+  // setup), it stops here -- so no route, present or future, can treat a
+  // missing practice as some default one. This also covers a user row that
+  // could not be loaded. A platform admin with no practice is let through to
+  // the platform functions only, never to a practice-scoped route.
+  if (!(req as any).userPracticeId && !isAllowedWithoutPractice(req)) {
+    const platformFunction = (req as any).isPlatformAdmin === true && isPlatformFunctionPath(req);
+    if (!platformFunction) {
+      return res.status(403).json(NO_PRACTICE_RESPONSE);
+    }
+  }
 
   return next();
 };

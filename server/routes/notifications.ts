@@ -21,6 +21,7 @@ import logger from '../services/logger';
 import { isEmailConfigured, sendTestEmail, sendDeniedClaimsReport, type DeniedClaimsReportInput } from '../email';
 import { setDailyReportRecipients, getDailyReportRecipients, generateAndSendWeeklyCancellationReport } from '../scheduler';
 import { exportLimiter } from '../middleware/rate-limiter';
+import { getAuthorizedPracticeId, NO_PRACTICE_RESPONSE } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -38,16 +39,6 @@ const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => 
   }
 };
 
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) return userPracticeId;
-  return requestedPracticeId || userPracticeId;
-};
 
 // Helper for date range calculation
 const getDateRange = (period: string, customStartDate?: string, customEndDate?: string) => {
@@ -91,7 +82,8 @@ router.get('/notification-preferences/me', isAuthenticated, async (req: any, res
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
 
     const user = await storage.getUser(userId);
-    const practiceId = (user as any)?.practiceId || 1;
+    const practiceId = (user as any)?.practiceId;
+    if (!practiceId) return res.status(403).json(NO_PRACTICE_RESPONSE);
 
     const { getStaffPreferences } = await import('../services/notificationPreferencesService');
     const prefs = await getStaffPreferences(userId, practiceId);
@@ -108,7 +100,8 @@ router.patch('/notification-preferences/me', isAuthenticated, async (req: any, r
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
 
     const user = await storage.getUser(userId);
-    const practiceId = (user as any)?.practiceId || 1;
+    const practiceId = (user as any)?.practiceId;
+    if (!practiceId) return res.status(403).json(NO_PRACTICE_RESPONSE);
 
     const { getStaffPreferences, updatePreferences } = await import('../services/notificationPreferencesService');
     // Ensure record exists

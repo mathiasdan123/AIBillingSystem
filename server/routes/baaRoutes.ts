@@ -23,7 +23,7 @@ function getAuthorizedPracticeId(req: any): number | undefined {
   // Only a platform (founder) admin may resolve a foreign practice; a
   // practice's own admin is clamped to their own practice.
   if (req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
+    return requestedPracticeId || userPracticeId || undefined;
   }
 
   return userPracticeId ?? undefined;

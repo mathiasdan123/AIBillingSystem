@@ -307,7 +307,9 @@ run('consent, estimate, patient request, portal link and authorization routes ag
           const other = await agent.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: PATIENT_A, practiceId: PRACTICE_B });
           const named = await agent.post(`/api/patient-consents?practiceId=${PRACTICE_A}`).send({ ...CONSENT_BODY, patientId: PATIENT_A, practiceId: PRACTICE_A });
           const missing = await agent.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: MISSING_ID });
-          expect([other.status, named.status, missing.status]).toEqual([404, 404, 404]);
+          // An account with no practice is stopped before the route; the others are answered by it.
+          const refused = agent === asNoPractice ? 403 : 404;
+          expect([other.status, named.status, missing.status]).toEqual([refused, refused, refused]);
           expect(other.body).toEqual(missing.body);
         }
         expect((await asTherapistA.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: PATIENT_B })).status).toBe(404);
@@ -333,7 +335,8 @@ run('consent, estimate, patient request, portal link and authorization routes ag
         for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
           const other = await agent.post(`/api/patient-consents/${consentA}/revoke`).send({ reason: 'synthetic' });
           const missing = await agent.post(`/api/patient-consents/${MISSING_ID}/revoke`).send({ reason: 'synthetic' });
-          expect([other.status, missing.status]).toEqual([404, 404]);
+          const refused = agent === asNoPractice ? 403 : 404;
+          expect([other.status, missing.status]).toEqual([refused, refused]);
           expect(other.body).toEqual(missing.body);
         }
         expect((await asAdminA.post(`/api/patient-consents/${consentB}/revoke`).send({})).status).toBe(404);
@@ -361,7 +364,8 @@ run('consent, estimate, patient request, portal link and authorization routes ag
         for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
           const other = await agent.post('/api/cost-estimate').send({ patientId: PATIENT_A, cptCodes: CODES });
           const missing = await agent.post('/api/cost-estimate').send({ patientId: MISSING_ID, cptCodes: CODES });
-          expect([other.status, missing.status]).toEqual([404, 404]);
+          const refused = agent === asNoPractice ? 403 : 404;
+          expect([other.status, missing.status]).toEqual([refused, refused]);
           expect(other.body).toEqual(missing.body);
         }
         expect((await asTherapistA.post('/api/cost-estimate').send({ patientId: PATIENT_B, cptCodes: CODES })).status).toBe(404);
@@ -381,7 +385,7 @@ run('consent, estimate, patient request, portal link and authorization routes ag
     it('answer every signed-in caller the same way and change nothing', async () => {
       const answers: string[] = [];
       await expectNoChange(async () => {
-        for (const agent of [asAdminA, asTherapistA, asAdminB, asPlatform, asNoPractice]) {
+        for (const agent of [asAdminA, asTherapistA, asAdminB, asPlatform]) {
           for (const [name, send] of RIGHTS_ROUTES) {
             for (const id of [PATIENT_A, PATIENT_B, MISSING_ID, 'abc']) {
               const res = await send(agent, id);
@@ -390,6 +394,8 @@ run('consent, estimate, patient request, portal link and authorization routes ag
             }
           }
         }
+        // An account with no practice is refused as well, before the route.
+        for (const [name, send] of RIGHTS_ROUTES) expect((await send(asNoPractice, PATIENT_A)).status, name).toBe(403);
       });
       expect(new Set(answers).size).toBe(1);
       expect(JSON.parse(answers[0])).toMatchObject({ code: 'PATIENT_RIGHTS_NOT_AVAILABLE' });

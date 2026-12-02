@@ -299,15 +299,15 @@ run('incident record routes: practice scope against real Postgres', () => {
     it('an admin who belongs to no practice is refused everywhere', async () => {
       await expectNoChange(async () => {
         for (const [name, send] of ID_ROUTES) {
-          for (const id of [incA, incB]) expect((await send(asNoPractice, id)).status, name).toBe(404);
+          for (const id of [incA, incB]) expect((await send(asNoPractice, id)).status, name).toBe(403);
         }
-        expect((await asNoPractice.get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`)).status).toBe(400);
+        expect((await asNoPractice.get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`)).status).toBe(403);
         expect((await asNoPractice.post('/api/admin/breach-incidents').send({
           practiceId: PRACTICE_A, discoveredAt: '2026-01-02', description: 'synthetic', breachType: 'other',
-        })).status).toBe(400);
-        expect((await asNoPractice.get('/api/compliance/breach-incidents')).status).toBe(400);
-        expect((await asNoPractice.get('/api/breach-management/incidents')).status).toBe(400);
-        expect((await asNoPractice.get('/api/breach-management/dashboard')).status).toBe(400);
+        })).status).toBe(403);
+        expect((await asNoPractice.get('/api/compliance/breach-incidents')).status).toBe(403);
+        expect((await asNoPractice.get('/api/breach-management/incidents')).status).toBe(403);
+        expect((await asNoPractice.get('/api/breach-management/dashboard')).status).toBe(403);
       });
     });
 

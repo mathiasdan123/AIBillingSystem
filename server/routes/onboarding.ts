@@ -16,16 +16,9 @@ import { practices, users, patients, claims } from '../../shared/schema';
 import { eq, and, count, isNull } from 'drizzle-orm';
 import logger from '../services/logger';
 import { isRenderingClinician } from '../services/onboardingChecklist';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
-
-/**
- * Helper to get the practice ID for the authenticated user.
- * Falls back to 1 in demo mode.
- */
-function getPracticeId(req: any): number {
-  return req.userPracticeId || 1;
-}
 
 /**
  * GET /status
@@ -33,7 +26,8 @@ function getPracticeId(req: any): number {
  */
 router.get('/status', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const practice = await storage.getPractice(practiceId);
 
     if (!practice) {
@@ -56,7 +50,8 @@ router.get('/status', isAuthenticated, async (req: any, res: Response) => {
  */
 router.put('/step', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { step } = req.body;
 
     if (typeof step !== 'number' || step < 0 || step > 5) {
@@ -83,7 +78,8 @@ router.put('/step', isAuthenticated, async (req: any, res: Response) => {
  */
 router.post('/complete', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const updated = await storage.updatePractice(practiceId, {
       onboardingCompleted: true,
@@ -106,7 +102,8 @@ router.post('/complete', isAuthenticated, async (req: any, res: Response) => {
  */
 router.get('/checklist', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const practice = await storage.getPractice(practiceId);
 
     if (!practice) {
