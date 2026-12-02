@@ -95,7 +95,26 @@ const NO_PRACTICE_ALLOWED_PATHS = new Set([
   '/api/setup/make-admin',
 ]);
 
+/** The request path as mounted, without its query string or a trailing slash. */
+function requestPath(req: any): string {
+  return `${req?.baseUrl || ''}${req?.path || ''}`.replace(/\/+$/, '');
+}
+
 export function isAllowedWithoutPractice(req: any): boolean {
-  const path = `${req?.baseUrl || ''}${req?.path || ''}`.replace(/\/+$/, '');
-  return NO_PRACTICE_ALLOWED_PATHS.has(path);
+  return NO_PRACTICE_ALLOWED_PATHS.has(requestPath(req));
+}
+
+/**
+ * The platform functions: routes that serve the platform operator rather
+ * than one practice. A platform admin who belongs to no practice may reach
+ * these, and nothing practice-scoped. Matched on whole path segments, so a
+ * path that merely starts with the same letters is not one of them.
+ */
+const PLATFORM_FUNCTION_PREFIXES = ['/api/support', '/api/baa', '/api/billing-engine'];
+const PLATFORM_FUNCTION_PATHS = new Set(['/api/admin/audit-integrity-check']);
+
+export function isPlatformFunctionPath(req: any): boolean {
+  const path = requestPath(req);
+  if (PLATFORM_FUNCTION_PATHS.has(path)) return true;
+  return PLATFORM_FUNCTION_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }

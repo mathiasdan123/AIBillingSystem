@@ -163,12 +163,48 @@ describe('isAuthenticated: an account with no practice', () => {
     expect(failed.res.statusCode).toBe(403);
   });
 
-  it('a platform admin with no practice is let through, and practice-scoped code still refuses them', async () => {
+  it('a platform admin with no practice reaches the platform functions and nothing else', async () => {
     mockStorage.getUser.mockResolvedValue({ id: 'u1', email: 'platform-admin@synthetic.test', practiceId: null, role: 'admin' });
-    const { next, req } = await run(at('/api/support/reports'));
-    expect(next).toHaveBeenCalledTimes(1);
-    expect(req.isPlatformAdmin).toBe(true);
-    expect(() => getAuthorizedPracticeId(req)).toThrow(NoPracticeError);
+    for (const path of [
+      '/api/support/reports', '/api/support/reports/5/replies', '/api/support/replies/7/publish', '/api/baa', '/api/baa/12',
+      '/api/billing-engine/periods', '/api/billing-engine/run', '/api/admin/audit-integrity-check', '/api/auth/user', '/api/mfa/status',
+    ]) {
+      const { res, next, req } = await run(at(path));
+      expect(next, path).toHaveBeenCalledTimes(1);
+      expect(res.status, path).not.toHaveBeenCalled();
+      expect(req.isPlatformAdmin, path).toBe(true);
+    }
+    for (const path of [
+      '/api/patients', '/api/patients/1', '/api/claims', '/api/locations', '/api/onboarding/status', '/api/billing-tasks',
+      '/api/admin/breach-incidents', '/api/admin/audit-integrity-check/extra', '/api/users', '/api/invites',
+      // Near misses of the platform paths are not platform paths.
+      '/api/supportx', '/api/support-tickets', '/api/baaa', '/api/baa-records', '/api/billing-engineer', '/api/billing',
+    ]) {
+      for (const query of [{}, { practiceId: '1' }, { practiceId: String(OTHER) }]) {
+        const { res, next } = await run(at(path, { query }));
+        expect(next, `${path} ${JSON.stringify(query)}`).not.toHaveBeenCalled();
+        expect(res.statusCode, `${path} ${JSON.stringify(query)}`).toBe(403);
+        expect(res.body, path).toEqual(NO_PRACTICE_RESPONSE);
+      }
+    }
+  });
+
+  it('the platform functions are not opened to an ordinary account with no practice', async () => {
+    mockStorage.getUser.mockResolvedValue({ id: 'u1', email: 'orphan@synthetic.test', practiceId: null, role: 'admin' });
+    for (const path of ['/api/support/reports', '/api/baa', '/api/billing-engine/periods', '/api/admin/audit-integrity-check']) {
+      const { res, next } = await run(at(path));
+      expect(next, path).not.toHaveBeenCalled();
+      expect(res.statusCode, path).toBe(403);
+    }
+  });
+
+  it('a platform admin who has a practice goes through everywhere, in that practice', async () => {
+    mockStorage.getUser.mockResolvedValue({ id: 'u1', email: 'platform-admin@synthetic.test', practiceId: OWN, role: 'admin' });
+    for (const path of ['/api/patients', '/api/support/reports', '/api/baa', '/api/claims']) {
+      const { next, req } = await run(at(path));
+      expect(next, path).toHaveBeenCalledTimes(1);
+      expect(req.userPracticeId).toBe(OWN);
+    }
   });
 
   it('a request with no session is answered 401 before any of this', async () => {

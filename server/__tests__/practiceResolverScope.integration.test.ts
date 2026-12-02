@@ -8,7 +8,10 @@
  *   routes/onboarding.ts        routes/billing-tasks.ts   routes/daily-report.ts
  *   routes/payerContracts.ts    routes/locations.ts       routes/data-import.ts
  *   routes/baaRoutes.ts
- * and the no-practice check in the real isAuthenticated (replitAuth.ts).
+ * and the no-practice check in the real isAuthenticated (replitAuth.ts), which
+ * is also exercised against routes/patients.ts (not yet on the helper) and the
+ * platform functions (support queue, vendor agreements, billing engine, audit
+ * integrity check).
  *
  * The database holds a practice with id 1 next to two others, each with rows
  * carrying its own marker. Every assertion comes down to: a response holds
@@ -26,8 +29,8 @@
  *
  * What is not (by design):
  *  - the logger and outbound email are mocked;
- *  - the login rate limiter is a pass-through (this file signs in more
- *    accounts from one address than it allows);
+ *  - the login and second-factor rate limiters are pass-throughs (this file
+ *    signs in more accounts from one address than they allow);
  *  - the session store is in-memory with a non-secure cookie (supertest
  *    speaks plain HTTP);
  *  - the global /api middleware (audit, MFA, role gates) and the other
@@ -55,7 +58,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat(64);
 // Deterministic allowlist for this file.
-process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test';
+process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test,platform-orphan@synthetic.test';
 process.env.DEMO_LOGIN_ENABLED = 'true';
 
 vi.mock('../services/logger', () => ({
@@ -69,7 +72,7 @@ vi.mock('../email', () => ({
 vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined), isSmtpConfigured: () => false }));
 vi.mock('../middleware/rate-limiter', async (importOriginal) => {
   const pass = (_req: any, _res: any, next: any) => next();
-  return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass };
+  return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass, mfaChallengeLimiter: pass };
 });
 vi.mock('../db', async () => {
   const url = process.env.PRACTICE_SCOPE_DATABASE_URL ?? '';
@@ -150,6 +153,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
   let asAdminB: Agent;
   let asTherapistB: Agent;
   let asPlatform: Agent; // platform admin, member of practice B
+  let asPlatformOrphan: Agent; // platform admin who belongs to no practice
   const orphans: Record<string, Agent> = {}; // accounts that belong to no practice, one per role
 
   const ONE = 1;
@@ -216,6 +220,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
     await mkUser('admin-b', PRACTICE_B, 'admin');
     await mkUser('therapist-b', PRACTICE_B, 'therapist');
     await mkUser('platform-admin', PRACTICE_B, 'admin');
+    await mkUser('platform-orphan', undefined, 'admin');
     for (const role of ['admin', 'billing', 'therapist']) await mkUser(`orphan-${role}`, undefined, role);
 
     const { default: localAuthRoutes } = await import('../routes/localAuth');
@@ -230,6 +235,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const { default: dailyReportRouter } = await import('../routes/daily-report');
     const { default: billingTasksRouter } = await import('../routes/billing-tasks');
     const { registerBaaRoutes } = await import('../routes/baaRoutes');
+    const { default: patientsRouter } = await import('../routes/patients');
+    const { default: supportRouter } = await import('../routes/support');
+    const { default: billingEngineRouter } = await import('../routes/billing-engine');
+    const { registerPatientRightsRoutes } = await import('../routes/patientRightsRoutes');
 
     app = express();
     app.use(express.json());
@@ -246,9 +255,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     passport.serializeUser((user: any, cb) => cb(null, user));
     passport.deserializeUser((user: any, cb) => cb(null, user));
     app.use('/api/auth', localAuthRoutes);
-    const baa = express.Router();
-    registerBaaRoutes(baa as unknown as Express);
-    app.use(baa);
+    const registered = express.Router();
+    registerPatientRightsRoutes(registered as unknown as Express);
+    registerBaaRoutes(registered as unknown as Express);
+    app.use(registered);
     app.use('/api', authRouter);
     app.use('/api/appointments', appointmentsRouter);
     app.use('/api/payer-contracts', payerContractsRouter);
@@ -259,6 +269,9 @@ run('route files on the shared practice helper, against real Postgres', () => {
     app.use('/api/data-import', dataImportRouter);
     app.use('/api/daily-report', dailyReportRouter);
     app.use('/api/billing-tasks', billingTasksRouter);
+    app.use('/api/patients', patientsRouter);
+    app.use('/api/support', supportRouter);
+    app.use('/api/billing-engine', billingEngineRouter);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -270,6 +283,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
     asAdminB = await login('admin-b');
     asTherapistB = await login('therapist-b');
     asPlatform = await login('platform-admin');
+    asPlatformOrphan = await login('platform-orphan');
     for (const role of ['admin', 'billing', 'therapist']) orphans[role] = await login(`orphan-${role}`);
   }, 240_000);
 
@@ -307,6 +321,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     }
     expect((await agent.get('/api/onboarding/status')).body.step).toBe(STEP[ONE]);
     expect((await agent.get('/api/billing-tasks/summary')).body.deniedClaims).toBe(DENIED[ONE]);
+    // A route file that is not on the shared helper yet answers with practice 1's rows too.
+    const patients = await agent.get('/api/patients');
+    expect(patients.status).toBe(200);
+    expect(patients.text).toContain(TAG[ONE]);
   });
 
   describe('an account that belongs to no practice', () => {
@@ -334,13 +352,79 @@ run('route files on the shared practice helper, against real Postgres', () => {
         expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
       });
 
-      it(`${role}: still reaches its own sign-in state and second-factor status`, async () => {
+      it(`${role}: still reaches its own sign-in state and second-factor routes`, async () => {
         const me = await orphans[role].get('/api/auth/user');
         expect(me.status).toBe(200);
         expect(me.body.email).toBe(`orphan-${role}@synthetic.test`);
         expect((await orphans[role].get('/api/mfa/status')).status).toBe(200);
+
+        // Each of these is answered by its own handler: setup succeeds, and a
+        // wrong code is turned down by the handler, not by the practice check.
+        const setup = await orphans[role].post('/api/mfa/setup').send({});
+        expect(setup.status).toBe(200);
+        const verify = await orphans[role].post('/api/mfa/verify').send({ token: '000000' });
+        expect(verify.status).toBe(400);
+        const challenge = await orphans[role].post('/api/mfa/challenge').send({ token: '000000' });
+        expect(challenge.status).toBe(400);
+        const disable = await orphans[role].post('/api/mfa/disable').send({ token: '000000' });
+        expect([401, 403]).toContain(disable.status);
+        expect(String(disable.body.code)).toMatch(/^MFA_/);
+        for (const res of [setup, verify, challenge, disable]) expect(res.body.code).not.toBe('NO_PRACTICE');
       });
     }
+
+    it('does not reach the platform functions either', async () => {
+      for (const url of ['/api/support/reports', '/api/baa', '/api/billing-engine/periods', '/api/admin/audit-integrity-check', '/api/patients']) {
+        const res = await orphans.admin.get(url);
+        expect(res.status, url).toBe(403);
+        expect(res.body, url).toEqual(NO_PRACTICE);
+      }
+    });
+  });
+
+  describe('a platform admin account that belongs to no practice', () => {
+    it("is refused on every practice-scoped route and sees no practice's rows", async () => {
+      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES, '/api/patients'];
+      for (const url of scoped) {
+        for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
+          const res = await asPlatformOrphan.get(`${url}${query}`);
+          expect(res.status, `${url}${query}`).toBe(403);
+          expect(res.body, `${url}${query}`).toEqual(NO_PRACTICE);
+          for (const tag of Object.values(TAG)) expect(res.text, `${url}${query}`).not.toContain(tag);
+        }
+      }
+    });
+
+    it('can write to no practice', async () => {
+      const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
+      for (const [method, url, body] of WRITE_ROUTES.filter(([, u]) => u !== '/api/baa')) {
+        for (const query of ['', '?practiceId=1']) {
+          const res = await (asPlatformOrphan as any)[method](`${url}${query}`).send({ ...body, practiceId: 1 });
+          expect(res.status, `${method} ${url}${query}`).toBe(403);
+          expect(res.body, `${method} ${url}${query}`).toEqual(NO_PRACTICE);
+        }
+      }
+      expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
+    });
+
+    it('still reaches the platform functions and its own sign-in state', async () => {
+      const me = await asPlatformOrphan.get('/api/auth/user');
+      expect(me.status).toBe(200);
+      expect(me.body.isPlatformAdmin).toBe(true);
+
+      const tickets = await asPlatformOrphan.get('/api/support/reports');
+      expect(tickets.status).toBe(200);
+      expect((await asPlatformOrphan.get('/api/billing-engine/periods')).status).toBe(200);
+      expect((await asPlatformOrphan.get('/api/admin/audit-integrity-check')).status).toBe(200);
+
+      // Vendor agreements: nothing by default, and the named practice's list as before.
+      const own = await asPlatformOrphan.get('/api/baa');
+      expect(own.status).toBe(200);
+      expect(own.body).toEqual([]);
+      const named = await asPlatformOrphan.get(`/api/baa?practiceId=${PRACTICE_A}`);
+      expect(named.status).toBe(200);
+      expect(named.text).toContain(TAG[PRACTICE_A]);
+    });
   });
 
   describe('a practice named in the request does not change the practice a route acts in', () => {

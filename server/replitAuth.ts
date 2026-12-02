@@ -4,7 +4,7 @@ import type { Express, RequestHandler } from "express";
 import connectPg from "connect-pg-simple";
 import { storage } from "./storage";
 import { isPlatformAdminEmail } from "./services/platformAdmin";
-import { isAllowedWithoutPractice, NO_PRACTICE_RESPONSE } from "./utils/practiceScope";
+import { isAllowedWithoutPractice, isPlatformFunctionPath, NO_PRACTICE_RESPONSE } from "./utils/practiceScope";
 import localAuthRoutes from "./routes/localAuth";
 
 // Detect environment for logging
@@ -167,10 +167,13 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
   // few such an account still needs (its own sign-in state and second-factor
   // setup), it stops here -- so no route, present or future, can treat a
   // missing practice as some default one. This also covers a user row that
-  // could not be loaded. The platform admin is let through to the platform
-  // functions; practice-scoped routes still refuse them further down.
-  if (!(req as any).userPracticeId && !(req as any).isPlatformAdmin && !isAllowedWithoutPractice(req)) {
-    return res.status(403).json(NO_PRACTICE_RESPONSE);
+  // could not be loaded. A platform admin with no practice is let through to
+  // the platform functions only, never to a practice-scoped route.
+  if (!(req as any).userPracticeId && !isAllowedWithoutPractice(req)) {
+    const platformFunction = (req as any).isPlatformAdmin === true && isPlatformFunctionPath(req);
+    if (!platformFunction) {
+      return res.status(403).json(NO_PRACTICE_RESPONSE);
+    }
   }
 
   return next();
