@@ -36,6 +36,7 @@ import {
   writeGoalLinksForOperation,
   type GoalLinkEntry,
 } from '../services/soapSaveService';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -504,7 +505,8 @@ router.get('/soap-notes/:id/goal-progress', isAuthenticated, async (req: any, re
 // when building a treatment plan (Fusion-parity goal bank).
 router.get('/goal-templates', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = req.authorizedPracticeId ?? req.userPracticeId ?? 1;
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const discipline = typeof req.query.discipline === 'string' ? req.query.discipline.toUpperCase() : undefined;
     const allowed = discipline === 'OT' || discipline === 'ST' ? discipline : undefined;
     const templates = await storage.getGoalTemplates(practiceId, allowed);

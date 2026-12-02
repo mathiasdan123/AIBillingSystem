@@ -5,6 +5,7 @@ import { eq, and, desc, sql, lt, gte } from 'drizzle-orm';
 import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
 import logger from '../services/logger';
+import { NO_PRACTICE_RESPONSE } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -33,7 +34,10 @@ router.get('/', isAuthenticated, async (req: any, res) => {
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    const practiceId = user.practiceId || 1;
+    if (!user.practiceId) {
+      return res.status(403).json(NO_PRACTICE_RESPONSE);
+    }
+    const practiceId = user.practiceId;
     const tasks: BillingTask[] = [];
 
     // 1. Denied claims needing appeal
@@ -284,7 +288,10 @@ router.get('/summary', isAuthenticated, async (req: any, res) => {
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    const practiceId = user.practiceId || 1;
+    if (!user.practiceId) {
+      return res.status(403).json(NO_PRACTICE_RESPONSE);
+    }
+    const practiceId = user.practiceId;
 
     // Count denied claims
     const deniedClaimsResult = await db
@@ -362,7 +369,10 @@ router.post('/:id/snooze', isAuthenticated, async (req: any, res) => {
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    const practiceId = user.practiceId || 1;
+    if (!user.practiceId) {
+      return res.status(403).json(NO_PRACTICE_RESPONSE);
+    }
+    const practiceId = user.practiceId;
 
     // Extract the actual ID from the prefixed task ID
     // Format: "aging-123" or "denied-456" or "deadline-789" or "status-012"

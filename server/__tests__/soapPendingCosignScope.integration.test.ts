@@ -323,8 +323,8 @@ run('pending co-sign list in registration order: practice scope against real Pos
     it('an account that belongs to no practice gets the same refusal as the note list, not a list', async () => {
       for (const url of URLS) {
         const res = await asNoPractice.get(url);
-        expect(res.status, `GET ${url}`).toBe(400);
-        expect(res.body).toEqual({ error: 'User has no practice context' });
+        expect(res.status, `GET ${url}`).toBe(403);
+        expect(res.body).toEqual({ message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' });
       }
     });
 

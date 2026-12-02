@@ -18,25 +18,10 @@ import { eq, and, gte, lte, lt, sql, count, sum } from 'drizzle-orm';
 import { sendEmail, isSmtpConfigured } from '../services/emailService';
 import logger from '../services/logger';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-  return userPracticeId || 1;
-};
 
 // In-memory store for daily report email subscribers (per practice)
 const reportSubscribers: Map<number, Set<string>> = new Map();

@@ -314,9 +314,9 @@ run('staff messaging routes: practice ownership against real Postgres', () => {
     it('a user who belongs to no practice is refused everywhere', async () => {
       await expectNoChange(async () => {
         for (const id of [convA, convB]) {
-          expect((await asNoPractice.get(`/api/messages/conversations/${id}`)).status).toBe(404);
-          expect((await asNoPractice.post(`/api/messages/conversations/${id}/messages`).send({ content: 'synthetic' })).status).toBe(404);
-          expect((await asNoPractice.patch(`/api/messages/conversations/${id}/archive`)).status).toBe(404);
+          expect((await asNoPractice.get(`/api/messages/conversations/${id}`)).status).toBe(403);
+          expect((await asNoPractice.post(`/api/messages/conversations/${id}/messages`).send({ content: 'synthetic' })).status).toBe(403);
+          expect((await asNoPractice.patch(`/api/messages/conversations/${id}/archive`)).status).toBe(403);
         }
       });
     });

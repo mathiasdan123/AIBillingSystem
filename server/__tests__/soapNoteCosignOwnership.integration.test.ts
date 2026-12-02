@@ -340,8 +340,8 @@ run('SOAP note co-sign in registration order: practice ownership against real Po
     it("an account that belongs to no practice cannot co-sign, even a note of a therapist it supervises", async () => {
       const before = await snapshot();
       const res = await asNoPractice.post(`/api/soap-notes/${noteSupervisedByNoPractice}/cosign`).send(APPROVE);
-      expect(res.status).toBe(404);
-      expect(res.body).toEqual(NOT_FOUND);
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' });
       expect(await snapshot()).toEqual(before);
     });
 

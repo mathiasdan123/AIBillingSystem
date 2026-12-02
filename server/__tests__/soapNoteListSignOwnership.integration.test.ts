@@ -303,8 +303,8 @@ run('SOAP note list and sign in registration order: practice ownership against r
 
     it('an account that belongs to no practice gets no notes', async () => {
       const res = await asNoPractice.get('/api/soap-notes');
-      expect(res.status).toBe(400);
-      expect(res.body).toEqual({ error: 'User has no practice context' });
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' });
     });
 
     it("no platform-admin exemption on this route: a platform admin lists their own practice's notes only", async () => {
@@ -372,8 +372,8 @@ run('SOAP note list and sign in registration order: practice ownership against r
       const before = await snapshot();
       for (const id of [noteA1, noteB]) {
         const res = await asNoPractice.post(`/api/soap-notes/${id}/sign`).send({});
-        expect(res.status).toBe(404);
-        expect(res.body).toEqual(NOT_FOUND);
+        expect(res.status).toBe(403);
+        expect(res.body).toEqual({ message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' });
       }
       expect(await snapshot()).toEqual(before);
     });

@@ -293,7 +293,7 @@ run('invite and insight routes: practice scope against real Postgres', () => {
       await expectNoChange(async () => {
         expect((await asPlatform.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_A })).status).toBe(403);
         expect((await asNoPractice.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin', practiceId: PRACTICE_A })).status).toBe(403);
-        expect((await asNoPractice.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin' })).status).toBe(400);
+        expect((await asNoPractice.post('/api/invites').send({ email: 'outsider@synthetic.test', role: 'admin' })).status).toBe(403);
       });
     });
 

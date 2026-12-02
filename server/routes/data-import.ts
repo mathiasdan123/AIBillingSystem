@@ -20,6 +20,7 @@ import { createPatientSchema } from '../validation/schemas';
 import logger from '../services/logger';
 import { z } from 'zod';
 import { CONSENT_MAPPINGS } from '../services/consentTypes';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -104,20 +105,6 @@ const upload = multer({
 
 // ==================== Helpers ====================
 
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  if (userRole === 'admin') {
-    return userPracticeId || 1;
-  }
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice');
-  }
-  return userPracticeId;
-};
 
 /**
  * Parse CSV text into rows.

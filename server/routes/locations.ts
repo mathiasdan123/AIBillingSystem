@@ -23,27 +23,10 @@ import {
 } from '@shared/schema';
 import { eq, and, desc, sql, count } from 'drizzle-orm';
 import logger from '../services/logger';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
-// Helper to get practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  // Only a platform admin may resolve a foreign practice; a practice admin
-  // is clamped to their own practice.
-  if (req.isPlatformAdmin && requestedPracticeId) {
-    return requestedPracticeId;
-  }
-  return userPracticeId || 1;
-};
 
 // Middleware: admin role required
 const isAdmin = async (req: any, res: Response, next: NextFunction) => {
