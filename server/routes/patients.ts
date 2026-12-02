@@ -1481,7 +1481,10 @@ router.post('/:id/portal-access', isAuthenticated, requirePatientConsent, async 
       access = await storage.createPatientPortalAccess(patientId, patient.practiceId);
     }
 
-    res.json(access);
+    // The portal tokens belong to the patient: staff get the access record
+    // without them.
+    const { portalToken, magicLinkToken, ...accessWithoutTokens } = access as any;
+    res.json(accessWithoutTokens);
   } catch (error) {
     logger.error('Error creating portal access', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to create portal access' });
@@ -1544,6 +1547,14 @@ router.post('/:id/send-portal-link', isAuthenticated, requirePatientConsent, asy
       return res.status(404).json({ message: 'Patient not found' });
     }
 
+    // The link is only ever delivered to the patient by email, so without an
+    // address there is nothing to create.
+    if (!patient.email) {
+      return res.status(400).json({
+        message: 'This patient has no email address on file. Add an email address, then send the portal link.',
+      });
+    }
+
     // Ensure portal access exists
     let access = await storage.getPatientPortalAccess(patientId);
     if (!access) {
@@ -1570,7 +1581,7 @@ router.post('/:id/send-portal-link', isAuthenticated, requirePatientConsent, asy
     const portalUrl = `${portalBaseUrl.replace(/\/$/, '')}/portal/login/${magicLink.token}`;
 
     // Send email with magic link
-    if (patient.email) {
+    {
       try {
         if (!patient.practiceId) {
           logger.warn('Patient has no assigned practice, using default name');
@@ -1595,18 +1606,8 @@ router.post('/:id/send-portal-link', isAuthenticated, requirePatientConsent, asy
         res.json({ message: 'Portal access link sent', email: patient.email });
       } catch (emailError) {
         logger.error('Error sending portal email', { error: emailError instanceof Error ? emailError.message : String(emailError) });
-        res.json({
-          message: 'Portal link created but email failed',
-          portalUrl,
-          token: magicLink.token,
-        });
+        res.status(502).json({ message: 'The portal link could not be emailed. Please try again.' });
       }
-    } else {
-      res.json({
-        message: 'No email on file. Share this link with the patient:',
-        portalUrl,
-        token: magicLink.token,
-      });
     }
   } catch (error) {
     logger.error('Error sending portal link', { error: error instanceof Error ? error.message : String(error) });

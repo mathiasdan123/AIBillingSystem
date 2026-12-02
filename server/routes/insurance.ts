@@ -1125,14 +1125,53 @@ router.post('/patients/:patientId/oon-predict', isAuthenticated, async (req: any
 
 // ==================== PATIENT CONSENTS ====================
 
+/** A positive whole-number id from a route or body value; null for anything else. */
+function parseRecordId(value: unknown): number | null {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  if (!/^[1-9]\d{0,9}$/.test(text)) return null;
+  const id = Number(text);
+  return id <= 2147483647 ? id : null;
+}
+
+/**
+ * The patient with this id when it belongs to the caller's practice, else
+ * undefined -- for a missing id and for another practice's patient alike.
+ */
+async function loadOwnPatient(req: any, rawId: unknown) {
+  const id = parseRecordId(rawId);
+  if (id === null || !req.userPracticeId) return undefined;
+  const patient = await storage.getPatient(id);
+  if (!patient || patient.practiceId !== req.userPracticeId) return undefined;
+  return patient;
+}
+
+/** The fields of a consent a client may supply. Everything else is set here. */
+const CONSENT_BODY_FIELDS = [
+  'consentType', 'purposeOfDisclosure', 'informationToBeDisclosed', 'recipientOfInformation',
+  'expirationDate', 'signatureType', 'signatureName', 'signerRelationship', 'signerName',
+  'signatureData', 'consentVersion', 'witnessName', 'notes',
+] as const;
+
 router.post('/patient-consents', isAuthenticated, async (req: any, res) => {
   try {
+    // A consent is recorded for a patient of the caller's own practice, and
+    // is filed under that patient's practice whatever the request names.
+    const patient = await loadOwnPatient(req, req.body?.patientId);
+    if (!patient) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+    const supplied: Record<string, any> = {};
+    for (const field of CONSENT_BODY_FIELDS) {
+      if (req.body[field] !== undefined) supplied[field] = req.body[field];
+    }
     const consent = await storage.createPatientConsent({
-      ...req.body,
+      ...supplied,
+      patientId: patient.id,
+      practiceId: patient.practiceId,
       signatureDate: new Date(),
       effectiveDate: new Date().toISOString().split('T')[0],
       signatureIpAddress: req.ip || req.connection.remoteAddress,
-    });
+    } as any);
     res.json(consent);
   } catch (error) {
     logger.error('Error creating consent', { error: error instanceof Error ? error.message : String(error) });
@@ -1142,9 +1181,19 @@ router.post('/patient-consents', isAuthenticated, async (req: any, res) => {
 
 router.post('/patient-consents/:id/revoke', isAuthenticated, async (req: any, res) => {
   try {
-    const { reason } = req.body;
+    // A consent is revoked only by its own practice; another practice's
+    // consent is answered exactly like one that does not exist.
+    // Loaded here rather than at the top of the file: this is the only
+    // route in the file that reads a consent by id.
+    const { getPatientConsentById } = await import('../storage/patients');
+    const consentId = parseRecordId(req.params.id);
+    const existing = consentId === null ? undefined : await getPatientConsentById(consentId);
+    if (!existing || !req.userPracticeId || existing.practiceId !== req.userPracticeId) {
+      return res.status(404).json({ message: 'Consent not found' });
+    }
+    const { reason } = req.body ?? {};
     const userId = req.user?.claims?.sub || 'unknown';
-    const consent = await storage.revokeConsent(parseInt(req.params.id), userId, reason);
+    const consent = await storage.revokeConsent(existing.id, userId, reason);
     res.json(consent);
   } catch (error) {
     logger.error('Error revoking consent', { error: error instanceof Error ? error.message : String(error) });
@@ -1160,7 +1209,13 @@ router.post('/cost-estimate', isAuthenticated, async (req: any, res) => {
     if (!patientId || !cptCodes || cptCodes.length === 0) {
       return res.status(400).json({ message: 'Patient ID and CPT codes are required' });
     }
-    const estimate = await estimatePatientCost(patientId, cptCodes, sessionRate || 300);
+    // The estimate is built from the patient's record, so the patient must
+    // belong to the caller's practice.
+    const patient = await loadOwnPatient(req, patientId);
+    if (!patient) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+    const estimate = await estimatePatientCost(patient.id, cptCodes, sessionRate || 300);
     res.json(estimate);
   } catch (error) {
     logger.error('Error estimating cost', { error: error instanceof Error ? error.message : String(error) });

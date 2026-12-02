@@ -1,0 +1,485 @@
+/**
+ * Practice scope and response shape on the consent, estimate, patient-facing
+ * request, portal-link and authorization routes, against a real PostgreSQL
+ * with real signed-in sessions:
+ *
+ *   routes/insurance.ts                  POST /api/patient-consents
+ *                                        POST /api/patient-consents/:id/revoke
+ *                                        POST /api/cost-estimate
+ *   routes/patientRightsRoutes.ts        the five patient-facing request routes
+ *   routes/patients.ts                   POST /api/patients/:id/portal-access
+ *                                        POST /api/patients/:id/send-portal-link
+ *   routes/insuranceAuthorizationRoutes  POST /api/insurance-authorizations
+ *   routes/auth.ts                       POST /api/invites (what it logs)
+ *
+ * What is real here:
+ *  - the five route files, mounted at the prefixes and in the order
+ *    server/routes.ts uses (checked by a source scan below), including the
+ *    patients router's own per-patient guard and consent check;
+ *  - authentication: express-session + passport with the same pass-through
+ *    serializers as setupAuth(), the REAL /api/auth/login route (password
+ *    login, argon2 hashes) and the REAL isAuthenticated middleware, so the
+ *    caller's practice and role are re-read from the database on every
+ *    request;
+ *  - storage, PHI encryption and the database.
+ *
+ * What is not (by design):
+ *  - the cost estimator is a stub that records which patient it was asked
+ *    about, and outbound email / SMS are stubs;
+ *  - the logger is a recording stub, so what would be logged can be read;
+ *  - the login rate limiter is a pass-through (this file signs in more
+ *    accounts from one address than it allows);
+ *  - the session store is in-memory with a non-secure cookie (supertest
+ *    speaks plain HTTP);
+ *  - the global /api middleware (audit, MFA, role gates) and the other
+ *    routers from registerRoutes() are not mounted.
+ *
+ * Refusals are asserted as a status plus unchanged rows. Synthetic data only.
+ *
+ * Self-skips unless CONSENT_SCOPE_DATABASE_URL is set (an EMPTY local scratch
+ * Postgres). The full schema is generated into it and dropped after.
+ */
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import express, { type Express } from 'express';
+import request from 'supertest';
+import session from 'express-session';
+import passport from 'passport';
+import { execFileSync } from 'child_process';
+import { mkdtempSync, readdirSync, readFileSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
+import { Client, Pool } from 'pg';
+
+const DB_URL = process.env.CONSENT_SCOPE_DATABASE_URL ?? '';
+const run = DB_URL ? describe : describe.skip;
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat(64);
+// Deterministic allowlist for this file rather than the real default.
+process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test';
+process.env.BASE_URL = 'https://synthetic.test';
+process.env.APP_URL = 'https://synthetic.test';
+
+const { estimatePatientCost, sendEmail, mockLogger, sendAuthorizationRequestEmail } = vi.hoisted(() => ({
+  estimatePatientCost: vi.fn(),
+  sendEmail: vi.fn(),
+  sendAuthorizationRequestEmail: vi.fn(),
+  mockLogger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock('../services/logger', () => ({ default: mockLogger }));
+vi.mock('../email', () => ({
+  sendPasswordResetEmail: vi.fn(),
+  sendEmailVerificationEmail: vi.fn(),
+  sendSecurityAlertEmail: vi.fn(),
+  sendAuthorizationRequestEmail,
+  sendAuthorizationReminderEmail: vi.fn(),
+  sendAuthorizationConfirmationEmail: vi.fn(),
+  sendAuthorizationSMS: vi.fn(),
+}));
+vi.mock('../services/emailService', () => ({ sendEmail }));
+vi.mock('../services/insuranceCostEstimator', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/insuranceCostEstimator')>()),
+  estimatePatientCost,
+}));
+vi.mock('../middleware/rate-limiter', async (importOriginal) => {
+  const pass = (_req: any, _res: any, next: any) => next();
+  return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass };
+});
+vi.mock('../db', async () => {
+  const url = process.env.CONSENT_SCOPE_DATABASE_URL ?? '';
+  if (!url) return { db: {}, pool: null, dbReady: Promise.resolve(), getDb: async () => ({}), getPool: () => null };
+  const { Pool: P } = await import('pg');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const pool = new P({ connectionString: url });
+  const db = drizzle(pool);
+  return { db, pool, dbReady: Promise.resolve(), getDb: async () => db, getPool: () => pool };
+});
+
+async function applySchema(url: string): Promise<void> {
+  const out = mkdtempSync(path.join(tmpdir(), 'consent-scope-schema-'));
+  execFileSync(
+    'npx',
+    ['drizzle-kit', 'generate', '--dialect', 'postgresql', '--schema', 'shared/schema.ts', '--out', out],
+    { cwd: REPO_ROOT, stdio: 'pipe', timeout: 180_000 },
+  );
+  const sqlFile = readdirSync(out).find((f) => f.endsWith('.sql'));
+  if (!sqlFile) throw new Error(`drizzle-kit generate produced no SQL in ${out}`);
+  const statements = readFileSync(path.join(out, sqlFile), 'utf8')
+    .split('--> statement-breakpoint')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const existing = await client.query(
+      "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'",
+    );
+    if (existing.rows[0].n > 0) throw new Error('CONSENT_SCOPE_DATABASE_URL must point at an empty database');
+    for (const statement of statements) await client.query(statement);
+  } finally {
+    await client.end();
+  }
+}
+
+type Agent = request.SuperAgentTest;
+type AnyAgent = Agent | request.SuperTest<request.Test>;
+
+const CONSENT_BODY = {
+  consentType: 'treatment', purposeOfDisclosure: 'synthetic purpose', informationToBeDisclosed: 'synthetic information',
+  recipientOfInformation: 'synthetic recipient', signatureName: 'Syn Signer',
+};
+const CODES = [{ code: '97530', units: 2 }];
+const RIGHTS_ROUTES: Array<[string, (a: AnyAgent, id: number | string) => request.Test]> = [
+  ['GET /api/patients/:id/export', (a, id) => a.get(`/api/patients/${id}/export`)],
+  ['POST /api/patients/:id/delete-request', (a, id) => a.post(`/api/patients/${id}/delete-request`).send({ reason: 'synthetic' })],
+  ['GET /api/patients/:id/disclosures', (a, id) => a.get(`/api/patients/${id}/disclosures`)],
+  ['POST /api/patients/:id/amendment-request', (a, id) => a.post(`/api/patients/${id}/amendment-request`).send({ fieldToAmend: 'f', requestedValue: 'v' })],
+  ['GET /api/patients/:id/amendments', (a, id) => a.get(`/api/patients/${id}/amendments`)],
+];
+
+run('consent, estimate, patient request, portal link and authorization routes against real Postgres', () => {
+  let pool: Pool;
+  let app: Express;
+  let storage: any;
+  let asAdminA: Agent;
+  let asTherapistA: Agent;
+  let asAdminB: Agent;
+  let asTherapistB: Agent;
+  let asPlatform: Agent; // platform admin, member of practice B
+  let asNoPractice: Agent; // admin who belongs to no practice
+
+  const PRACTICE_A = 95001;
+  const PRACTICE_B = 95002;
+  const PATIENT_A = 95001; // practice A: consents are recorded and revoked on this one
+  const PATIENT_A_NO_EMAIL = 95003; // practice A, no email address, no consents
+  const PATIENT_B = 95002; // practice B
+  const PASSWORD = 'Synthetic-Fixture-Passw0rd!';
+  const MISSING_ID = 2_000_000_000;
+
+  let patientAEmail: number; // practice A, has an email address, no consents
+  let consentA: number; // practice A, left in force by every refused request
+  let consentA2: number; // practice A, revoked by its own practice below
+  let consentB: number; // practice B
+
+  async function q(sql: string, params: any[] = []) {
+    return (await pool.query(sql, params)).rows;
+  }
+  /** Everything a refused request could have changed, as one comparable value. */
+  async function snapshot() {
+    return {
+      consents: await q('SELECT id, practice_id, patient_id, is_revoked, revoked_by, revoked_date FROM patient_consents ORDER BY id'),
+      patients: await q('SELECT id, practice_id, deleted_at, first_name, last_name FROM patients ORDER BY id'),
+      amendments: (await q('SELECT count(*)::int AS n FROM amendment_requests'))[0].n,
+      portal: (await q('SELECT count(*)::int AS n FROM patient_portal_access'))[0].n,
+      authorizations: (await q('SELECT count(*)::int AS n FROM patient_insurance_authorizations'))[0].n,
+      audit: (await q('SELECT count(*)::int AS n FROM audit_log'))[0].n,
+    };
+  }
+  async function expectNoChange(attempt: () => Promise<void>) {
+    const before = await snapshot();
+    await attempt();
+    expect(await snapshot()).toEqual(before);
+  }
+  const consentRow = async (id: number) => (await q('SELECT * FROM patient_consents WHERE id = $1', [id]))[0];
+  /** Every argument of every logger call, as one searchable string. */
+  const everythingLogged = () => JSON.stringify(Object.values(mockLogger).flatMap((fn: any) => fn.mock.calls));
+
+  beforeAll(async () => {
+    await applySchema(DB_URL);
+    pool = new Pool({ connectionString: DB_URL });
+
+    ({ storage } = await import('../storage'));
+    const { hashPassword } = await import('../services/passwordService');
+
+    await q('INSERT INTO practices (id, name) VALUES ($1,$2), ($3,$4)', [PRACTICE_A, 'Synthetic A', PRACTICE_B, 'Synthetic B']);
+    await q(
+      'INSERT INTO patients (id, practice_id, first_name, last_name) VALUES ($1,$2,$3,$4), ($5,$6,$7,$8), ($9,$10,$11,$12)',
+      [
+        PATIENT_A, PRACTICE_A, 'Fake', 'PatientA', PATIENT_A_NO_EMAIL, PRACTICE_A, 'Fake', 'NoEmail',
+        PATIENT_B, PRACTICE_B, 'Fake', 'PatientB',
+      ],
+    );
+    patientAEmail = (await storage.createPatient({
+      practiceId: PRACTICE_A, firstName: 'Fake', lastName: 'WithEmail', email: 'patient-a@synthetic.test',
+    })).id as number;
+
+    const passwordHash = await hashPassword(PASSWORD);
+    const mkUser = async (key: string, practiceId: number | undefined, role: string) =>
+      (await storage.createUserWithPassword({
+        email: `${key}@synthetic.test`, passwordHash, firstName: 'Syn', lastName: key, practiceId, role,
+      })).id as string;
+    await mkUser('admin-a', PRACTICE_A, 'admin');
+    await mkUser('therapist-a', PRACTICE_A, 'therapist');
+    await mkUser('admin-b', PRACTICE_B, 'admin');
+    await mkUser('therapist-b', PRACTICE_B, 'therapist');
+    await mkUser('platform-admin', PRACTICE_B, 'admin');
+    await mkUser('no-practice', undefined, 'admin');
+
+    const mkConsent = async (practiceId: number, patientId: number) =>
+      (await storage.createPatientConsent({
+        ...CONSENT_BODY, practiceId, patientId, signatureDate: new Date(), effectiveDate: '2026-01-02',
+      })).id as number;
+    consentA = await mkConsent(PRACTICE_A, PATIENT_A);
+    consentA2 = await mkConsent(PRACTICE_A, PATIENT_A);
+    consentB = await mkConsent(PRACTICE_B, PATIENT_B);
+
+    estimatePatientCost.mockImplementation(async (patientId: number) => ({ patientId, estimatedPatientCost: 10 }));
+    sendEmail.mockResolvedValue(undefined);
+    sendAuthorizationRequestEmail.mockResolvedValue({ success: true });
+
+    const { default: localAuthRoutes } = await import('../routes/localAuth');
+    const { default: authRouter } = await import('../routes/auth');
+    const { default: patientsRouter } = await import('../routes/patients');
+    const { default: insuranceRouter } = await import('../routes/insurance');
+    const { default: insuranceAuthorizationRoutes } = await import('../routes/insuranceAuthorizationRoutes');
+    const { registerPatientRightsRoutes } = await import('../routes/patientRightsRoutes');
+
+    app = express();
+    app.use(express.json());
+    app.use(session({
+      secret: 'synthetic-test-session-secret-at-least-32-characters',
+      resave: false,
+      saveUninitialized: false,
+      rolling: true,
+      name: 'therapybill.sid',
+      cookie: { httpOnly: true, secure: false, sameSite: 'lax' },
+    }));
+    app.use(passport.initialize());
+    app.use(passport.session());
+    passport.serializeUser((user: any, cb) => cb(null, user));
+    passport.deserializeUser((user: any, cb) => cb(null, user));
+    app.use('/api/auth', localAuthRoutes);
+    const rightsRouter = express.Router();
+    registerPatientRightsRoutes(rightsRouter as unknown as Express);
+    app.use(rightsRouter);
+    app.use('/api', authRouter);
+    app.use('/api/patients', patientsRouter);
+    app.use('/api', insuranceRouter);
+    app.use('/api/insurance-authorizations', insuranceAuthorizationRoutes);
+
+    const login = async (key: string) => {
+      const agent = request.agent(app);
+      const res = await agent.post('/api/auth/login').send({ email: `${key}@synthetic.test`, password: PASSWORD });
+      expect(res.status, `login ${key}`).toBe(200);
+      return agent;
+    };
+    asAdminA = await login('admin-a');
+    asTherapistA = await login('therapist-a');
+    asAdminB = await login('admin-b');
+    asTherapistB = await login('therapist-b');
+    asPlatform = await login('platform-admin');
+    asNoPractice = await login('no-practice');
+  }, 180_000);
+
+  afterAll(async () => {
+    if (pool) {
+      await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;').catch(() => {});
+      await pool.end();
+    }
+    const mocked: any = await import('../db');
+    if (mocked.pool) await mocked.pool.end().catch(() => {});
+  });
+
+  it('the routers are mounted where, and in the order, this file mounts them', () => {
+    const routesTs = readFileSync(path.join(REPO_ROOT, 'server', 'routes.ts'), 'utf8');
+    const mounts = (name: string) => [...routesTs.matchAll(new RegExp(`app\\.use\\('([^']+)',\\s*${name}\\)`, 'g'))].map((m) => m[1]);
+    expect(mounts('insuranceRouter')).toEqual(['/api']);
+    expect(mounts('patientsRouter')).toEqual(['/api/patients']);
+    expect(mounts('insuranceAuthorizationRoutes')).toEqual(['/api/insurance-authorizations']);
+    expect(routesTs.indexOf('registerPatientRightsRoutes(app)')).toBeGreaterThan(0);
+    expect(routesTs.indexOf('registerPatientRightsRoutes(app)')).toBeLessThan(routesTs.indexOf("app.use('/api/patients', patientsRouter)"));
+  });
+
+  it('an unauthenticated request is refused everywhere', async () => {
+    await expectNoChange(async () => {
+      expect((await request(app).post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: PATIENT_A })).status).toBe(401);
+      expect((await request(app).post(`/api/patient-consents/${consentA}/revoke`).send({})).status).toBe(401);
+      expect((await request(app).post('/api/cost-estimate').send({ patientId: PATIENT_A, cptCodes: CODES })).status).toBe(401);
+      for (const [name, send] of RIGHTS_ROUTES) expect((await send(request(app), PATIENT_A)).status, name).toBe(401);
+    });
+  });
+
+  describe('recording a consent', () => {
+    it("for another practice's patient is answered like a missing patient, and nothing is recorded", async () => {
+      await expectNoChange(async () => {
+        for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
+          const other = await agent.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: PATIENT_A, practiceId: PRACTICE_B });
+          const named = await agent.post(`/api/patient-consents?practiceId=${PRACTICE_A}`).send({ ...CONSENT_BODY, patientId: PATIENT_A, practiceId: PRACTICE_A });
+          const missing = await agent.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: MISSING_ID });
+          expect([other.status, named.status, missing.status]).toEqual([404, 404, 404]);
+          expect(other.body).toEqual(missing.body);
+        }
+        expect((await asTherapistA.post('/api/patient-consents').send({ ...CONSENT_BODY, patientId: PATIENT_B })).status).toBe(404);
+      });
+    });
+
+    it("for the practice's own patient it is filed under that practice, whatever the request names", async () => {
+      const res = await asTherapistA.post('/api/patient-consents').send({
+        ...CONSENT_BODY, patientId: PATIENT_A, practiceId: PRACTICE_B, id: consentB, isRevoked: true, revokedBy: 'x',
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.id).not.toBe(consentB);
+      expect(await consentRow(res.body.id)).toMatchObject({
+        practice_id: PRACTICE_A, patient_id: PATIENT_A, consent_type: 'treatment', is_revoked: false, revoked_by: null,
+      });
+      expect(await consentRow(consentB)).toMatchObject({ practice_id: PRACTICE_B, patient_id: PATIENT_B, is_revoked: false });
+    });
+  });
+
+  describe('revoking a consent', () => {
+    it("another practice's consent is answered like a missing one and stays in force", async () => {
+      await expectNoChange(async () => {
+        for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
+          const other = await agent.post(`/api/patient-consents/${consentA}/revoke`).send({ reason: 'synthetic' });
+          const missing = await agent.post(`/api/patient-consents/${MISSING_ID}/revoke`).send({ reason: 'synthetic' });
+          expect([other.status, missing.status]).toEqual([404, 404]);
+          expect(other.body).toEqual(missing.body);
+        }
+        expect((await asAdminA.post(`/api/patient-consents/${consentB}/revoke`).send({})).status).toBe(404);
+        for (const id of ['abc', '0', '-1', '1.5', `${consentA}abc`]) {
+          expect((await asAdminA.post(`/api/patient-consents/${id}/revoke`).send({})).status, id).toBe(404);
+        }
+      });
+      expect((await consentRow(consentA)).is_revoked).toBe(false);
+      expect((await consentRow(consentB)).is_revoked).toBe(false);
+    });
+
+    it("the practice's own consent is revoked, and only that one", async () => {
+      const res = await asTherapistA.post(`/api/patient-consents/${consentA2}/revoke`).send({ reason: 'synthetic reason' });
+      expect(res.status).toBe(200);
+      expect(await consentRow(consentA2)).toMatchObject({ is_revoked: true, revocation_reason: 'synthetic reason' });
+      expect((await consentRow(consentA)).is_revoked).toBe(false);
+      expect((await consentRow(consentB)).is_revoked).toBe(false);
+    });
+  });
+
+  describe('a cost estimate', () => {
+    it("for another practice's patient is answered like a missing patient, and none is built", async () => {
+      estimatePatientCost.mockClear();
+      await expectNoChange(async () => {
+        for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
+          const other = await agent.post('/api/cost-estimate').send({ patientId: PATIENT_A, cptCodes: CODES });
+          const missing = await agent.post('/api/cost-estimate').send({ patientId: MISSING_ID, cptCodes: CODES });
+          expect([other.status, missing.status]).toEqual([404, 404]);
+          expect(other.body).toEqual(missing.body);
+        }
+        expect((await asTherapistA.post('/api/cost-estimate').send({ patientId: PATIENT_B, cptCodes: CODES })).status).toBe(404);
+      });
+      expect(estimatePatientCost).not.toHaveBeenCalled();
+    });
+
+    it("is built for the practice's own patient", async () => {
+      estimatePatientCost.mockClear();
+      const res = await asTherapistA.post('/api/cost-estimate').send({ patientId: PATIENT_A, cptCodes: CODES });
+      expect(res.status).toBe(200);
+      expect(estimatePatientCost.mock.calls.map((c) => c[0])).toEqual([PATIENT_A]);
+    });
+  });
+
+  describe('the five patient-facing request routes', () => {
+    it('answer every signed-in caller the same way and change nothing', async () => {
+      const answers: string[] = [];
+      await expectNoChange(async () => {
+        for (const agent of [asAdminA, asTherapistA, asAdminB, asPlatform, asNoPractice]) {
+          for (const [name, send] of RIGHTS_ROUTES) {
+            for (const id of [PATIENT_A, PATIENT_B, MISSING_ID, 'abc']) {
+              const res = await send(agent, id);
+              expect(res.status, `${name} ${id}`).toBe(403);
+              answers.push(JSON.stringify(res.body));
+            }
+          }
+        }
+      });
+      expect(new Set(answers).size).toBe(1);
+      expect(JSON.parse(answers[0])).toMatchObject({ code: 'PATIENT_RIGHTS_NOT_AVAILABLE' });
+      expect((await q('SELECT deleted_at FROM patients WHERE id = $1', [PATIENT_A]))[0].deleted_at).toBeNull();
+    });
+  });
+
+  describe('links that belong to the patient', () => {
+    const portalRow = async (patientId: number) =>
+      (await q('SELECT portal_token, magic_link_token FROM patient_portal_access WHERE patient_id = $1', [patientId]))[0];
+    const bodyHasNoLink = (res: request.Response, row: any) => {
+      expect(res.body).not.toHaveProperty('token');
+      expect(res.body).not.toHaveProperty('portalUrl');
+      expect(res.body).not.toHaveProperty('portalToken');
+      expect(res.body).not.toHaveProperty('magicLinkToken');
+      for (const value of [row?.portal_token, row?.magic_link_token]) if (value) expect(res.text).not.toContain(value);
+    };
+
+    it('without an email address on file the portal link asks for one and creates nothing', async () => {
+      sendEmail.mockClear();
+      await expectNoChange(async () => {
+        const res = await asTherapistA.post(`/api/patients/${PATIENT_A_NO_EMAIL}/send-portal-link`).send({});
+        expect(res.status).toBe(400);
+        expect(res.body.message).toMatch(/email address/i);
+        bodyHasNoLink(res, undefined);
+      });
+      expect(sendEmail).not.toHaveBeenCalled();
+    });
+
+    it('the portal link is emailed to the patient and not returned', async () => {
+      sendEmail.mockClear();
+      const res = await asTherapistA.post(`/api/patients/${patientAEmail}/send-portal-link`).send({});
+      expect(res.status).toBe(200);
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+      const row = await portalRow(patientAEmail);
+      expect(row.magic_link_token).toBeTruthy();
+      bodyHasNoLink(res, row);
+      // The link went to the patient's own address.
+      expect(sendEmail.mock.calls[0][0].to).toBe('patient-a@synthetic.test');
+      expect(JSON.stringify(sendEmail.mock.calls[0][0])).toContain(row.magic_link_token);
+    });
+
+    it('when the email cannot be sent it says so and still does not return the link', async () => {
+      sendEmail.mockRejectedValueOnce(new Error('synthetic mail failure'));
+      const res = await asTherapistA.post(`/api/patients/${patientAEmail}/send-portal-link`).send({});
+      expect(res.status).toBe(502);
+      bodyHasNoLink(res, await portalRow(patientAEmail));
+    });
+
+    it('the portal access record is returned without its tokens', async () => {
+      const res = await asAdminA.post(`/api/patients/${patientAEmail}/portal-access`).send({});
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ patientId: patientAEmail, practiceId: PRACTICE_A, isActive: true });
+      const row = await portalRow(patientAEmail);
+      expect(row.portal_token).toBeTruthy();
+      bodyHasNoLink(res, row);
+    });
+
+    it("another practice's patient has no portal route for this caller", async () => {
+      await expectNoChange(async () => {
+        expect((await asAdminB.post(`/api/patients/${patientAEmail}/portal-access`).send({})).status).toBe(404);
+        expect((await asAdminB.post(`/api/patients/${patientAEmail}/send-portal-link`).send({})).status).toBe(404);
+      });
+    });
+
+    it('an insurance authorization request goes to the patient and its link is not returned', async () => {
+      sendAuthorizationRequestEmail.mockClear();
+      const res = await asTherapistA.post('/api/insurance-authorizations').send({ patientId: patientAEmail, deliveryMethod: 'email' });
+      expect(res.status).toBe(201);
+      const [row] = await q('SELECT id, token, practice_id FROM patient_insurance_authorizations WHERE patient_id = $1', [patientAEmail]);
+      expect(row).toMatchObject({ id: res.body.id, practice_id: PRACTICE_A });
+      expect(row.token.length).toBeGreaterThan(20);
+      expect(res.body).not.toHaveProperty('token');
+      expect(res.text).not.toContain(row.token);
+      expect(String(sendAuthorizationRequestEmail.mock.calls[0][2])).toContain(row.token);
+
+      await expectNoChange(async () => {
+        expect((await asTherapistB.post('/api/insurance-authorizations').send({ patientId: patientAEmail, deliveryMethod: 'email' })).status).toBe(403);
+      });
+    });
+  });
+
+  describe('what is written to the application log', () => {
+    it('creating an invite does not log the invite link', async () => {
+      for (const fn of Object.values(mockLogger)) (fn as any).mockClear();
+      const res = await asAdminA.post('/api/invites').send({ email: 'new-person@synthetic.test', role: 'therapist' });
+      expect(res.status).toBe(200);
+      const [row] = await q('SELECT token FROM invites WHERE id = $1', [res.body.invite.id]);
+      expect(row.token.length).toBeGreaterThan(20);
+      expect(everythingLogged()).not.toContain(row.token);
+    });
+  });
+});

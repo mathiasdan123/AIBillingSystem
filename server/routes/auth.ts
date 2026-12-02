@@ -657,7 +657,6 @@ router.post('/invites', isAuthenticated, isAdmin, async (req: any, res) => {
       status: 'pending',
     };
 
-    logger.info("Invite data to insert:", inviteData);
     const invite = await storage.createInvite(inviteData);
 
     res.json({

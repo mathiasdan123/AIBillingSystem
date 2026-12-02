@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import logger from '../services/logger';
 import {
   sendAuthorizationRequestEmail,
   sendAuthorizationReminderEmail,
@@ -157,7 +158,6 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
     res.status(201).json({
       id: authorization.id,
       status: authorization.status,
-      token: authorization.token,
       deliveryMethod,
       notificationSent: sendResult.success,
       rateLimit: { remaining: rateLimit.remaining },
@@ -166,7 +166,7 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
         : `Authorization created but notification failed: ${sendResult.error}`,
     });
   } catch (error) {
-    console.error('Error creating authorization:', error);
+    logger.error('Error creating authorization', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to create authorization request' });
   }
 });
@@ -198,7 +198,7 @@ router.get('/patients/:id/insurance-authorizations', isAuthenticated, async (req
 
     res.json(maskedAuthorizations);
   } catch (error) {
-    console.error('Error fetching authorizations:', error);
+    logger.error('Error fetching authorizations', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to fetch authorizations' });
   }
 });
@@ -282,7 +282,7 @@ router.post('/:id/resend', isAuthenticated, async (req: any, res: Response) => {
       message: sendResult.success ? 'Reminder sent successfully' : `Failed to send: ${sendResult.error}`,
     });
   } catch (error) {
-    console.error('Error resending authorization:', error);
+    logger.error('Error resending authorization', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to resend authorization' });
   }
 });
@@ -335,7 +335,7 @@ router.post('/:id/revoke', isAuthenticated, async (req: any, res: Response) => {
 
     res.json({ success: true, message: 'Authorization revoked successfully' });
   } catch (error) {
-    console.error('Error revoking authorization:', error);
+    logger.error('Error revoking authorization', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to revoke authorization' });
   }
 });
@@ -413,7 +413,7 @@ router.get('/authorize/:token', async (req: Request, res: Response) => {
       expiresAt: authorization.expiresAt,
     });
   } catch (error) {
-    console.error('Error fetching authorization info:', error);
+    logger.error('Error fetching authorization info', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to fetch authorization information' });
   }
 });
@@ -512,7 +512,7 @@ router.post('/authorize/:token', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid decision. Must be "authorize" or "deny"' });
     }
   } catch (error) {
-    console.error('Error processing authorization decision:', error);
+    logger.error('Error processing authorization decision', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to process your decision' });
   }
 });
