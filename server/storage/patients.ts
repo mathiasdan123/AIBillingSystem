@@ -461,6 +461,11 @@ export async function getActiveConsent(patientId: number, consentType: string): 
   return undefined;
 }
 
+export async function getPatientConsentById(consentId: number): Promise<PatientConsent | undefined> {
+  const [consent] = await db.select().from(patientConsents).where(eq(patientConsents.id, consentId));
+  return consent;
+}
+
 export async function revokeConsent(consentId: number, revokedBy: string, reason?: string): Promise<PatientConsent | undefined> {
   const [updated] = await db
     .update(patientConsents)

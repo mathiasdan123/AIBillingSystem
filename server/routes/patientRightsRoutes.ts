@@ -6,6 +6,7 @@ import { eq, and, desc } from 'drizzle-orm';
 import { logAuditEvent } from '../middleware/auditMiddleware';
 import { isAuthenticated } from '../replitAuth';
 import { isOwnedByCaller } from '../utils/clinicalOwnership';
+import logger from '../services/logger';
 
 async function isAdmin(req: Request, res: Response, next: NextFunction) {
   try {
@@ -34,6 +35,21 @@ function parseRouteId(value: unknown): number | null {
   return id <= 2147483647 ? id : null;
 }
 
+/**
+ * The five patient-facing routes below (export, deletion request,
+ * disclosures, amendment request, amendment list) are not offered yet. This
+ * guard answers every caller the same way, before anything is looked up.
+ * It is deliberate: opening any of them needs its own design (who may run
+ * it, what it returns, how long records must be kept), not the removal of
+ * this line.
+ */
+function patientRightsNotAvailable(_req: Request, res: Response) {
+  return res.status(403).json({
+    error: 'This function is not available.',
+    code: 'PATIENT_RIGHTS_NOT_AVAILABLE',
+  });
+}
+
 function verifyPracticeAccess(user: any, patient: any, res: Response): boolean {
   if (!user?.practiceId || user.practiceId !== patient.practiceId) {
     res.status(403).json({ message: 'Access denied: patient belongs to a different practice' });
@@ -44,7 +60,7 @@ function verifyPracticeAccess(user: any, patient: any, res: Response): boolean {
 
 export function registerPatientRightsRoutes(app: Express) {
   // GET /api/patients/:id/export - Full data export (decrypted)
-  app.get('/api/patients/:id/export', isAuthenticated, async (req: Request, res: Response) => {
+  app.get('/api/patients/:id/export', isAuthenticated, patientRightsNotAvailable, async (req: Request, res: Response) => {
     try {
       const patientId = parseInt(req.params.id, 10);
       if (isNaN(patientId)) {
@@ -78,13 +94,13 @@ export function registerPatientRightsRoutes(app: Express) {
         exportedAt: new Date().toISOString(),
       });
     } catch (err) {
-      console.error('Patient data export failed:', err);
+      logger.error('Patient data export failed', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to export patient data' });
     }
   });
 
   // POST /api/patients/:id/delete-request - Soft delete (anonymize PHI, retain audit trail)
-  app.post('/api/patients/:id/delete-request', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
+  app.post('/api/patients/:id/delete-request', isAuthenticated, patientRightsNotAvailable, isAdmin, async (req: Request, res: Response) => {
     try {
       const patientId = parseInt(req.params.id, 10);
       if (isNaN(patientId)) {
@@ -115,13 +131,13 @@ export function registerPatientRightsRoutes(app: Express) {
         deletedAt: new Date().toISOString(),
       });
     } catch (err) {
-      console.error('Patient delete request failed:', err);
+      logger.error('Patient delete request failed', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to process delete request' });
     }
   });
 
   // GET /api/patients/:id/disclosures - Accounting of all data access events
-  app.get('/api/patients/:id/disclosures', isAuthenticated, async (req: Request, res: Response) => {
+  app.get('/api/patients/:id/disclosures', isAuthenticated, patientRightsNotAvailable, async (req: Request, res: Response) => {
     try {
       const patientId = parseInt(req.params.id, 10);
       if (isNaN(patientId)) {
@@ -161,7 +177,7 @@ export function registerPatientRightsRoutes(app: Express) {
         total: disclosures.length,
       });
     } catch (err) {
-      console.error('Disclosures query failed:', err);
+      logger.error('Disclosures query failed', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to retrieve disclosures' });
     }
   });
@@ -169,7 +185,7 @@ export function registerPatientRightsRoutes(app: Express) {
   // ==================== AMENDMENT REQUESTS ====================
 
   // POST /api/patients/:id/amendment-request — create
-  app.post('/api/patients/:id/amendment-request', isAuthenticated, async (req: Request, res: Response) => {
+  app.post('/api/patients/:id/amendment-request', isAuthenticated, patientRightsNotAvailable, async (req: Request, res: Response) => {
     try {
       const patientId = parseInt(req.params.id, 10);
       if (isNaN(patientId)) return res.status(400).json({ error: 'Invalid patient ID' });
@@ -208,13 +224,13 @@ export function registerPatientRightsRoutes(app: Express) {
 
       return res.status(201).json(request);
     } catch (err) {
-      console.error('Failed to create amendment request:', err);
+      logger.error('Failed to create amendment request', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to create amendment request' });
     }
   });
 
   // GET /api/patients/:id/amendments — list for patient
-  app.get('/api/patients/:id/amendments', isAuthenticated, async (req: Request, res: Response) => {
+  app.get('/api/patients/:id/amendments', isAuthenticated, patientRightsNotAvailable, async (req: Request, res: Response) => {
     try {
       const patientId = parseInt(req.params.id, 10);
       if (isNaN(patientId)) return res.status(400).json({ error: 'Invalid patient ID' });
@@ -227,7 +243,7 @@ export function registerPatientRightsRoutes(app: Express) {
       const amendments = await storage.getAmendmentRequestsByPatient(patientId);
       return res.json(amendments);
     } catch (err) {
-      console.error('Failed to list amendment requests:', err);
+      logger.error('Failed to list amendment requests', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to list amendment requests' });
     }
   });
@@ -287,7 +303,7 @@ export function registerPatientRightsRoutes(app: Express) {
 
       return res.json(updated);
     } catch (err) {
-      console.error('Failed to update amendment request:', err);
+      logger.error('Failed to update amendment request', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to update amendment request' });
     }
   });
@@ -317,7 +333,7 @@ export function registerPatientRightsRoutes(app: Express) {
 
       return res.json(result);
     } catch (err) {
-      console.error('Audit integrity check failed:', err);
+      logger.error('Audit integrity check failed', { error: err instanceof Error ? err.message : String(err) });
       return res.status(500).json({ error: 'Failed to verify audit log integrity' });
     }
   });
