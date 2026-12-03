@@ -9,6 +9,9 @@
  *                                     account it was addressed to, in the
  *                                     invite's practice
  *   /api/ai-insights/*                act in the caller's own practice only
+ *   POST /api/admin/reset-demo-data   (routes/admin.ts) acts only in the
+ *                                     caller's own practice, and only when
+ *                                     that is the demo practice
  *
  * What is real here:
  *  - both routers, mounted at the prefixes server/routes.ts registers them
@@ -67,6 +70,7 @@ vi.mock('../email', () => ({
   sendSecurityAlertEmail: vi.fn(),
 }));
 vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../scheduler', () => ({ triggerHardDeletionNow: vi.fn() }));
 vi.mock('../services/aiLearningService', () => ({
   generateInsights,
   getRecommendationsForClaim: vi.fn().mockResolvedValue([]),
@@ -206,6 +210,7 @@ run('invite and insight routes: practice scope against real Postgres', () => {
     const { default: localAuthRoutes } = await import('../routes/localAuth');
     const { default: authRouter } = await import('../routes/auth');
     const { default: aiInsightsRouter } = await import('../routes/ai-insights');
+    const { default: adminRouter } = await import('../routes/admin');
 
     app = express();
     app.use(express.json());
@@ -224,6 +229,7 @@ run('invite and insight routes: practice scope against real Postgres', () => {
     app.use('/api/auth', localAuthRoutes);
     app.use('/api', authRouter);
     app.use('/api/ai-insights', aiInsightsRouter);
+    app.use('/api', adminRouter);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -252,6 +258,7 @@ run('invite and insight routes: practice scope against real Postgres', () => {
     const routesTs = readFileSync(path.join(REPO_ROOT, 'server', 'routes.ts'), 'utf8');
     expect([...routesTs.matchAll(/app\.use\('([^']+)',\s*authRouter\)/g)].map((m) => m[1])).toEqual(['/api']);
     expect([...routesTs.matchAll(/app\.use\('([^']+)',\s*aiInsightsRouter\)/g)].map((m) => m[1])).toEqual(['/api/ai-insights']);
+    expect([...routesTs.matchAll(/app\.use\('([^']+)',\s*adminRouter\)/g)].map((m) => m[1])).toEqual(['/api']);
     const dir = path.join(REPO_ROOT, 'server', 'routes');
     const declaring = readdirSync(dir)
       .filter((f) => f.endsWith('.ts'))
@@ -437,5 +444,72 @@ run('invite and insight routes: practice scope against real Postgres', () => {
         { id: insightA, is_active: true }, { id: insightA2, is_active: false }, { id: insightB, is_active: true },
       ]);
     });
+  });
+
+  describe('demo data reset', () => {
+    const CONFIRM = { confirm: 'RESET_ALL_DATA' };
+    const COUNTED = ['patients', 'appointments', 'claims', 'treatment_sessions', 'payments', 'conversations'];
+    let demoId: number;
+    let asDemoAdmin: Agent;
+
+    /** Row counts per table for one practice, plus its patient ids. */
+    async function dataOf(practiceId: number) {
+      const out: Record<string, any> = {};
+      for (const table of COUNTED) out[table] = (await q(`SELECT count(*)::int AS n FROM ${table} WHERE practice_id = $1`, [practiceId]))[0].n;
+      out.soap_notes = (await q('SELECT count(*)::int AS n FROM soap_notes WHERE session_id IN (SELECT id FROM treatment_sessions WHERE practice_id = $1)', [practiceId]))[0].n;
+      out.patientIds = (await q('SELECT id FROM patients WHERE practice_id = $1 ORDER BY id', [practiceId])).map((r: any) => r.id);
+      return out;
+    }
+
+    beforeAll(async () => {
+      // Two ordinary practices with patients and no claims at all.
+      for (const practiceId of [PRACTICE_A, PRACTICE_B]) {
+        for (const n of [1, 2]) {
+          await q("INSERT INTO patients (practice_id, first_name, last_name) VALUES ($1, 'Fake', $2)", [practiceId, `Synthetic ${n}`]);
+        }
+      }
+      const { ensureDemoPractice } = await import('../services/demoPractice');
+      demoId = (await ensureDemoPractice()).id;
+      const { hashPassword } = await import('../services/passwordService');
+      await storage.createUserWithPassword({
+        email: 'demo-admin@synthetic.test', passwordHash: await hashPassword(PASSWORD), firstName: 'Syn', lastName: 'demo-admin', practiceId: demoId, role: 'admin',
+      });
+      asDemoAdmin = request.agent(app);
+      expect((await asDemoAdmin.post('/api/auth/login').send({ email: 'demo-admin@synthetic.test', password: PASSWORD })).status).toBe(200);
+    }, 180_000);
+
+    it('is refused for every caller outside the demo practice, whatever practice the request names', async () => {
+      const before = { a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B), demo: await dataOf(demoId) };
+      expect(before.a.patients).toBe(2);
+      expect(before.demo.patients).toBeGreaterThan(0);
+      for (const [who, agent] of [['admin A', asAdminA], ['admin B', asAdminB], ['platform admin', asPlatform], ['no practice', asNoPractice]] as const) {
+        for (const query of ['', `?practiceId=${demoId}`]) {
+          const res = await agent.post(`/api/admin/reset-demo-data${query}`).send({ ...CONFIRM, practiceId: demoId });
+          expect(res.status, `${who} ${query}`).toBe(403);
+        }
+      }
+      expect((await asTherapistA.post('/api/admin/reset-demo-data').send(CONFIRM)).status).toBe(403);
+      expect({ a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B), demo: await dataOf(demoId) }).toEqual(before);
+    });
+
+    it('from the demo practice it resets the demo practice only, and writes nothing to any other practice', async () => {
+      const before = { a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B) };
+      const demoBefore = await dataOf(demoId);
+
+      const res = await asDemoAdmin.post(`/api/admin/reset-demo-data?practiceId=${PRACTICE_A}`).send({ ...CONFIRM, practiceId: PRACTICE_A });
+      expect(res.status).toBe(200);
+      expect(res.body.deletedRows).toBeGreaterThan(0);
+
+      // The other practices are exactly as they were: nothing removed, nothing seeded into them.
+      expect({ a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B) }).toEqual(before);
+      // The demo practice was emptied and seeded afresh.
+      const demoAfter = await dataOf(demoId);
+      expect(demoAfter.patients).toBeGreaterThan(0);
+      expect(demoAfter.patientIds.filter((id: number) => demoBefore.patientIds.includes(id))).toEqual([]);
+      expect(demoAfter.claims).toBeGreaterThan(0);
+      const audit = await q("SELECT practice_id, user_id FROM audit_log WHERE details->>'action' = 'reset_demo_data'");
+      expect(audit).toHaveLength(1);
+      expect(audit[0].practice_id).toBe(demoId);
+    }, 180_000);
   });
 });
