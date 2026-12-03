@@ -24,22 +24,9 @@ import {
 } from '../services/batchEligibilityService';
 import { checkEligibility, isStediConfigured } from '../services/stediService';
 import { resolvePracticePayer } from '../services/payerMappingService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
-
-// Helper to get authorized practiceId
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice. Contact administrator.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-  return requestedPracticeId || userPracticeId;
-};
 
 // Queue an eligibility check
 router.post('/queue', isAuthenticated, async (req: any, res: Response) => {

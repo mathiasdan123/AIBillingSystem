@@ -1,6 +1,6 @@
 /**
  * Role-gating audit — admin gates and fail-closed practice context
- * (F2, F13, F14, F18 + the pdms2 platform-admin fallback).
+ * (F2, F13, F14, F18 + pdms2 acting in the caller's own practice).
  *
  * practices.ts (F12) is covered in mcpSettingsRoute.test.ts, auth.ts
  * (F16/F17) in authRoutes.test.ts, and soap-intervention-templates (F15) in
@@ -206,25 +206,27 @@ describe('F18 — POST /api/ai/progress-report requires a practice', () => {
   });
 });
 
-describe('pdms2 — platform-admin practice fallback is a 400, not practice 1', () => {
-  it('400s a platform admin with no practice and no ?practiceId', async () => {
+describe('pdms2 — a platform admin acts in their own practice; none is chosen for them', () => {
+  it('a platform admin with no practice is refused, whether or not one is named', async () => {
     authCtx.role = 'admin';
     authCtx.isPlatformAdmin = true;
     authCtx.practiceId = null;
 
-    const res = await request(app).get('/api/pdms2-assessments?patientId=1');
-    expect(res.status).toBe(400);
-    expect(res.body.message).toMatch(/practiceId is required/i);
+    for (const url of ['/api/pdms2-assessments?patientId=1', '/api/pdms2-assessments?patientId=1&practiceId=4']) {
+      const res = await request(app).get(url);
+      expect(res.status, url).toBeGreaterThanOrEqual(400);
+      expect(res.status, url).not.toBe(200);
+    }
     expect(mockStorage.getPdms2AssessmentsForPatient).not.toHaveBeenCalled();
   });
 
-  it('a platform admin naming a practice still works', async () => {
+  it('a platform admin naming another practice still reads their own', async () => {
     authCtx.role = 'admin';
     authCtx.isPlatformAdmin = true;
-    authCtx.practiceId = null;
+    authCtx.practiceId = 7;
 
     const res = await request(app).get('/api/pdms2-assessments?patientId=1&practiceId=4');
     expect(res.status).toBe(200);
-    expect(mockStorage.getPdms2AssessmentsForPatient).toHaveBeenCalledWith(1, 4);
+    expect(mockStorage.getPdms2AssessmentsForPatient).toHaveBeenCalledWith(1, 7);
   });
 });

@@ -31,6 +31,7 @@ import { uploadLimiter } from '../middleware/rate-limiter';
 import { createFileValidator, FileValidationContexts } from '../middleware/file-validator';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { requireFinancialRole } from '../middleware/financial-access';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -65,21 +66,6 @@ const isAdmin = async (req: any, res: Response, next: NextFunction) => {
     logger.error("Error checking user role", { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: "Failed to verify permissions" });
   }
-};
-
-// Helper to get authorized practiceId
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice. Contact administrator.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-  return requestedPracticeId || userPracticeId;
 };
 
 // Configure multer for file uploads
