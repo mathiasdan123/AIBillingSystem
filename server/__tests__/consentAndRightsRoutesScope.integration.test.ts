@@ -5,6 +5,8 @@
  *
  *   routes/insurance.ts                  POST /api/patient-consents
  *                                        POST /api/patient-consents/:id/revoke
+ *                                        POST /api/insurance/eligibility
+ *                                        POST /api/insurance/detailed-benefits
  *                                        POST /api/cost-estimate
  *   routes/patientRightsRoutes.ts        the five patient-facing request routes
  *   routes/patients.ts                   POST /api/patients/:id/portal-access
@@ -59,9 +61,12 @@ if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat
 process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test';
 process.env.BASE_URL = 'https://synthetic.test';
 process.env.APP_URL = 'https://synthetic.test';
+// No clearinghouse key: a real practice's eligibility check stops at 503 and nothing leaves the process.
+delete process.env.STEDI_API_KEY;
 
-const { estimatePatientCost, sendEmail, mockLogger, sendAuthorizationRequestEmail } = vi.hoisted(() => ({
+const { estimatePatientCost, sendEmail, mockLogger, sendAuthorizationRequestEmail, getDetailedBenefits } = vi.hoisted(() => ({
   estimatePatientCost: vi.fn(),
+  getDetailedBenefits: vi.fn(),
   sendEmail: vi.fn(),
   sendAuthorizationRequestEmail: vi.fn(),
   mockLogger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
@@ -81,6 +86,10 @@ vi.mock('../services/emailService', () => ({ sendEmail }));
 vi.mock('../services/insuranceCostEstimator', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/insuranceCostEstimator')>()),
   estimatePatientCost,
+}));
+vi.mock('../services/stediService', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/stediService')>()),
+  getDetailedBenefits,
 }));
 vi.mock('../middleware/rate-limiter', async (importOriginal) => {
   const pass = (_req: any, _res: any, next: any) => next();
@@ -173,6 +182,7 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       amendments: (await q('SELECT count(*)::int AS n FROM amendment_requests'))[0].n,
       portal: (await q('SELECT count(*)::int AS n FROM patient_portal_access'))[0].n,
       authorizations: (await q('SELECT count(*)::int AS n FROM patient_insurance_authorizations'))[0].n,
+      eligibility: await q('SELECT id, practice_id, patient_id FROM eligibility_checks ORDER BY id'),
       audit: (await q('SELECT count(*)::int AS n FROM audit_log'))[0].n,
     };
   }
@@ -378,6 +388,44 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       const res = await asTherapistA.post('/api/cost-estimate').send({ patientId: PATIENT_A, cptCodes: CODES });
       expect(res.status).toBe(200);
       expect(estimatePatientCost.mock.calls.map((c) => c[0])).toEqual([PATIENT_A]);
+    });
+  });
+
+  describe('eligibility and detailed benefits by patient id', () => {
+    const SEND = [
+      (a: AnyAgent, patientId: number) => a.post('/api/insurance/eligibility').send({ patientId }),
+      (a: AnyAgent, patientId: number) => a.post('/api/insurance/detailed-benefits').send({ patientId }),
+    ];
+
+    it("for another practice's patient are answered like a missing patient, and nothing is checked or saved", async () => {
+      getDetailedBenefits.mockClear();
+      await expectNoChange(async () => {
+        for (const send of SEND) {
+          for (const agent of [asTherapistB, asAdminB, asPlatform, asNoPractice]) {
+            const other = await send(agent, PATIENT_A);
+            const missing = await send(agent, MISSING_ID);
+            const refused = agent === asNoPractice ? 403 : 404;
+            expect([other.status, missing.status]).toEqual([refused, refused]);
+            expect(other.body).toEqual(missing.body);
+          }
+          expect((await send(asTherapistA, PATIENT_B)).status).toBe(404);
+        }
+      });
+      expect(getDetailedBenefits).not.toHaveBeenCalled();
+    });
+
+    it("the practice's own patient: eligibility stops at the missing clearinghouse key, benefits are saved under that practice", async () => {
+      getDetailedBenefits.mockClear();
+      getDetailedBenefits.mockResolvedValue({ planStatus: 'active', planType: 'PPO', copay: 20, authRequired: false });
+      await expectNoChange(async () => {
+        const res = await asTherapistA.post(`/api/insurance/eligibility?practiceId=${PRACTICE_B}`).send({ patientId: PATIENT_A });
+        expect(res.status).toBe(503);
+      });
+      const res = await asTherapistA.post('/api/insurance/detailed-benefits').send({ patientId: PATIENT_A, practiceId: PRACTICE_B });
+      expect(res.status).toBe(200);
+      expect(getDetailedBenefits.mock.calls).toEqual([[PATIENT_A, PRACTICE_A]]);
+      const rows = await q('SELECT practice_id, patient_id FROM eligibility_checks');
+      expect(rows).toEqual([{ practice_id: PRACTICE_A, patient_id: PATIENT_A }]);
     });
   });
 

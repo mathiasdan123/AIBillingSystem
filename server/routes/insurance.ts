@@ -423,7 +423,9 @@ router.post('/insurance/eligibility', isAuthenticated, async (req: any, res) => 
       return res.status(400).json({ message: 'Patient ID is required' });
     }
 
-    const patient = await storage.getPatient(patientId);
+    // Eligibility is checked for a patient of the caller's own practice only;
+    // another practice's patient is answered like a missing one.
+    const patient = await loadOwnPatient(req, patientId);
     if (!patient) {
       return res.status(404).json({ message: 'Patient not found' });
     }
@@ -442,8 +444,8 @@ router.post('/insurance/eligibility', isAuthenticated, async (req: any, res) => 
       ELIGIBILITY_CHECK_FAILED_MESSAGE,
     } = await import('../services/eligibilityVerificationService');
 
-    const practiceId = patient.practiceId ?? getAuthorizedPracticeId(req);
-    const practice = practiceId ? await storage.getPractice(practiceId) : null;
+    const practiceId = patient.practiceId;
+    const practice = await storage.getPractice(practiceId);
 
     let eligibilityResult;
 
@@ -475,7 +477,7 @@ router.post('/insurance/eligibility', isAuthenticated, async (req: any, res) => 
     }
 
     const savedCheck = await storage.createEligibilityCheck({
-      patientId,
+      patientId: patient.id,
       insuranceId: insuranceId || null,
       status: eligibilityResult.status,
       coverageType: eligibilityResult.coverageType,
@@ -546,19 +548,20 @@ router.post('/insurance/detailed-benefits', isAuthenticated, async (req: any, re
       return res.status(400).json({ message: 'Patient ID is required' });
     }
 
-    const practiceId = getAuthorizedPracticeId(req);
-    const patient = await storage.getPatient(patientId);
-
+    // Benefits are read for a patient of the caller's own practice only;
+    // another practice's patient is answered like a missing one.
+    const patient = await loadOwnPatient(req, patientId);
     if (!patient) {
       return res.status(404).json({ message: 'Patient not found' });
     }
+    const practiceId = patient.practiceId;
 
     const { getDetailedBenefits } = await import('../services/stediService');
-    const benefits = await getDetailedBenefits(patientId, practiceId);
+    const benefits = await getDetailedBenefits(patient.id, practiceId);
 
     // Store the result in eligibility_checks with benefitsDetail
     const savedCheck = await storage.createEligibilityCheck({
-      patientId,
+      patientId: patient.id,
       practiceId,
       insuranceId: null,
       status: benefits.planStatus,
