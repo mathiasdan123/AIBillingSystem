@@ -43,7 +43,7 @@
  * Self-skips unless PRACTICE_SCOPE_DATABASE_URL is set (an EMPTY local
  * scratch Postgres). The full schema is generated into it and dropped after.
  */
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import express, { type Express } from 'express';
 import request from 'supertest';
 import session from 'express-session';
@@ -72,6 +72,18 @@ vi.mock('../email', () => ({
   sendSecurityAlertEmail: vi.fn(),
 }));
 vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined), isSmtpConfigured: () => false }));
+// The clearinghouse is never reached from this file. While `stedi.on` is set
+// (the eligibility queue cases only) it answers with a canned active plan;
+// otherwise the real module decides, as before.
+const stedi = vi.hoisted(() => ({ on: false, check: vi.fn() }));
+vi.mock('../services/stediService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/stediService')>();
+  return {
+    ...actual,
+    isStediConfigured: () => (stedi.on ? true : actual.isStediConfigured()),
+    checkEligibility: (...args: any[]) => (stedi.on ? stedi.check(...args) : (actual.checkEligibility as any)(...args)),
+  };
+});
 vi.mock('../middleware/rate-limiter', async (importOriginal) => {
   const pass = (_req: any, _res: any, next: any) => next();
   return { ...(await importOriginal<typeof import('../middleware/rate-limiter')>()), authLimiter: pass, registrationLimiter: pass, mfaChallengeLimiter: pass };
@@ -530,6 +542,89 @@ run('route files on the shared practice helper, against real Postgres', () => {
       expect(b.practice.onboarding_step).toBe(3);
       expect(b.locations.map((l: any) => l.name).filter((n: string) => n === 'TAG-BBB second location')).toHaveLength(2);
       expect(b.contracts.map((c: any) => c.payer_name).filter((n: string) => n === 'TAG-BBB second payer')).toHaveLength(2);
+    });
+
+    describe('eligibility queue', () => {
+      let queuePatient: number; // a second patient of practice B, so practice B's seeded check stays its newest for the seeded patient
+      let payer: number;
+      const queued = async (agent: Agent) => (await agent.get('/api/eligibility/queue/status')).body.queueLength;
+      const checksFor = (practiceId: number, patientId: number) =>
+        q('SELECT processing_status, eligible, copay, raw_response, error_message FROM eligibility_checks WHERE practice_id = $1 AND patient_id = $2 ORDER BY id', [practiceId, patientId]);
+
+      beforeAll(async () => {
+        queuePatient = (await q("INSERT INTO patients (practice_id, first_name, last_name) VALUES ($1, 'Fake', 'TAG-BBB queue patient') RETURNING id", [PRACTICE_B]))[0].id;
+        payer = (await q("INSERT INTO insurances (name, payer_code) VALUES ('TAG-BBB queue payer', 'TAG-QUEUE') RETURNING id"))[0].id;
+      });
+      beforeEach(async () => {
+        stedi.on = true;
+        stedi.check.mockReset();
+        stedi.check.mockResolvedValue({ status: 'active', raw: { synthetic: true }, copay: { primary: 25 }, deductible: { individual: 500 }, coinsurance: 20 });
+        for (const agent of [asAdminA, asAdminB]) await agent.delete('/api/eligibility/queue');
+      });
+      afterEach(() => { stedi.on = false; });
+
+      it('a check queued for the caller’s own patient is processed and saved in the caller’s own practice', async () => {
+        const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
+        const res = await asAdminB.post(`/api/eligibility/queue?practiceId=${PRACTICE_A}`).send({ patientId: queuePatient, insuranceId: payer, practiceId: PRACTICE_A });
+        expect(res.status).toBe(200);
+        expect(res.body.queued).toBe(true);
+        expect(await queued(asAdminB)).toBe(1);
+        expect(await queued(asAdminA)).toBe(0);
+
+        const processed = await asAdminB.post(`/api/eligibility/process?practiceId=${PRACTICE_A}`).send({ practiceId: PRACTICE_A });
+        expect(processed.status).toBe(200);
+        expect(processed.body).toMatchObject({ processed: 1, succeeded: 1, failed: 0 });
+        expect(stedi.check).toHaveBeenCalledTimes(1);
+
+        const rows = await checksFor(PRACTICE_B, queuePatient);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ processing_status: 'completed', eligible: true, copay: '25.00' });
+        const history = await asAdminB.get(`/api/eligibility/history/${queuePatient}`);
+        expect(history.body).toHaveLength(1);
+        expect(history.body[0]).toMatchObject({ practiceId: PRACTICE_B, patientId: queuePatient, processingStatus: 'completed' });
+        // The other practice sees nothing of it, and nothing of theirs moved.
+        expect((await asAdminA.get(`/api/eligibility/history/${queuePatient}`)).body).toEqual([]);
+        expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A) }).toEqual(before);
+      });
+
+      it('another practice’s patient cannot be queued, by any caller, and is answered like a missing one', async () => {
+        const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
+        const missing = await asAdminB.post('/api/eligibility/queue').send({ patientId: 987654, insuranceId: payer });
+        expect(missing.status).toBe(404);
+        for (const [who, agent] of [['admin', asAdminB], ['therapist', asTherapistB], ['platform admin', asPlatform]] as const) {
+          for (const query of ['', `?practiceId=${PRACTICE_A}`]) {
+            const res = await agent.post(`/api/eligibility/queue${query}`).send({ patientId: PRACTICE_A, insuranceId: payer, practiceId: PRACTICE_A });
+            expect(res.status, `${who} ${query}`).toBe(404);
+            expect(res.body, `${who} ${query}`).toEqual(missing.body);
+          }
+        }
+        expect((await asAdminA.post('/api/eligibility/queue').send({ patientId: queuePatient, insuranceId: payer })).status).toBe(404);
+        expect(await queued(asAdminB)).toBe(0);
+        expect(await queued(asAdminA)).toBe(0);
+        for (const agent of [asAdminB, asAdminA]) {
+          expect((await agent.post('/api/eligibility/process').send({})).body).toMatchObject({ processed: 0 });
+        }
+        expect(stedi.check).not.toHaveBeenCalled();
+        expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
+      });
+
+      it('the processor turns down a queued patient of another practice: nothing is sent and no coverage is saved', async () => {
+        const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
+        // Placed straight into practice B's queue, past the route's own check.
+        const { queueEligibilityCheck } = await import('../services/batchEligibilityService');
+        queueEligibilityCheck(PRACTICE_A, PRACTICE_B, payer);
+
+        const processed = await asAdminB.post('/api/eligibility/process').send({});
+        expect(processed.status).toBe(200);
+        expect(processed.body).toMatchObject({ processed: 1, succeeded: 0, failed: 1 });
+        expect(stedi.check).not.toHaveBeenCalled();
+
+        // All that remains is an error entry in practice B, with no coverage in it.
+        const rows = await checksFor(PRACTICE_B, PRACTICE_A);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ processing_status: 'error', eligible: null, copay: null, raw_response: null });
+        expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A) }).toEqual(before);
+      });
     });
 
     it('the platform function on the vendor agreement list is unchanged; an ordinary admin stays in their own practice', async () => {
