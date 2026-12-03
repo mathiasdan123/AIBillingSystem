@@ -53,8 +53,18 @@ router.post('/queue', isAuthenticated, async (req: any, res: Response) => {
       });
     }
 
+    // Only a patient of the caller's own practice may be queued. A patient
+    // that is missing or belongs elsewhere looks the same to the caller.
+    const parsedPatientId = parseInt(patientId);
+    const patient = Number.isInteger(parsedPatientId) && parsedPatientId > 0
+      ? await storage.getPatient(parsedPatientId)
+      : undefined;
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+
     const result = queueEligibilityCheck(
-      parseInt(patientId),
+      patient.id,
       practiceId,
       parseInt(insuranceId)
     );
