@@ -180,18 +180,31 @@ router.get('/admin/cache/stats', isAuthenticated, isAdmin, async (_req, res) => 
   }
 });
 
-// POST /api/admin/reset-demo-data - Wipe all practice data and re-seed demo patients
+// POST /api/admin/reset-demo-data - Wipe the demo practice's data and re-seed it
+// Demo practice only: the caller's own practice must be the demo practice.
 // Protected by admin role + confirmation parameter to prevent accidental use
 router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (req: any, res: Response) => {
   try {
-    const { confirm } = req.body;
+    // The practice is the caller's own, never one named in the request, and
+    // it must be a demo practice. Checked before anything else so that no
+    // other practice's data can be reset through this route.
+    const practiceId: number | null = req.userPracticeId ?? null;
+    const practice = practiceId ? await storage.getPractice(practiceId) : undefined;
+    if (!practiceId || !practice || (practice as any).isDemo !== true) {
+      logger.warn('Demo data reset refused: the caller is not in a demo practice', {
+        practiceId,
+        userId: req.user?.claims?.sub,
+      });
+      return res.status(403).json({ message: 'This action is only available in the demo practice.' });
+    }
+
+    const { confirm } = req.body ?? {};
     if (confirm !== 'RESET_ALL_DATA') {
       return res.status(400).json({
         message: 'Safety check failed. Send { "confirm": "RESET_ALL_DATA" } to proceed.',
       });
     }
 
-    const practiceId = getAuthorizedPracticeId(req);
     const { db } = await import('../db');
     const { sql } = await import('drizzle-orm');
 
@@ -282,9 +295,27 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     await run('insurances', sql`DELETE FROM insurances WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
     await run('patients', sql`DELETE FROM patients WHERE practice_id = ${practiceId}`);
 
-    // Re-seed demo patients
-    const { seedDatabase } = await import('../seeds');
-    await seedDatabase({ force: true });
+    // Re-seed through the demo practice's own routine, which only ever
+    // writes to the demo practice and only seeds it when it is empty.
+    const { ensureDemoPractice } = await import('../services/demoPractice');
+    const reseeded = await ensureDemoPractice();
+    if (reseeded.id !== practiceId) {
+      logger.warn('Demo data reset: re-seed ran for a different demo practice', {
+        practiceId,
+        reseededPracticeId: reseeded.id,
+      });
+    }
+
+    await storage.createAuditLog({
+      userId: req.user?.claims?.sub || 'unknown',
+      eventType: 'delete',
+      eventCategory: 'admin',
+      resourceType: 'practice',
+      resourceId: String(practiceId),
+      practiceId,
+      details: { action: 'reset_demo_data', deletedRows: deleted },
+      ipAddress: req.ip || '0.0.0.0',
+    });
 
     logger.warn('Admin: demo data reset complete', { practiceId, deletedRows: deleted });
 
