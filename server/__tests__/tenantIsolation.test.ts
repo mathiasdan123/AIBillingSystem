@@ -1,8 +1,8 @@
 /**
  * Multi-tenant isolation (P0). A practice's own admin must NOT read or write
- * another practice by passing ?practiceId=. Only a platform (founder) admin
- * may. Tests the fixed resolver + verifyPatientAccess from patients.ts, the
- * canonical copy of the pattern replicated across the route layer.
+ * another practice by passing ?practiceId=. Tests the shared practice helper
+ * (utils/practiceScope.ts), which patients.ts and the other route files now
+ * import, and verifyPatientAccess from patients.ts.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -16,7 +16,8 @@ vi.mock('../services/logger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { getAuthorizedPracticeId, verifyPatientAccess } from '../routes/patients';
+import { getAuthorizedPracticeId, NoPracticeError } from '../utils/practiceScope';
+import { verifyPatientAccess } from '../routes/patients';
 
 function req(opts: {
   role?: string;
@@ -43,8 +44,8 @@ describe('getAuthorizedPracticeId — tenant isolation', () => {
     expect(getAuthorizedPracticeId(req({ role: 'admin', practice: 2, requested: 1 }))).toBe(2);
   });
 
-  it('lets a platform (founder) admin resolve a foreign practice', () => {
-    expect(getAuthorizedPracticeId(req({ role: 'admin', practice: 1, platform: true, requested: 5 }))).toBe(5);
+  it('keeps a platform admin in their own practice as well; a named practice is ignored', () => {
+    expect(getAuthorizedPracticeId(req({ role: 'admin', practice: 1, platform: true, requested: 5 }))).toBe(1);
   });
 
   it('clamps a therapist to their own practice', () => {
@@ -53,6 +54,12 @@ describe('getAuthorizedPracticeId — tenant isolation', () => {
 
   it('honors ?practiceId when it equals the admin\'s own practice', () => {
     expect(getAuthorizedPracticeId(req({ role: 'admin', practice: 4, requested: 4 }))).toBe(4);
+  });
+
+  it('refuses a caller with no practice instead of choosing one, platform admin included', () => {
+    expect(() => getAuthorizedPracticeId(req({ role: 'admin', requested: 1 }))).toThrow(NoPracticeError);
+    expect(() => getAuthorizedPracticeId(req({ role: 'admin', platform: true, requested: 1 }))).toThrow(NoPracticeError);
+    expect(() => getAuthorizedPracticeId(req({ role: 'admin', platform: true }))).toThrow(NoPracticeError);
   });
 });
 

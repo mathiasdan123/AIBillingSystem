@@ -26,12 +26,10 @@ const filesMatching = (pattern: RegExp) => [...sources].filter(([, source]) => p
 /** Defines its own practice resolver. */
 const LOCAL_RESOLVER = /(const|function)\s+(getAuthorizedPracticeId|getPracticeId)\b/;
 const MAY_DEFINE_LOCAL_RESOLVER = [
-  'admin.ts', 'ai-insights.ts', 'analytics.ts', 'appeals.ts', 'audit-reports.ts', 'auth.ts', 'authorizations.ts',
-  'baaRoutes.ts' /* KEEP */, 'benchmarking.ts', 'billing.ts', 'booking.ts', 'canned-reports.ts', 'claim-corrections.ts',
-  'claim-status-reaper.ts', 'claims.ts', 'clinical.ts', 'credentialing.ts', 'documents.ts', 'eligibility.ts',
-  'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts', 'insurance.ts', 'intake-forms.ts', 'messages.ts',
-  'patient-statements.ts', 'patients.ts', 'payer-enrollments.ts', 'payer-intel.ts', 'payer-mapping.ts',
-  'payment-postings.ts', 'payments.ts', 'pdms2.ts', 'practice-analytics.ts', 'provider-profile.ts',
+  'admin.ts', 'ai-insights.ts', 'analytics.ts', 'appeals.ts', 'audit-reports.ts', 'auth.ts', 'baaRoutes.ts' /* KEEP */, 'benchmarking.ts', 'billing.ts', 'booking.ts', 'canned-reports.ts', 'claim-corrections.ts',
+  'claim-status-reaper.ts', 'claims.ts', 'clinical.ts', 'credentialing.ts', 'documents.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts', 'intake-forms.ts', 'messages.ts',
+  'patient-statements.ts', 'payer-enrollments.ts', 'payer-intel.ts', 'payer-mapping.ts',
+  'payment-postings.ts', 'payments.ts', 'practice-analytics.ts', 'provider-profile.ts',
   'reconciliation.ts', 'referrals.ts', 'remittance.ts', 'reports.ts', 'revenue-at-risk.ts', 'reviews.ts',
   'scheduling.ts', 'sessions.ts', 'soap-intervention-templates.ts', 'stedi-readiness.ts', 'superbills.ts',
   'surveys.ts', 'telehealth.ts', 'time-tracking.ts', 'waitlist.ts', 'webhooks.ts',
@@ -40,11 +38,10 @@ const MAY_DEFINE_LOCAL_RESOLVER = [
 /** Falls back to a fixed practice id when none is known. */
 const DEFAULT_PRACTICE = /(practiceId|PracticeId)\)?\s*(\|\||\?\?)\s*1\b/;
 const MAY_DEFAULT_A_PRACTICE = [
-  'admin.ts', 'analytics.ts', 'appeals.ts', 'auth.ts', 'authorizations.ts', 'benchmarking.ts', 'billing.ts',
+  'admin.ts', 'analytics.ts', 'appeals.ts', 'auth.ts', 'benchmarking.ts', 'billing.ts',
   'booking.ts', 'canned-reports.ts', 'claim-corrections.ts', 'claim-status-reaper.ts', 'claims.ts', 'clinical.ts',
-  'credentialing.ts', 'documents.ts', 'eligibility.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts',
-  'follow-ups.ts', 'insurance.ts', 'intake-forms.ts', 'messages.ts', 'patient-statements.ts', 'patients.ts',
-  'payment-postings.ts', 'payments.ts', 'practice-analytics.ts', 'referrals.ts', 'remittance.ts', 'reports.ts',
+  'credentialing.ts', 'documents.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts',
+  'follow-ups.ts', 'intake-forms.ts', 'messages.ts', 'patient-statements.ts', 'payment-postings.ts', 'payments.ts', 'practice-analytics.ts', 'referrals.ts', 'remittance.ts', 'reports.ts',
   'revenue-at-risk.ts', 'reviews.ts', 'scheduling.ts', 'sessions.ts', 'soap-intervention-templates.ts',
   'superbills.ts', 'surveys.ts', 'telehealth.ts', 'time-tracking.ts', 'waitlist.ts', 'webhooks.ts',
 ];
@@ -52,12 +49,11 @@ const MAY_DEFAULT_A_PRACTICE = [
 /** Reads a practice id out of the request query or body. */
 const PRACTICE_FROM_REQUEST = /req\.(query|body)\??\.practiceId/;
 const MAY_READ_PRACTICE_FROM_REQUEST = [
-  'admin.ts', 'analytics.ts', 'appeals.ts', 'auth.ts' /* KEEP */, 'authorizations.ts', 'baaRoutes.ts' /* KEEP */,
+  'admin.ts', 'analytics.ts', 'appeals.ts', 'auth.ts' /* KEEP */, 'baaRoutes.ts' /* KEEP */,
   'benchmarking.ts', 'billing.ts', 'booking.ts', 'breachNotificationRoutes.ts', 'canned-reports.ts',
   'claim-corrections.ts', 'claim-status-reaper.ts', 'claims.ts', 'clinical.ts', 'credentialing.ts', 'documents.ts',
-  'eligibility.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts', 'insurance.ts',
-  'intake-forms.ts', 'messages.ts', 'patient-statements.ts', 'patients.ts', 'payment-postings.ts', 'payments.ts',
-  'pdms2.ts', 'practice-analytics.ts', 'referrals.ts', 'remittance.ts', 'reports.ts', 'revenue-at-risk.ts',
+  'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts', 'intake-forms.ts', 'messages.ts', 'patient-statements.ts', 'payment-postings.ts', 'payments.ts',
+  'practice-analytics.ts', 'referrals.ts', 'remittance.ts', 'reports.ts', 'revenue-at-risk.ts',
   'reviews.ts', 'scheduling.ts', 'sessions.ts', 'soap-intervention-templates.ts', 'superbills.ts', 'surveys.ts',
   'telehealth.ts', 'time-tracking.ts', 'waitlist.ts', 'webhooks.ts',
 ];
@@ -81,7 +77,6 @@ describe('practice resolution in server/routes (ratchet)', () => {
   it('a route file that calls the resolver without defining one imports the shared helper', () => {
     for (const [file, source] of sources) {
       if (!/getAuthorizedPracticeId\(req/.test(source) || LOCAL_RESOLVER.test(source)) continue;
-      // patients.ts exports its resolver to nobody today; importing files use the shared one.
       expect(source, file).toMatch(/from ['"]\.\.\/utils\/practiceScope['"]/);
     }
   });

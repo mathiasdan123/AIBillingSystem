@@ -7,6 +7,8 @@
  *   routes/appointments.ts      routes/notifications.ts   routes/treatment-plans.ts (goal bank)
  *   routes/onboarding.ts        routes/billing-tasks.ts   routes/daily-report.ts
  *   routes/payerContracts.ts    routes/locations.ts       routes/data-import.ts
+ *   routes/patients.ts          routes/insurance.ts       routes/eligibility.ts
+ *   routes/authorizations.ts    routes/pdms2.ts
  *   routes/baaRoutes.ts
  * and the no-practice check in the real isAuthenticated (replitAuth.ts), which
  * is also exercised against routes/patients.ts (not yet on the helper) and the
@@ -127,7 +129,15 @@ const LIST_ROUTES = [
   '/api/data-import/history',
   '/api/notification-preferences/me',
   '/api/baa',
+  '/api/patients',
+  '/api/insurance-rates',
+  '/api/eligibility/expiring',
+  '/api/treatment-authorizations',
+  // Practice 1's patient: another practice's caller gets an empty list, never practice 1's rows.
+  '/api/pdms2-assessments?patientId=1',
 ];
+/** List routes for the financial roles only; a therapist is turned away by role. */
+const FINANCIAL_ONLY_ROUTES = ['/api/insurance-rates'];
 /**
  * Asserted for the refusal only. The worklist's own-practice answer is
  * covered through its summary route (the denied-claim count differs per
@@ -143,6 +153,11 @@ const WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
   ['patch', '/api/notification-preferences/me', {}],
   ['post', '/api/baa', { vendorName: 'TAG-NEW vendor', vendorType: 'other', signedDate: '2026-01-02', expirationDate: '2027-01-02' }],
   ['post', '/api/data-import/consents/migrate', { patientIds: [1], consentTypes: ['treatment'], signatureName: 'Syn', originalDate: '2026-01-02', attestationSource: 'synthetic' }],
+  ['post', '/api/patients', { firstName: 'TAG-NEW', lastName: 'patient' }],
+  ['post', '/api/insurance-rates', { insuranceProvider: 'TAG-NEW payer', cptCode: '97110', inNetworkRate: '100.00' }],
+  ['post', '/api/eligibility/queue', { patientId: 1, insuranceId: 1 }],
+  ['post', '/api/treatment-authorizations', { patientId: 1, authorizedUnits: 8, startDate: '2026-01-02', endDate: '2026-12-31' }],
+  ['post', '/api/pdms2-assessments', { patientId: 1, ageInMonths: 24 }],
 ];
 
 run('route files on the shared practice helper, against real Postgres', () => {
@@ -176,6 +191,11 @@ run('route files on the shared practice helper, against real Postgres', () => {
       baa: await q('SELECT id, vendor_name FROM baa_records WHERE practice_id = $1 ORDER BY id', [practiceId]),
       consents: (await q('SELECT count(*)::int AS n FROM patient_consents WHERE practice_id = $1', [practiceId]))[0].n,
       users: await q('SELECT id, role FROM users WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      patients: await q('SELECT id, last_name FROM patients WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      rates: await q('SELECT id, insurance_provider FROM insurance_rates WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      authorizations: await q('SELECT id, authorization_number FROM treatment_authorizations WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      assessments: await q('SELECT id, patient_id FROM pdms2_assessments WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      eligibility: await q('SELECT id, patient_id FROM eligibility_checks WHERE practice_id = $1 ORDER BY id', [practiceId]),
     };
   }
   const otherTags = (own: number) => Object.entries(TAG).filter(([id]) => Number(id) !== own).map(([, tag]) => tag);
@@ -200,6 +220,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
       await q("INSERT INTO payer_contracts (practice_id, payer_name, contract_name, effective_date) VALUES ($1, $2, $3, '2026-01-02')", [id, `${tag} payer`, `${tag} contract`]);
       await q("INSERT INTO goal_templates (practice_id, discipline, category, goal_text) VALUES ($1, 'OT', 'fine_motor', $2)", [id, `${tag} goal`]);
       await q("INSERT INTO baa_records (practice_id, vendor_name, vendor_type, signed_date, expiration_date) VALUES ($1, $2, 'other', '2026-01-02', '2027-01-02')", [id, `${tag} vendor`]);
+      await q("INSERT INTO insurance_rates (practice_id, insurance_provider, cpt_code, in_network_rate) VALUES ($1, $2, '97110', 100.00)", [id, `${tag} payer`]);
+      await q("INSERT INTO treatment_authorizations (practice_id, patient_id, authorization_number, authorized_units, start_date, end_date) VALUES ($1, $2, $3, 8, '2026-01-02', '2026-12-31')", [id, id, `${tag} authorization`]);
+      await q("INSERT INTO pdms2_assessments (practice_id, patient_id, age_in_months, narrative) VALUES ($1, $2, 24, $3)", [id, id, `${tag} narrative`]);
+      await q("INSERT INTO eligibility_checks (practice_id, patient_id, status, processing_status, checked_at, coverage_type) VALUES ($1, $2, 'active', 'completed', now() - interval '60 days', $3)", [id, id, `${tag} plan`]);
       for (let n = 0; n < DENIED[id]; n++) {
         await q("INSERT INTO claims (practice_id, patient_id, claim_number, total_amount, status, submitted_at) VALUES ($1, $2, $3, 100.00, 'denied', now())", [id, id, `${tag}-claim-${n}`]);
       }
@@ -239,6 +263,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const { default: supportRouter } = await import('../routes/support');
     const { default: billingEngineRouter } = await import('../routes/billing-engine');
     const { registerPatientRightsRoutes } = await import('../routes/patientRightsRoutes');
+    const { default: insuranceRouter } = await import('../routes/insurance');
+    const { default: eligibilityRouter } = await import('../routes/eligibility');
+    const { default: treatmentAuthorizationsRouter } = await import('../routes/authorizations');
+    const { default: pdms2Router } = await import('../routes/pdms2');
 
     app = express();
     app.use(express.json());
@@ -272,6 +300,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     app.use('/api/patients', patientsRouter);
     app.use('/api/support', supportRouter);
     app.use('/api/billing-engine', billingEngineRouter);
+    app.use('/api', insuranceRouter);
+    app.use('/api/eligibility', eligibilityRouter);
+    app.use('/api/treatment-authorizations', treatmentAuthorizationsRouter);
+    app.use('/api', pdms2Router);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -308,23 +340,27 @@ run('route files on the shared practice helper, against real Postgres', () => {
     expect(mounts('dataImportRouter')).toEqual(['/api/data-import']);
     expect(mounts('dailyReportRouter')).toEqual(['/api/daily-report']);
     expect(mounts('billingTasksRouter')).toEqual(['/api/billing-tasks']);
+    expect(mounts('patientsRouter')).toEqual(['/api/patients']);
+    expect(mounts('insuranceRouter')).toEqual(['/api']);
+    expect(mounts('eligibilityRouter')).toEqual(['/api/eligibility']);
+    expect(mounts('treatmentAuthorizationsRouter')).toEqual(['/api/treatment-authorizations']);
+    expect(mounts('pdms2Router')).toEqual(['/api']);
   });
 
   it('the fixtures are what the tests below assume', async () => {
     // The markers really are reachable through these routes: practice 1's own admin sees them.
     const agent = request.agent(app);
     expect((await agent.post('/api/auth/login').send({ email: 'admin-one@synthetic.test', password: PASSWORD })).status).toBe(200);
-    for (const url of ['/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming', '/api/baa']) {
+    for (const url of [
+      '/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming', '/api/baa',
+      '/api/patients', '/api/insurance-rates', '/api/eligibility/expiring', '/api/treatment-authorizations', `/api/pdms2-assessments?patientId=${ONE}`,
+    ]) {
       const res = await agent.get(url);
       expect(res.status, url).toBe(200);
       expect(res.text, url).toContain(TAG[ONE]);
     }
     expect((await agent.get('/api/onboarding/status')).body.step).toBe(STEP[ONE]);
     expect((await agent.get('/api/billing-tasks/summary')).body.deniedClaims).toBe(DENIED[ONE]);
-    // A route file that is not on the shared helper yet answers with practice 1's rows too.
-    const patients = await agent.get('/api/patients');
-    expect(patients.status).toBe(200);
-    expect(patients.text).toContain(TAG[ONE]);
   });
 
   describe('an account that belongs to no practice', () => {
@@ -384,7 +420,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
   describe('a platform admin account that belongs to no practice', () => {
     it("is refused on every practice-scoped route and sees no practice's rows", async () => {
-      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES, '/api/patients'];
+      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES];
       for (const url of scoped) {
         for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
           const res = await asPlatformOrphan.get(`${url}${query}`);
@@ -442,12 +478,16 @@ run('route files on the shared practice helper, against real Postgres', () => {
         for (const url of LIST_ROUTES.filter((u) => u !== '/api/baa')) {
           for (const practiceId of named) {
             const res = await agent().get(`${url}?practiceId=${practiceId}`);
-            expect(res.status, `${url}?practiceId=${practiceId}`).toBe(!isAdmin && ADMIN_ONLY.includes(url) ? 403 : 200);
+            expect(res.status, `${url}?practiceId=${practiceId}`).toBe(!isAdmin && [...ADMIN_ONLY, ...FINANCIAL_ONLY_ROUTES].includes(url) ? 403 : 200);
             expectOnlyOwn(res, own, `${url}?practiceId=${practiceId}`);
           }
         }
         // And the rows that do come back are the caller's own.
-        for (const url of ['/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming']) {
+        for (const url of [
+          '/api/locations', '/api/payer-contracts', '/api/goal-templates', '/api/daily-report', '/api/appointments', '/api/reminders/upcoming',
+          '/api/patients', '/api/eligibility/expiring', '/api/treatment-authorizations', `/api/pdms2-assessments?patientId=${own}`,
+          ...(isAdmin ? ['/api/insurance-rates'] : []),
+        ]) {
           expect((await agent().get(`${url}?practiceId=${ONE}`)).text, url).toContain(TAG[own]);
         }
         expect((await agent().get(`/api/onboarding/status?practiceId=${ONE}`)).body.step).toBe(STEP[own]);
@@ -457,6 +497,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
     it('writes land in the caller’s own practice, and practice 1 and the named practice are untouched', async () => {
       const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
+      const bBefore = await stateOf(PRACTICE_B);
       for (const agent of [asAdminB, asPlatform]) {
         expect((await agent.put(`/api/onboarding/step?practiceId=${ONE}`).send({ step: 3, practiceId: ONE })).status).toBe(200);
         const location = await agent.post(`/api/locations?practiceId=${PRACTICE_A}`).send({ name: 'TAG-BBB second location', practiceId: PRACTICE_A });
@@ -465,9 +506,27 @@ run('route files on the shared practice helper, against real Postgres', () => {
           payerName: 'TAG-BBB second payer', contractName: 'TAG-BBB second contract', effectiveDate: '2026-01-02', practiceId: ONE,
         });
         expect(contract.status).toBeLessThan(300);
+        const patient = await agent.post(`/api/patients?practiceId=${ONE}`).send({ firstName: 'TAG-NEW', lastName: 'TAG-BBB second patient', practiceId: ONE });
+        expect(patient.status).toBeLessThan(300);
+        const rate = await agent.post(`/api/insurance-rates?practiceId=${PRACTICE_A}`).send({ insuranceProvider: 'TAG-BBB second payer', cptCode: '97530', inNetworkRate: '90.00', practiceId: PRACTICE_A });
+        expect(rate.status).toBeLessThan(300);
+        const authorization = await agent.post(`/api/treatment-authorizations?practiceId=${ONE}`).send({
+          patientId: PRACTICE_B, authorizationNumber: 'TAG-BBB second authorization', authorizedUnits: 4, startDate: '2026-01-02', endDate: '2026-12-31', practiceId: ONE,
+        });
+        expect(authorization.status).toBe(201);
+        const assessment = await agent.post(`/api/pdms2-assessments?practiceId=${ONE}`).send({ patientId: PRACTICE_B, ageInMonths: 30, practiceId: ONE });
+        expect(assessment.status).toBe(201);
       }
       expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A) }).toEqual(before);
       const b = await stateOf(PRACTICE_B);
+      // Patient names are encrypted at rest, so the new rows are counted and read back through the route.
+      expect(b.patients.length - bBefore.patients.length).toBe(2);
+      expect((await asAdminB.get('/api/patients')).text.split('TAG-BBB second patient')).toHaveLength(3);
+      expect((await asAdminA.get('/api/patients')).text).not.toContain('TAG-BBB second patient');
+      // A fee-schedule write is an upsert on payer and code, so the two writes share one row, in practice B.
+      expect(b.rates.map((r: any) => r.insurance_provider).filter((n: string) => n === 'TAG-BBB second payer')).toHaveLength(1);
+      expect(b.authorizations.map((a: any) => a.authorization_number).filter((n: string) => n === 'TAG-BBB second authorization')).toHaveLength(2);
+      expect(b.assessments.filter((a: any) => a.patient_id === PRACTICE_B)).toHaveLength(3);
       expect(b.practice.onboarding_step).toBe(3);
       expect(b.locations.map((l: any) => l.name).filter((n: string) => n === 'TAG-BBB second location')).toHaveLength(2);
       expect(b.contracts.map((c: any) => c.payer_name).filter((n: string) => n === 'TAG-BBB second payer')).toHaveLength(2);
