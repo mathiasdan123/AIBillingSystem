@@ -183,7 +183,7 @@ describe('Batch Eligibility Service', () => {
       (db.select as any).mockReturnValue({
         from: vi.fn().mockReturnValue({
           where: vi.fn().mockResolvedValueOnce([
-            { id: 10, firstName: 'John', lastName: 'Doe', dateOfBirth: '1990-01-01', insuranceId: 'MEM123', policyNumber: 'POL456' },
+            { id: 10, practiceId: 1, firstName: 'John', lastName: 'Doe', dateOfBirth: '1990-01-01', insuranceId: 'MEM123', policyNumber: 'POL456' },
           ]).mockResolvedValueOnce([
             { id: 100, name: 'Aetna', payerCode: '60054' },
           ]),
@@ -207,6 +207,34 @@ describe('Batch Eligibility Service', () => {
       expect(status.queueLength).toBe(0);
     });
 
+    it('skips a queued patient who belongs to another practice: no clearinghouse call, error row', async () => {
+      mockReturning.mockResolvedValue([{ id: 1 }]);
+      const { db } = await import('../db');
+      const { checkEligibility } = await import('../services/stediService');
+      (db.select as any).mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockResolvedValueOnce([
+            { id: 10, practiceId: 2, firstName: 'John', lastName: 'Doe', dateOfBirth: '1990-01-01', insuranceId: 'MEM123', policyNumber: 'POL456' },
+          ]).mockResolvedValueOnce([
+            { id: 100, name: 'Aetna', payerCode: '60054' },
+          ]),
+        }),
+      });
+      const setMock = vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([]) });
+      (db.update as any).mockReturnValue({ set: setMock });
+
+      queueEligibilityCheck(10, 1, 100);
+
+      const result = await processBatchEligibility(1);
+      expect(result.processed).toBe(1);
+      expect(result.succeeded).toBe(0);
+      expect(result.failed).toBe(1);
+      expect(result.results[0].error).toBe('Patient 10 not found');
+      expect(checkEligibility).not.toHaveBeenCalled();
+      expect(setMock).toHaveBeenCalledTimes(1);
+      expect(setMock.mock.calls[0][0]).toMatchObject({ processingStatus: 'error' });
+    });
+
     it('should throw if batch processing is already running for the same practice', async () => {
       // Queue an item that will take a while to process
       queueEligibilityCheck(10, 1, 100);
@@ -217,7 +245,7 @@ describe('Batch Eligibility Service', () => {
         from: vi.fn().mockReturnValue({
           where: vi.fn().mockImplementation(() =>
             new Promise((resolve) => setTimeout(() => resolve([
-              { id: 10, firstName: 'John', lastName: 'Doe', dateOfBirth: '1990-01-01', insuranceId: 'MEM123', policyNumber: 'POL456' },
+              { id: 10, practiceId: 1, firstName: 'John', lastName: 'Doe', dateOfBirth: '1990-01-01', insuranceId: 'MEM123', policyNumber: 'POL456' },
             ]), 500))
           ),
         }),

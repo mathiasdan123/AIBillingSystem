@@ -205,7 +205,9 @@ async function processSingleCheck(item: QueuedCheck): Promise<{
       .from(patients)
       .where(eq(patients.id, item.patientId));
 
-    if (!patient) {
+    // A patient outside the queue's practice is treated exactly like a
+    // missing one: no clearinghouse call, no coverage saved.
+    if (!patient || patient.practiceId !== item.practiceId) {
       throw new Error(`Patient ${item.patientId} not found`);
     }
 
