@@ -15,6 +15,11 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { zonedInstant } from '../utils/timezone';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { parseRefId } from '../utils/clinicalOwnership';
+import { db } from '../db';
+import { therapistAvailability, therapistTimeOff } from '@shared/schema';
+import { and, eq } from 'drizzle-orm';
 
 const router = Router();
 
@@ -70,9 +75,23 @@ router.post('/booking/appointment-types', isAuthenticated, isAdminOrBilling, asy
   }
 });
 
+/**
+ * An appointment type of the caller's own practice, or undefined. A type of
+ * another practice reads exactly like one that does not exist.
+ */
+async function ownAppointmentType(id: number | null, practiceId: number) {
+  if (id === null) return undefined;
+  const type = await storage.getAppointmentType(id);
+  return type && type.practiceId === practiceId ? type : undefined;
+}
+
 router.patch('/booking/appointment-types/:id', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const type = await storage.updateAppointmentType(parseInt(req.params.id), req.body);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownAppointmentType(parseRefId(req.params.id), practiceId);
+    if (!existing) return res.status(404).json({ message: 'Appointment type not found' });
+    const type = await storage.updateAppointmentType(existing.id, req.body);
     res.json(type);
   } catch (error) {
     logger.error('Error updating appointment type', { error: error instanceof Error ? error.message : String(error) });
@@ -82,7 +101,11 @@ router.patch('/booking/appointment-types/:id', isAuthenticated, isAdminOrBilling
 
 router.delete('/booking/appointment-types/:id', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    await storage.deleteAppointmentType(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownAppointmentType(parseRefId(req.params.id), practiceId);
+    if (!existing) return res.status(404).json({ message: 'Appointment type not found' });
+    await storage.deleteAppointmentType(existing.id);
     res.json({ message: 'Appointment type deleted' });
   } catch (error) {
     logger.error('Error deleting appointment type', { error: error instanceof Error ? error.message : String(error) });
@@ -122,7 +145,15 @@ router.post('/booking/availability', isAuthenticated, async (req: any, res) => {
 
 router.delete('/booking/availability/:id', isAuthenticated, async (req: any, res) => {
   try {
-    await storage.deleteTherapistAvailability(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    // One statement: the row goes only if it is the caller's practice's.
+    const id = parseRefId(req.params.id);
+    const deleted = id === null ? [] : await db
+      .delete(therapistAvailability)
+      .where(and(eq(therapistAvailability.id, id), eq(therapistAvailability.practiceId, practiceId)))
+      .returning({ id: therapistAvailability.id });
+    if (deleted.length === 0) return res.status(404).json({ message: 'Availability not found' });
     res.json({ message: 'Availability deleted' });
   } catch (error) {
     logger.error('Error deleting availability', { error: error instanceof Error ? error.message : String(error) });
@@ -158,7 +189,14 @@ router.post('/booking/time-off', isAuthenticated, async (req: any, res) => {
 
 router.delete('/booking/time-off/:id', isAuthenticated, async (req: any, res) => {
   try {
-    await storage.deleteTherapistTimeOff(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const id = parseRefId(req.params.id);
+    const deleted = id === null ? [] : await db
+      .delete(therapistTimeOff)
+      .where(and(eq(therapistTimeOff.id, id), eq(therapistTimeOff.practiceId, practiceId)))
+      .returning({ id: therapistTimeOff.id });
+    if (deleted.length === 0) return res.status(404).json({ message: 'Time off not found' });
     res.json({ message: 'Time off deleted' });
   } catch (error) {
     logger.error('Error deleting time off', { error: error instanceof Error ? error.message : String(error) });
@@ -209,11 +247,23 @@ router.get('/booking/bookings', isAuthenticated, async (req: any, res) => {
   }
 });
 
+/**
+ * An online booking of the caller's own practice, or undefined. A booking of
+ * another practice reads exactly like one that does not exist.
+ */
+async function ownOnlineBooking(id: number | null, practiceId: number) {
+  if (id === null) return undefined;
+  const booking = await storage.getOnlineBooking(id);
+  return booking && booking.practiceId === practiceId ? booking : undefined;
+}
+
 router.post('/booking/bookings/:id/confirm', isAuthenticated, async (req: any, res) => {
   try {
-    const bookingId = parseInt(req.params.id);
-    const booking = await storage.getOnlineBooking(bookingId);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const booking = await ownOnlineBooking(parseRefId(req.params.id), practiceId);
     if (!booking) return res.status(404).json({ message: 'Booking not found' });
+    const bookingId = booking.id;
 
     const appointmentType = booking.appointmentTypeId
       ? await storage.getAppointmentType(booking.appointmentTypeId)
@@ -242,8 +292,12 @@ router.post('/booking/bookings/:id/confirm', isAuthenticated, async (req: any, r
 
 router.post('/booking/bookings/:id/cancel', isAuthenticated, async (req: any, res) => {
   try {
-    const { reason } = req.body;
-    const booking = await storage.cancelOnlineBooking(parseInt(req.params.id), reason);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownOnlineBooking(parseRefId(req.params.id), practiceId);
+    if (!existing) return res.status(404).json({ message: 'Booking not found' });
+    const { reason } = req.body ?? {};
+    const booking = await storage.cancelOnlineBooking(existing.id, reason);
     res.json(booking);
   } catch (error) {
     logger.error('Error cancelling booking', { error: error instanceof Error ? error.message : String(error) });
