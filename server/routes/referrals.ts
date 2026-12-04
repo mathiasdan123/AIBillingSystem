@@ -11,8 +11,54 @@ import { Router } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
+
+const SOURCE_NOT_FOUND = { message: 'Referral source not found' };
+const REFERRAL_NOT_FOUND = { message: 'Referral not found' };
+
+/**
+ * A referral source / referral of the caller's own practice, or undefined.
+ * A record of another practice reads exactly like one that does not exist.
+ */
+async function ownReferralSource(id: unknown, practiceId: number) {
+  const sourceId = parseRefId(id);
+  if (sourceId === null) return undefined;
+  const source = await storage.getReferralSource(sourceId);
+  return source && source.practiceId === practiceId ? source : undefined;
+}
+async function ownReferral(id: unknown, practiceId: number) {
+  const referralId = parseRefId(id);
+  if (referralId === null) return undefined;
+  const referral = await storage.getReferral(referralId);
+  return referral && referral.practiceId === practiceId ? referral : undefined;
+}
+
+const named = (value: unknown) => value !== undefined && value !== null && value !== '';
+
+/**
+ * The records a referral body may point at -- a patient, a referral source,
+ * an appointment -- must each belong to `practiceId`. Returns the message to
+ * answer 404 with for the first one that does not, or null when all do.
+ */
+async function foreignReference(body: any, practiceId: number): Promise<string | null> {
+  if (named(body?.patientId)) {
+    const id = parseRefId(body.patientId);
+    const patient = id === null ? undefined : await storage.getPatient(id);
+    if (!patient || patient.practiceId !== practiceId) return 'Patient not found';
+  }
+  if (named(body?.referralSourceId)) {
+    if (!(await ownReferralSource(body.referralSourceId, practiceId))) return SOURCE_NOT_FOUND.message;
+  }
+  if (named(body?.appointmentId)) {
+    const id = parseRefId(body.appointmentId);
+    const appointment = id === null ? undefined : await storage.getAppointment(id);
+    if (!appointment || appointment.practiceId !== practiceId) return 'Appointment not found';
+  }
+  return null;
+}
 
 const getAuthorizedPracticeId = (req: any): number => {
   if (req.authorizedPracticeId) return req.authorizedPracticeId;
@@ -44,8 +90,10 @@ router.get('/referral-sources', isAuthenticated, async (req: any, res) => {
 
 router.get('/referral-sources/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const source = await storage.getReferralSource(parseInt(req.params.id));
-    if (!source) return res.status(404).json({ message: 'Referral source not found' });
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const source = await ownReferralSource(req.params.id, practiceId);
+    if (!source) return res.status(404).json(SOURCE_NOT_FOUND);
     res.json(source);
   } catch (error) {
     logger.error('Error fetching referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -55,7 +103,10 @@ router.get('/referral-sources/:id', isAuthenticated, async (req: any, res) => {
 
 router.post('/referral-sources', isAuthenticated, async (req: any, res) => {
   try {
-    const source = await storage.createReferralSource(req.body);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    // Filed under the caller's practice, whatever the body says.
+    const source = await storage.createReferralSource({ ...req.body, practiceId });
     res.status(201).json(source);
   } catch (error) {
     logger.error('Error creating referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -65,8 +116,12 @@ router.post('/referral-sources', isAuthenticated, async (req: any, res) => {
 
 router.patch('/referral-sources/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const source = await storage.updateReferralSource(parseInt(req.params.id), req.body);
-    if (!source) return res.status(404).json({ message: 'Referral source not found' });
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferralSource(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(SOURCE_NOT_FOUND);
+    const source = await storage.updateReferralSource(existing.id, req.body);
+    if (!source) return res.status(404).json(SOURCE_NOT_FOUND);
     res.json(source);
   } catch (error) {
     logger.error('Error updating referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -76,7 +131,11 @@ router.patch('/referral-sources/:id', isAuthenticated, async (req: any, res) => 
 
 router.delete('/referral-sources/:id', isAuthenticated, async (req: any, res) => {
   try {
-    await storage.deleteReferralSource(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferralSource(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(SOURCE_NOT_FOUND);
+    await storage.deleteReferralSource(existing.id);
     res.json({ message: 'Referral source deleted' });
   } catch (error) {
     logger.error('Error deleting referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -142,9 +201,17 @@ router.get('/referrals/needs-followup', isAuthenticated, async (req: any, res) =
 
 router.get('/referrals/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const referralDetails = await storage.getReferralWithDetails(parseInt(req.params.id));
-    if (!referralDetails) return res.status(404).json({ message: 'Referral not found' });
-    res.json(referralDetails);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferral(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    const referralDetails = await storage.getReferralWithDetails(existing.id);
+    if (!referralDetails) return res.status(404).json(REFERRAL_NOT_FOUND);
+    // A source is shown only when it is this practice's own.
+    const source = referralDetails.source && referralDetails.source.practiceId === practiceId
+      ? referralDetails.source
+      : null;
+    res.json({ ...referralDetails, source });
   } catch (error) {
     logger.error('Error fetching referral', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to fetch referral' });
@@ -153,7 +220,12 @@ router.get('/referrals/:id', isAuthenticated, async (req: any, res) => {
 
 router.post('/referrals', isAuthenticated, async (req: any, res) => {
   try {
-    const referral = await storage.createReferral(req.body);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const foreign = await foreignReference(req.body, practiceId);
+    if (foreign) return res.status(404).json({ message: foreign });
+    // Filed under the caller's practice, whatever the body says.
+    const referral = await storage.createReferral({ ...req.body, practiceId });
     res.status(201).json(referral);
   } catch (error) {
     logger.error('Error creating referral', { error: error instanceof Error ? error.message : String(error) });
@@ -163,8 +235,17 @@ router.post('/referrals', isAuthenticated, async (req: any, res) => {
 
 router.patch('/referrals/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const referral = await storage.updateReferral(parseInt(req.params.id), req.body);
-    if (!referral) return res.status(404).json({ message: 'Referral not found' });
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferral(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    // The patient cannot be changed here; a source or appointment can, but
+    // only to one of the same practice.
+    const { patientId: _ignored, ...updates } = req.body ?? {};
+    const foreign = await foreignReference(updates, practiceId);
+    if (foreign) return res.status(404).json({ message: foreign });
+    const referral = await storage.updateReferral(existing.id, updates);
+    if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
   } catch (error) {
     logger.error('Error updating referral', { error: error instanceof Error ? error.message : String(error) });
@@ -174,10 +255,14 @@ router.patch('/referrals/:id', isAuthenticated, async (req: any, res) => {
 
 router.post('/referrals/:id/status', isAuthenticated, async (req: any, res) => {
   try {
-    const { status } = req.body;
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferral(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    const { status } = req.body ?? {};
     const userId = req.user?.id || 'system';
-    const referral = await storage.updateReferralStatus(parseInt(req.params.id), status, userId);
-    if (!referral) return res.status(404).json({ message: 'Referral not found' });
+    const referral = await storage.updateReferralStatus(existing.id, status, userId);
+    if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
   } catch (error) {
     logger.error('Error updating referral status', { error: error instanceof Error ? error.message : String(error) });
@@ -189,7 +274,11 @@ router.post('/referrals/:id/status', isAuthenticated, async (req: any, res) => {
 
 router.get('/referrals/:id/communications', isAuthenticated, async (req: any, res) => {
   try {
-    const communications = await storage.getReferralCommunications(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferral(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    const communications = await storage.getReferralCommunications(existing.id);
     res.json(communications);
   } catch (error) {
     logger.error('Error fetching referral communications', { error: error instanceof Error ? error.message : String(error) });
@@ -199,9 +288,13 @@ router.get('/referrals/:id/communications', isAuthenticated, async (req: any, re
 
 router.post('/referrals/:id/communications', isAuthenticated, async (req: any, res) => {
   try {
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownReferral(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
     const communication = await storage.createReferralCommunication({
       ...req.body,
-      referralId: parseInt(req.params.id),
+      referralId: existing.id,
       sentBy: req.user?.id,
     });
     res.status(201).json(communication);

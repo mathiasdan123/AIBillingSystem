@@ -81,6 +81,8 @@ vi.mock('../email', () => ({
   sendAuthorizationReminderEmail: vi.fn(),
   sendAuthorizationConfirmationEmail: vi.fn(),
   sendAuthorizationSMS: vi.fn(),
+  // Outbound mail is off for the waitlist cases at the end of this file.
+  isEmailConfigured: () => false,
 }));
 vi.mock('../services/emailService', () => ({ sendEmail }));
 vi.mock('../services/insuranceCostEstimator', async (importOriginal) => ({
@@ -267,6 +269,11 @@ run('consent, estimate, patient request, portal link and authorization routes ag
     app.use('/api/patients', patientsRouter);
     app.use('/api', insuranceRouter);
     app.use('/api/insurance-authorizations', insuranceAuthorizationRoutes);
+    // For the waitlist, referral and survey cases at the end of this file.
+    // None of them declares a path the routers above answer.
+    app.use('/api', (await import('../routes/waitlist')).default);
+    app.use('/api', (await import('../routes/referrals')).default);
+    app.use('/api/surveys', (await import('../routes/surveys')).default);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -534,6 +541,218 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       const [row] = await q('SELECT token FROM invites WHERE id = $1', [res.body.invite.id]);
       expect(row.token.length).toBeGreaterThan(20);
       expect(everythingLogged()).not.toContain(row.token);
+    });
+  });
+
+  // ==================== waitlist, referrals and survey assignment ====================
+
+  describe('waitlist entries, referrals and survey assignments', () => {
+    const TABLES = [
+      'waitlist', 'appointments', 'referral_sources', 'referrals', 'referral_communications', 'survey_assignments',
+    ];
+    const SLOT = { date: '2027-01-11', startTime: '10:00', endTime: '11:00' };
+    const REFERRAL = { direction: 'incoming', referralDate: '2027-01-04', reason: 'synthetic reason' };
+    let therapistA: string;
+    let apptA: number, apptB: number;
+    let sourceA: number, sourceB: number;
+    let referralA: number;
+    let templateB: number;
+
+    async function rows() {
+      const out: Record<string, any[]> = {};
+      for (const t of TABLES) out[t] = await q(`SELECT * FROM ${t} ORDER BY id`);
+      return out;
+    }
+    const one = async (sql: string, params: any[]) => (await q(sql, params))[0].id as number;
+    const newEntry = (practiceId: number, patientId: number, status = 'offered') =>
+      one(
+        'INSERT INTO waitlist (practice_id, patient_id, status, offered_slot, notes) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+        [practiceId, patientId, status, JSON.stringify(SLOT), 'synthetic private note'],
+      );
+    const newAppointment = (practiceId: number, patientId: number) =>
+      one(
+        "INSERT INTO appointments (practice_id, patient_id, title, start_time, end_time) VALUES ($1,$2,'Synthetic','2027-01-07T15:00:00Z','2027-01-07T16:00:00Z') RETURNING id",
+        [practiceId, patientId],
+      );
+    const newSource = (practiceId: number) =>
+      one("INSERT INTO referral_sources (practice_id, type, name, phone) VALUES ($1,'provider','Synthetic source','555-0100') RETURNING id", [practiceId]);
+    const newReferral = (practiceId: number, patientId: number, sourceId: number) =>
+      one(
+        "INSERT INTO referrals (practice_id, patient_id, referral_source_id, direction, referral_date, reason) VALUES ($1,$2,$3,'incoming','2027-01-04','synthetic private reason') RETURNING id",
+        [practiceId, patientId, sourceId],
+      );
+    /** The three callers who do not belong to practice A, each with and without naming it. */
+    const outsiders = (): Array<[string, Agent, string]> => {
+      const out: Array<[string, Agent, string]> = [];
+      for (const [who, agent] of [['admin of B', asAdminB], ['therapist of B', asTherapistB], ['platform admin', asPlatform]] as Array<[string, Agent]>) {
+        for (const suffix of ['', `?practiceId=${PRACTICE_A}`]) out.push([who, agent, suffix]);
+      }
+      return out;
+    };
+
+    beforeAll(async () => {
+      therapistA = (await q("SELECT id FROM users WHERE email = 'therapist-a@synthetic.test'"))[0].id;
+      apptA = await newAppointment(PRACTICE_A, PATIENT_A);
+      apptB = await newAppointment(PRACTICE_B, PATIENT_B);
+      sourceA = await newSource(PRACTICE_A);
+      sourceB = await newSource(PRACTICE_B);
+      referralA = await newReferral(PRACTICE_A, PATIENT_A, sourceA);
+      await q(
+        "INSERT INTO referral_communications (referral_id, type, direction, content, sent_by) VALUES ($1,'phone','outbound','synthetic private call note',$2)",
+        [referralA, therapistA],
+      );
+      templateB = await one(
+        "INSERT INTO survey_templates (practice_id, name, type, questions) VALUES ($1,'Synthetic survey','custom','[]'::jsonb) RETURNING id",
+        [PRACTICE_B],
+      );
+    });
+
+    it("another practice's waitlist entry is refused on every route exactly as a nonexistent id, and nothing changes", async () => {
+      const entryA = await newEntry(PRACTICE_A, PATIENT_A);
+      const before = await rows();
+      const routes: Array<[string, (a: Agent, id: number, suffix: string) => request.Test]> = [
+        ['GET', (a, id, s) => a.get(`/api/waitlist/${id}${s}`)],
+        ['PUT', (a, id, s) => a.put(`/api/waitlist/${id}${s}`).send({ status: 'cancelled', notes: 'taken' })],
+        ['PATCH', (a, id, s) => a.patch(`/api/waitlist/${id}${s}`).send({ priority: 9 })],
+        ['DELETE', (a, id, s) => a.delete(`/api/waitlist/${id}${s}`)],
+        ['accept', (a, id, s) => a.post(`/api/waitlist/${id}/accept${s}`).send({})],
+        ['decline', (a, id, s) => a.post(`/api/waitlist/${id}/decline${s}`).send({})],
+        ['notify', (a, id, s) => a.post(`/api/waitlist/${id}/notify${s}`).send({ date: '2027-01-11', time: '10:00' })],
+        ['schedule', (a, id, s) => a.post(`/api/waitlist/${id}/schedule${s}`).send({ appointmentId: apptB })],
+      ];
+      for (const [who, agent, suffix] of outsiders()) {
+        for (const [name, send] of routes) {
+          const theirs = await send(agent, entryA, suffix);
+          const missing = await send(agent, MISSING_ID, '');
+          expect(theirs.status, `${who} ${name} ${suffix}`).toBe(404);
+          expect(theirs.body, `${who} ${name} ${suffix}`).toEqual(missing.body);
+          expect(Object.keys(theirs.body)).toEqual(['message']);
+        }
+      }
+      expect(await rows()).toEqual(before);
+    });
+
+    it("the owning practice keeps its waitlist routes; a new entry takes only that practice's own patient", async () => {
+      const entry = await newEntry(PRACTICE_A, PATIENT_A);
+      const got = await asTherapistA.get(`/api/waitlist/${entry}`);
+      expect(got.status).toBe(200);
+      expect(got.body.notes).toBe('synthetic private note');
+      expect((await asTherapistA.patch(`/api/waitlist/${entry}`).send({ priority: 4, practiceId: PRACTICE_B })).status).toBe(200);
+      expect(await q('SELECT practice_id, priority FROM waitlist WHERE id = $1', [entry])).toEqual([{ practice_id: PRACTICE_A, priority: 4 }]);
+
+      const accepted = await asTherapistA.post(`/api/waitlist/${entry}/accept`).send({});
+      expect(accepted.status).toBe(200);
+      expect(await q('SELECT practice_id, patient_id FROM appointments WHERE id = $1', [accepted.body.appointment.id])).toEqual([
+        { practice_id: PRACTICE_A, patient_id: PATIENT_A },
+      ]);
+
+      const toSchedule = await newEntry(PRACTICE_A, PATIENT_A, 'waiting');
+      const before = await rows();
+      const foreignAppt = await asTherapistA.post(`/api/waitlist/${toSchedule}/schedule`).send({ appointmentId: apptB });
+      expect(foreignAppt.status).toBe(404);
+      expect(foreignAppt.body).toEqual({ message: 'Appointment not found' });
+      expect(await rows()).toEqual(before);
+      expect((await asTherapistA.post(`/api/waitlist/${toSchedule}/schedule`).send({ appointmentId: apptA })).status).toBe(200);
+      expect(await q('SELECT status, scheduled_appointment_id FROM waitlist WHERE id = $1', [toSchedule])).toEqual([
+        { status: 'scheduled', scheduled_appointment_id: apptA },
+      ]);
+      expect((await asTherapistA.post(`/api/waitlist/${toSchedule}/notify`).send({ date: '2027-01-11', time: '10:00' })).status).toBe(200);
+      expect((await asTherapistA.delete(`/api/waitlist/${toSchedule}`)).status).toBe(200);
+      expect(await q('SELECT id FROM waitlist WHERE id = $1', [toSchedule])).toEqual([]);
+
+      // Creating: the caller's own patient lands in the caller's practice; anyone else's reads as missing.
+      const created = await asTherapistA.post(`/api/waitlist?practiceId=${PRACTICE_B}`).send({ patientId: PATIENT_A, practiceId: PRACTICE_B, priority: 1 });
+      expect(created.status).toBe(201);
+      expect(await q('SELECT practice_id, patient_id FROM waitlist WHERE id = $1', [created.body.id])).toEqual([
+        { practice_id: PRACTICE_A, patient_id: PATIENT_A },
+      ]);
+      const snapshotBefore = await rows();
+      for (const [who, agent, suffix] of outsiders()) {
+        const theirs = await agent.post(`/api/waitlist${suffix}`).send({ patientId: PATIENT_A, practiceId: PRACTICE_A });
+        const missing = await agent.post('/api/waitlist').send({ patientId: MISSING_ID });
+        expect(theirs.status, `${who} ${suffix}`).toBe(404);
+        expect(theirs.body).toEqual(missing.body);
+      }
+      expect(await rows()).toEqual(snapshotBefore);
+    });
+
+    it("another practice's referral source or referral is refused on every route exactly as a nonexistent id, and nothing changes", async () => {
+      const before = await rows();
+      const routes: Array<[string, (a: Agent, sourceId: number, referralId: number, suffix: string) => request.Test]> = [
+        ['source GET', (a, sId, _r, s) => a.get(`/api/referral-sources/${sId}${s}`)],
+        ['source PATCH', (a, sId, _r, s) => a.patch(`/api/referral-sources/${sId}${s}`).send({ name: 'taken' })],
+        ['source DELETE', (a, sId, _r, s) => a.delete(`/api/referral-sources/${sId}${s}`)],
+        ['referral GET', (a, _s, rId, s) => a.get(`/api/referrals/${rId}${s}`)],
+        ['referral PATCH', (a, _s, rId, s) => a.patch(`/api/referrals/${rId}${s}`).send({ notes: 'taken' })],
+        ['referral status', (a, _s, rId, s) => a.post(`/api/referrals/${rId}/status${s}`).send({ status: 'declined' })],
+        ['communications GET', (a, _s, rId, s) => a.get(`/api/referrals/${rId}/communications${s}`)],
+        ['communications POST', (a, _s, rId, s) => a.post(`/api/referrals/${rId}/communications${s}`).send({ type: 'phone', direction: 'outbound', content: 'x' })],
+      ];
+      for (const [who, agent, suffix] of outsiders()) {
+        for (const [name, send] of routes) {
+          const theirs = await send(agent, sourceA, referralA, suffix);
+          const missing = await send(agent, MISSING_ID, MISSING_ID, '');
+          expect(theirs.status, `${who} ${name} ${suffix}`).toBe(404);
+          expect(theirs.body, `${who} ${name} ${suffix}`).toEqual(missing.body);
+          expect(JSON.stringify(theirs.body)).not.toContain('synthetic private');
+        }
+      }
+      expect(await rows()).toEqual(before);
+    });
+
+    it("a referral source or referral is filed under the caller's practice and may point only at that practice's records", async () => {
+      // Whatever the request names, the row lands in the caller's own practice.
+      const source = await asAdminB.post(`/api/referral-sources?practiceId=${PRACTICE_A}`).send({ type: 'provider', name: 'New source', practiceId: PRACTICE_A });
+      expect(source.status).toBe(201);
+      expect(await q('SELECT practice_id FROM referral_sources WHERE id = $1', [source.body.id])).toEqual([{ practice_id: PRACTICE_B }]);
+
+      const referral = await asPlatform.post(`/api/referrals?practiceId=${PRACTICE_A}`).send({ ...REFERRAL, practiceId: PRACTICE_A, patientId: PATIENT_B, referralSourceId: sourceB, appointmentId: apptB });
+      expect(referral.status).toBe(201);
+      expect(await q('SELECT practice_id, patient_id, referral_source_id, appointment_id FROM referrals WHERE id = $1', [referral.body.id])).toEqual([
+        { practice_id: PRACTICE_B, patient_id: PATIENT_B, referral_source_id: sourceB, appointment_id: apptB },
+      ]);
+
+      const before = await rows();
+      for (const [who, agent] of [['admin of B', asAdminB], ['platform admin', asPlatform]] as Array<[string, Agent]>) {
+        for (const foreign of [{ patientId: PATIENT_A }, { referralSourceId: sourceA }, { appointmentId: apptA }]) {
+          const created = await agent.post(`/api/referrals?practiceId=${PRACTICE_A}`).send({ ...REFERRAL, practiceId: PRACTICE_A, ...foreign });
+          expect(created.status, `${who} create ${JSON.stringify(foreign)}`).toBe(404);
+        }
+        for (const foreign of [{ referralSourceId: sourceA }, { appointmentId: apptA }]) {
+          const updated = await agent.patch(`/api/referrals/${referral.body.id}`).send({ notes: 'n', ...foreign });
+          expect(updated.status, `${who} update ${JSON.stringify(foreign)}`).toBe(404);
+        }
+      }
+      expect(await rows()).toEqual(before);
+
+      // The owning practice reads its referral with its source and communications, and adds to them.
+      const details = await asTherapistA.get(`/api/referrals/${referralA}`);
+      expect(details.status).toBe(200);
+      expect(details.body.source.id).toBe(sourceA);
+      expect(details.body.communications).toHaveLength(1);
+      expect((await asTherapistA.post(`/api/referrals/${referralA}/status`).send({ status: 'contacted' })).status).toBe(200);
+      expect((await asTherapistA.post(`/api/referrals/${referralA}/communications`).send({ type: 'email', direction: 'outbound', content: 'own' })).status).toBe(201);
+      expect((await asTherapistA.get(`/api/referrals/${referralA}/communications`)).body).toHaveLength(2);
+      expect((await asAdminA.patch(`/api/referral-sources/${sourceA}`).send({ name: 'Renamed', practiceId: PRACTICE_B })).status).toBe(200);
+      expect(await q('SELECT practice_id, name FROM referral_sources WHERE id = $1', [sourceA])).toEqual([{ practice_id: PRACTICE_A, name: 'Renamed' }]);
+    });
+
+    it("a survey is assigned only to patients of the caller's own practice, and nobody else is contacted", async () => {
+      sendEmail.mockClear();
+      const before = await rows();
+      const missing = await asAdminB.post('/api/surveys/assign').send({ surveyTemplateId: templateB, patientIds: [MISSING_ID] });
+      expect(missing.status).toBe(404);
+      for (const [who, agent] of [['admin of B', asAdminB], ['therapist of B', asTherapistB], ['platform admin', asPlatform]] as Array<[string, Agent]>) {
+        for (const suffix of ['', `?practiceId=${PRACTICE_A}`]) {
+          for (const patientIds of [[patientAEmail], [PATIENT_B, patientAEmail], [patientAEmail, PATIENT_B]]) {
+            const res = await agent.post(`/api/surveys/assign${suffix}`).send({ surveyTemplateId: templateB, patientIds, practiceId: PRACTICE_A });
+            expect(res.status, `${who} ${suffix} ${JSON.stringify(patientIds)}`).toBe(404);
+            expect(res.body).toEqual(missing.body);
+          }
+        }
+      }
+      expect(await rows()).toEqual(before);
+      expect(sendEmail).not.toHaveBeenCalled();
     });
   });
 });

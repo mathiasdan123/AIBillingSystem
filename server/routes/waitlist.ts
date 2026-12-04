@@ -26,8 +26,23 @@ import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { weekdayOfDateString, formatDateOnlyLong } from '../utils/dateOnly';
 import { zonedInstant } from '../utils/timezone';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
+
+const ENTRY_NOT_FOUND = { message: 'Waitlist entry not found' };
+
+/**
+ * A waitlist entry of the caller's own practice, or undefined. An entry of
+ * another practice reads exactly like one that does not exist.
+ */
+async function ownWaitlistEntry(id: unknown, practiceId: number) {
+  const entryId = parseRefId(id);
+  if (entryId === null) return undefined;
+  const entry = await storage.getWaitlistEntry(entryId);
+  return entry && entry.practiceId === practiceId ? entry : undefined;
+}
 
 // Helper to get authorized practiceId from request
 const getAuthorizedPracticeId = (req: any): number => {
@@ -138,10 +153,10 @@ router.get('/waitlist/stats', isAuthenticated, async (req: any, res) => {
 // Get a single waitlist entry
 router.get('/waitlist/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const entry = await storage.getWaitlistEntry(parseInt(req.params.id));
-    if (!entry) {
-      return res.status(404).json({ message: 'Waitlist entry not found' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const entry = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!entry) return res.status(404).json(ENTRY_NOT_FOUND);
     res.json(entry);
   } catch (error) {
     logger.error('Error fetching waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -152,9 +167,19 @@ router.get('/waitlist/:id', isAuthenticated, async (req: any, res) => {
 // Create a new waitlist entry
 router.post('/waitlist', isAuthenticated, async (req: any, res) => {
   try {
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    // The patient must be a patient of the caller's practice. Anything else
+    // reads exactly like a patient that does not exist.
+    const patientId = parseRefId(req.body?.patientId);
+    const patient = patientId === null ? undefined : await storage.getPatient(patientId);
+    if (!patient || patientId === null || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
     const data = {
       ...req.body,
-      practiceId: getAuthorizedPracticeId(req),
+      patientId,
+      practiceId,
     };
     const entry = await storage.createWaitlistEntry(data);
     res.status(201).json(entry);
@@ -167,7 +192,11 @@ router.post('/waitlist', isAuthenticated, async (req: any, res) => {
 // Update a waitlist entry (PUT)
 router.put('/waitlist/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const entry = await storage.updateWaitlistEntry(parseInt(req.params.id), req.body);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
+    const entry = await storage.updateWaitlistEntry(existing.id, req.body);
     res.json(entry);
   } catch (error) {
     logger.error('Error updating waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -178,7 +207,11 @@ router.put('/waitlist/:id', isAuthenticated, async (req: any, res) => {
 // Update a waitlist entry (PATCH - backward compat)
 router.patch('/waitlist/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const entry = await storage.updateWaitlistEntry(parseInt(req.params.id), req.body);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
+    const entry = await storage.updateWaitlistEntry(existing.id, req.body);
     res.json(entry);
   } catch (error) {
     logger.error('Error updating waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -189,7 +222,11 @@ router.patch('/waitlist/:id', isAuthenticated, async (req: any, res) => {
 // Delete a waitlist entry
 router.delete('/waitlist/:id', isAuthenticated, async (req: any, res) => {
   try {
-    await storage.deleteWaitlistEntry(parseInt(req.params.id));
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
+    await storage.deleteWaitlistEntry(existing.id);
     res.json({ message: 'Waitlist entry deleted' });
   } catch (error) {
     logger.error('Error deleting waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -238,11 +275,11 @@ router.post('/waitlist/auto-fill', isAuthenticated, async (req: any, res) => {
  */
 router.post('/waitlist/:id/accept', isAuthenticated, async (req: any, res) => {
   try {
-    const entryId = parseInt(req.params.id);
-    const entry = await storage.getWaitlistEntry(entryId);
-    if (!entry) {
-      return res.status(404).json({ message: 'Waitlist entry not found' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const entry = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!entry) return res.status(404).json(ENTRY_NOT_FOUND);
+    const entryId = entry.id;
     if (entry.status !== 'offered') {
       return res.status(400).json({ message: 'Entry is not in offered status' });
     }
@@ -303,11 +340,11 @@ router.post('/waitlist/:id/accept', isAuthenticated, async (req: any, res) => {
  */
 router.post('/waitlist/:id/decline', isAuthenticated, async (req: any, res) => {
   try {
-    const entryId = parseInt(req.params.id);
-    const entry = await storage.getWaitlistEntry(entryId);
-    if (!entry) {
-      return res.status(404).json({ message: 'Waitlist entry not found' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const entry = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!entry) return res.status(404).json(ENTRY_NOT_FOUND);
+    const entryId = entry.id;
     if (entry.status !== 'offered') {
       return res.status(400).json({ message: 'Entry is not in offered status' });
     }
@@ -443,16 +480,17 @@ router.post('/waitlist/:id/skip-offer', isAuthenticated, async (req: any, res) =
 // Notify a waitlist patient about an opening
 router.post('/waitlist/:id/notify', isAuthenticated, async (req: any, res) => {
   try {
-    const { date, time, therapistId } = req.body;
-    const entryId = parseInt(req.params.id);
+    const { date, time, therapistId } = req.body ?? {};
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
-    const entry = await storage.getWaitlistEntry(entryId);
-    if (!entry) {
-      return res.status(404).json({ message: 'Waitlist entry not found' });
-    }
+    const entry = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!entry) return res.status(404).json(ENTRY_NOT_FOUND);
+    const entryId = entry.id;
 
+    // Only a patient of the entry's own practice is ever contacted.
     const patient = await storage.getPatient(entry.patientId);
-    if (!patient) {
+    if (!patient || patient.practiceId !== entry.practiceId) {
       return res.status(404).json({ message: 'Patient not found' });
     }
 
@@ -535,11 +573,23 @@ router.post('/waitlist/:id/notify', isAuthenticated, async (req: any, res) => {
 // Mark waitlist entry as scheduled
 router.post('/waitlist/:id/schedule', isAuthenticated, async (req: any, res) => {
   try {
-    const { appointmentId } = req.body;
-    const entry = await storage.markWaitlistScheduled(
-      parseInt(req.params.id),
-      appointmentId
-    );
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const existing = await ownWaitlistEntry(req.params.id, practiceId);
+    if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
+
+    // An appointment, when one is named, must be the same practice's.
+    const { appointmentId: rawAppointmentId } = req.body ?? {};
+    let appointmentId: number | undefined;
+    if (rawAppointmentId !== undefined && rawAppointmentId !== null) {
+      const id = parseRefId(rawAppointmentId);
+      const appointment = id === null ? undefined : await storage.getAppointment(id);
+      if (!appointment || id === null || appointment.practiceId !== practiceId) {
+        return res.status(404).json({ message: 'Appointment not found' });
+      }
+      appointmentId = id;
+    }
+    const entry = await storage.markWaitlistScheduled(existing.id, appointmentId as number);
     res.json(entry);
   } catch (error) {
     logger.error('Error scheduling waitlist entry', { error: error instanceof Error ? error.message : String(error) });
