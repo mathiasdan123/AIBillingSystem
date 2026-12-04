@@ -15,40 +15,13 @@
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
 import { triggerHardDeletionNow } from '../scheduler';
 import { cache } from '../services/cacheService';
 import logger from '../services/logger';
 
 const router = Router();
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
 
 // Middleware to check if user has admin or billing role
 const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => {
