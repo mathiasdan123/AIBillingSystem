@@ -9,6 +9,8 @@
  *                                     account it was addressed to, in the
  *                                     invite's practice
  *   /api/ai-insights/*                act in the caller's own practice only
+ *   GET /api/therapists/:id/signature the caller's own record, or a colleague
+ *                                     in the caller's own practice
  *   POST /api/admin/reset-demo-data   (routes/admin.ts) acts only in the
  *                                     caller's own practice, and only when
  *                                     that is the demo practice
@@ -369,6 +371,44 @@ run('invite and insight routes: practice scope against real Postgres', () => {
       expect(await userRow(ids['therapist-a'])).toMatchObject({ practice_id: PRACTICE_A, role: 'billing' });
       expect((await inviteRow(inviteId)).status).toBe('accepted');
       expect(await userRow(ids['therapist-b'])).toMatchObject({ practice_id: PRACTICE_B, role: 'therapist' });
+    });
+  });
+
+  describe('reading a staff signature', () => {
+    const url = (key: string, query = '') => `/api/therapists/${ids[key]}/signature${query}`;
+
+    beforeAll(async () => {
+      for (const [key, marker] of [['therapist-a', 'A'], ['therapist-b', 'B']] as const) {
+        await q('UPDATE users SET digital_signature = $1, credentials = $2 WHERE id = $3', [`SYN-SIGNATURE-${marker}`, `SYN-CRED-${marker}`, ids[key]]);
+      }
+    });
+
+    it('is answered for the caller themselves and for a colleague in the same practice', async () => {
+      for (const [who, agent] of [['therapist A', asTherapistA], ['admin A', asAdminA]] as const) {
+        const res = await agent.get(url('therapist-a'));
+        expect(res.status, who).toBe(200);
+        expect(res.body, who).toEqual({ signature: 'SYN-SIGNATURE-A', name: 'Syn therapist-a', credentials: 'SYN-CRED-A' });
+      }
+      expect((await asPlatform.get(url('therapist-b'))).body.signature).toBe('SYN-SIGNATURE-B');
+    });
+
+    it('reads as not found from any other practice, whatever practice the request names', async () => {
+      const missing = await asAdminB.get('/api/therapists/no-such-user/signature');
+      expect(missing.status).toBe(404);
+      for (const [who, agent] of [['admin B', asAdminB], ['therapist B', asTherapistB], ['platform admin', asPlatform]] as const) {
+        for (const query of ['', `?practiceId=${PRACTICE_A}`]) {
+          const res = await agent.get(url('therapist-a', query));
+          expect(res.status, `${who} ${query}`).toBe(404);
+          expect(res.body, `${who} ${query}`).toEqual(missing.body);
+        }
+      }
+      const res = await asAdminA.get(url('therapist-b', `?practiceId=${PRACTICE_B}`));
+      expect(res.status).toBe(404);
+      expect(JSON.stringify(res.body)).not.toMatch(/SYN-SIGNATURE|SYN-CRED/);
+      // An account in no practice reads nobody's, and nobody else reads theirs.
+      expect((await asNoPractice.get(url('therapist-a'))).status).toBe(403);
+      expect((await asAdminA.get(url('no-practice'))).status).toBe(404);
+      expect((await request(app).get(url('therapist-a'))).status).toBe(401);
     });
   });
 

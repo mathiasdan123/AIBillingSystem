@@ -8,6 +8,8 @@
  *                                     account it was addressed to, in the
  *                                     invite's practice
  *   /api/ai-insights/*                act in the caller's own practice only
+ *   GET /api/therapists/:id/signature the caller's own record, or a colleague
+ *                                     in the caller's own practice
  *
  * The same rule holds for every caller, platform admin included.
  *
@@ -259,6 +261,58 @@ describe('invite and insight routes: practice scope', () => {
       as('therapist-a');
       expect((await accept(app, 'no-such-token')).status).toBe(404);
       expectNothingAccepted();
+    });
+  });
+
+  describe('GET /api/therapists/:id/signature', () => {
+    const signed: Record<string, any> = {
+      'therapist-a': { ...users['therapist-a'], firstName: 'Syn', lastName: 'Therapist A', credentials: 'SYN-CRED-A', digitalSignature: 'SYN-SIGNATURE-A' },
+      'therapist-b': { ...users['therapist-b'], firstName: 'Syn', lastName: 'Therapist B', credentials: 'SYN-CRED-B', digitalSignature: 'SYN-SIGNATURE-B' },
+      'unattached': { id: 'unattached', email: 'unattached@synthetic.test', practiceId: null, role: 'therapist', firstName: 'Syn', lastName: 'Unattached', digitalSignature: 'SYN-SIGNATURE-U' },
+    };
+    const read = (id: string) => request(app).get(`/api/therapists/${id}/signature?practiceId=${PRACTICE_A}`);
+
+    beforeEach(() => {
+      mockStorage.getUser.mockImplementation(async (id: string) => signed[id] ?? users[id]);
+    });
+
+    it('returns the caller their own record', async () => {
+      as('therapist-a');
+      const res = await read('therapist-a');
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ signature: 'SYN-SIGNATURE-A', name: 'Syn Therapist A', credentials: 'SYN-CRED-A' });
+    });
+
+    it('returns a colleague in the same practice', async () => {
+      as('admin-a');
+      const res = await read('therapist-a');
+      expect(res.status).toBe(200);
+      expect(res.body.signature).toBe('SYN-SIGNATURE-A');
+    });
+
+    it.each([
+      ['an admin of another practice', 'admin-b', false],
+      ['a therapist of another practice', 'therapist-b', false],
+      ['the platform admin', 'platform', true],
+      ['an account with no practice', 'no-practice', false],
+    ])('answers %s exactly as it answers an id that does not exist', async (_label, sub, isPlatformAdmin) => {
+      as(sub, isPlatformAdmin);
+      const missing = await read('no-such-user');
+      expect(missing.status).toBe(404);
+
+      for (const target of ['therapist-a', 'unattached']) {
+        const res = await read(target);
+        expect(res.status, target).toBe(404);
+        expect(res.body, target).toEqual(missing.body);
+        expect(JSON.stringify(res.body), target).not.toMatch(/SYN-SIGNATURE|SYN-CRED|Therapist A|Unattached/);
+      }
+    });
+
+    it('a colleague without a saved signature is still a normal answer', async () => {
+      as('therapist-a');
+      const res = await read('admin-a');
+      expect(res.status).toBe(200);
+      expect(res.body.signature).toBeNull();
     });
   });
 

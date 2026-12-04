@@ -863,7 +863,12 @@ router.get('/therapists/:id/signature', isAuthenticated, async (req: any, res) =
     const therapistId = req.params.id;
     const user = await storage.getUser(therapistId);
 
-    if (!user) {
+    // The caller's own record, or a colleague in the caller's own practice.
+    // Anyone else reads the same as an id that does not exist.
+    const callerPracticeId = req.userPracticeId ?? null;
+    const isSelf = !!user && user.id === req.user?.claims?.sub;
+    const isColleague = !!user && callerPracticeId !== null && user.practiceId === callerPracticeId;
+    if (!user || (!isSelf && !isColleague)) {
       return res.status(404).json({ message: "Therapist not found" });
     }
 
