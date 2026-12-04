@@ -61,7 +61,10 @@ if (!process.env.PHI_ENCRYPTION_KEY) process.env.PHI_ENCRYPTION_KEY = 'a'.repeat
 // Deterministic allowlist for this file rather than the real default.
 process.env.PLATFORM_ADMIN_EMAILS = 'platform-admin@synthetic.test';
 
-const { generateInsights } = vi.hoisted(() => ({ generateInsights: vi.fn() }));
+const { generateInsights, triggerHardDeletionNow } = vi.hoisted(() => ({
+  generateInsights: vi.fn(),
+  triggerHardDeletionNow: vi.fn(),
+}));
 
 vi.mock('../services/logger', () => ({
   default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
@@ -72,7 +75,7 @@ vi.mock('../email', () => ({
   sendSecurityAlertEmail: vi.fn(),
 }));
 vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined) }));
-vi.mock('../scheduler', () => ({ triggerHardDeletionNow: vi.fn() }));
+vi.mock('../scheduler', () => ({ triggerHardDeletionNow }));
 vi.mock('../services/aiLearningService', () => ({
   generateInsights,
   getRecommendationsForClaim: vi.fn().mockResolvedValue([]),
@@ -486,6 +489,66 @@ run('invite and insight routes: practice scope against real Postgres', () => {
     });
   });
 
+  describe('payer settings and platform-wide operations', () => {
+    let credentialA: number;
+    let credentialB: number;
+
+    beforeAll(async () => {
+      const integration = (await q(
+        `INSERT INTO payer_integrations (payer_name, payer_code, api_type, base_url, auth_method)
+         VALUES ('Synthetic Payer', 'SYN-INT', 'rest', 'https://payer.synthetic.test', 'api_key') RETURNING id`,
+      ))[0].id as number;
+      const mkCredential = async (practiceId: number, marker: string) =>
+        (await q(
+          `INSERT INTO payer_credentials (practice_id, payer_integration_id, encrypted_credentials, credentials_iv, credentials_tag, credential_type)
+           VALUES ($1, $2, $3, $4, $5, 'api_key') RETURNING id`,
+          [practiceId, integration, `SYN-CIPHERTEXT-${marker}`, `SYN-IV-${marker}`, `SYN-TAG-${marker}`],
+        ))[0].id as number;
+      credentialA = await mkCredential(PRACTICE_A, 'A');
+      credentialB = await mkCredential(PRACTICE_B, 'B');
+      triggerHardDeletionNow.mockResolvedValue({ deletedCount: 0, errors: [] });
+    });
+
+    it("the payer list is the caller's own practice, without the stored secret, whatever practice the request names", async () => {
+      for (const [who, agent, own, named] of [
+        ['admin A', asAdminA, credentialA, PRACTICE_B],
+        ['billing A', asTherapistA, credentialA, PRACTICE_B], // made billing staff by the invite accepted above
+        ['admin B', asAdminB, credentialB, PRACTICE_A],
+        ['platform admin', asPlatform, credentialB, PRACTICE_A],
+      ] as const) {
+        for (const query of ['', `?practiceId=${named}`]) {
+          const res = await agent.get(`/api/admin/payer-integrations${query}`);
+          expect(res.status, `${who} ${query}`).toBe(200);
+          expect(res.body.map((c: any) => c.id), `${who} ${query}`).toEqual([own]);
+          expect(JSON.stringify(res.body), `${who} ${query}`).not.toMatch(/SYN-CIPHERTEXT|SYN-IV|SYN-TAG|encryptedCredentials|credentialsIv|credentialsTag/);
+        }
+      }
+      expect((await asNoPractice.get(`/api/admin/payer-integrations?practiceId=${PRACTICE_A}`)).status).toBe(403);
+      expect((await asTherapistB.get('/api/admin/payer-integrations')).status).toBe(403);
+    });
+
+    it('the retention purge and the cache routes are refused for a practice admin and run for the platform admin', async () => {
+      const routes = [
+        ['post', '/api/admin/hard-delete-expired'],
+        ['post', '/api/admin/cache/clear'],
+        ['get', '/api/admin/cache/stats'],
+      ] as const;
+      const auditBefore = (await q('SELECT count(*)::int AS n FROM audit_log'))[0].n;
+      for (const [who, agent] of [['admin A', asAdminA], ['admin B', asAdminB], ['billing A', asTherapistA], ['therapist B', asTherapistB], ['no practice', asNoPractice]] as const) {
+        for (const [method, url] of routes) {
+          expect((await (agent as any)[method](url)).status, `${who} ${url}`).toBe(403);
+        }
+      }
+      expect(triggerHardDeletionNow).not.toHaveBeenCalled();
+      expect((await q('SELECT count(*)::int AS n FROM audit_log'))[0].n).toBe(auditBefore);
+
+      for (const [method, url] of routes) {
+        expect((await (asPlatform as any)[method](url)).status, `platform admin ${url}`).toBe(200);
+      }
+      expect(triggerHardDeletionNow).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('demo data reset', () => {
     const CONFIRM = { confirm: 'RESET_ALL_DATA' };
     const COUNTED = ['patients', 'appointments', 'claims', 'treatment_sessions', 'payments', 'conversations'];
@@ -550,6 +613,78 @@ run('invite and insight routes: practice scope against real Postgres', () => {
       const audit = await q("SELECT practice_id, user_id FROM audit_log WHERE details->>'action' = 'reset_demo_data'");
       expect(audit).toHaveLength(1);
       expect(audit[0].practice_id).toBe(demoId);
+    }, 180_000);
+
+    it('clears clinical, billing and message records too, with no statement failing', async () => {
+      const patientId = (await dataOf(demoId)).patientIds[0] as number;
+      const therapistId = (await q("SELECT id FROM users WHERE email = 'demo-admin@synthetic.test'"))[0].id as string;
+      const one = async (sql: string, params: any[]) => (await q(`${sql} RETURNING id`, params))[0].id as number;
+
+      const cptId = (await q(
+        `INSERT INTO cpt_codes (code, description) VALUES ('SYN01', 'synthetic code')
+         ON CONFLICT (code) DO UPDATE SET description = EXCLUDED.description RETURNING id`,
+      ))[0].id as number;
+      const sessionId = await one(
+        'INSERT INTO treatment_sessions (practice_id, patient_id, therapist_id, session_date, cpt_code_id) VALUES ($1,$2,$3,CURRENT_DATE,$4)',
+        [demoId, patientId, therapistId, cptId],
+      );
+      const noteId = await one(
+        "INSERT INTO soap_notes (session_id, subjective, objective, assessment, plan) VALUES ($1,'synthetic','synthetic','synthetic','synthetic')",
+        [sessionId],
+      );
+      const planId = await one("INSERT INTO treatment_plans (patient_id, practice_id, title) VALUES ($1,$2,'synthetic plan')", [patientId, demoId]);
+      const goalId = await one(
+        "INSERT INTO treatment_goals (treatment_plan_id, patient_id, practice_id, goal_number, description) VALUES ($1,$2,$3,1,'synthetic goal')",
+        [planId, patientId, demoId],
+      );
+      const seeded: Array<[string, number]> = [
+        ['treatment_sessions', sessionId],
+        ['soap_notes', noteId],
+        ['treatment_plans', planId],
+        ['treatment_goals', goalId],
+        ['treatment_objectives', await one(
+          "INSERT INTO treatment_objectives (goal_id, treatment_plan_id, objective_number, description) VALUES ($1,$2,1,'synthetic objective')", [goalId, planId])],
+        ['treatment_interventions', await one("INSERT INTO treatment_interventions (treatment_plan_id, name) VALUES ($1,'synthetic intervention')", [planId])],
+        ['goal_progress_notes', await one("INSERT INTO goal_progress_notes (goal_id, notes) VALUES ($1,'synthetic progress')", [goalId])],
+        ['soap_note_goal_progress', await one('INSERT INTO soap_note_goal_progress (soap_note_id, goal_id) VALUES ($1,$2)', [noteId, goalId])],
+        ['activity_progress_log', await one(
+          "INSERT INTO activity_progress_log (practice_id, patient_id, activity_name, assist_level, assist_score) VALUES ($1,$2,'synthetic activity','independent',1)",
+          [demoId, patientId])],
+        ['data_capture_events', await one("INSERT INTO data_capture_events (practice_id, event_type) VALUES ($1,'synthetic_event')", [demoId])],
+      ];
+      const paymentPlanId = await one(
+        `INSERT INTO payment_plans (patient_id, practice_id, total_amount, remaining_amount, installment_amount, number_of_installments, frequency, start_date)
+         VALUES ($1,$2,100.00,100.00,50.00,2,'monthly',CURRENT_DATE)`,
+        [patientId, demoId],
+      );
+      seeded.push(['payment_plans', paymentPlanId]);
+      seeded.push(['payment_plan_installments', await one(
+        'INSERT INTO payment_plan_installments (payment_plan_id, installment_number, amount, due_date) VALUES ($1,1,50.00,CURRENT_DATE)', [paymentPlanId])]);
+      const conversationId = await one('INSERT INTO conversations (practice_id, patient_id) VALUES ($1,$2)', [demoId, patientId]);
+      const messageId = await one("INSERT INTO messages (conversation_id, sender_type, content) VALUES ($1,'therapist','synthetic message')", [conversationId]);
+      seeded.push(['conversations', conversationId], ['messages', messageId]);
+      seeded.push(['message_notifications', await one(
+        "INSERT INTO message_notifications (message_id, recipient_type, notification_type) VALUES ($1,'patient','email')", [messageId])]);
+
+      const payersBefore = await q('SELECT id FROM insurances ORDER BY id');
+      const others = { a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B) };
+      const logger = (await import('../services/logger')).default as any;
+      logger.warn.mockClear();
+
+      const res = await asDemoAdmin.post('/api/admin/reset-demo-data').send(CONFIRM);
+      expect(res.status).toBe(200);
+
+      expect(logger.warn.mock.calls.map((c: any[]) => String(c[0])).filter((m: string) => m.includes('Reset: error on'))).toEqual([]);
+      for (const [table, id] of seeded) {
+        expect((await q(`SELECT count(*)::int AS n FROM ${table} WHERE id = $1`, [id]))[0].n, table).toBe(0);
+      }
+      const demoAfter = await dataOf(demoId);
+      expect(demoAfter.patientIds).not.toContain(patientId);
+      expect(demoAfter.patients).toBeGreaterThan(0);
+      expect(demoAfter.soap_notes).toBe(0);
+      // Shared reference data and the other practices are as they were.
+      expect(await q('SELECT id FROM insurances ORDER BY id')).toEqual(payersBefore);
+      expect({ a: await dataOf(PRACTICE_A), b: await dataOf(PRACTICE_B) }).toEqual(others);
     }, 180_000);
   });
 });

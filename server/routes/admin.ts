@@ -19,6 +19,7 @@ import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter
 import { triggerHardDeletionNow } from '../scheduler';
 import { cache } from '../services/cacheService';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -88,11 +89,23 @@ const isAdmin = async (req: any, res: Response, next: NextFunction) => {
   }
 };
 
-// Get payer integrations list
-router.get('/admin/payer-integrations', isAuthenticated, isAdminOrBilling, async (req, res) => {
+// Operations that act on the whole platform rather than on one practice.
+const isPlatformAdmin = (req: any, res: Response, next: NextFunction) => {
+  if (!req.isPlatformAdmin) {
+    return res.status(403).json({ message: 'Platform administrator access required.' });
+  }
+  next();
+};
+
+// Get payer integrations list (the caller's own practice; stored secrets are never returned)
+router.get('/admin/payer-integrations', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const creds = await storage.getAllPayerCredentialsList();
-    res.json(creds);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const creds = await storage.getAllPayerCredentialsList(practiceId);
+    res.json(
+      creds.map(({ encryptedCredentials, credentialsIv, credentialsTag, ...metadata }: any) => metadata),
+    );
   } catch (error) {
     res.status(500).json({ message: 'Failed to fetch payer integrations' });
   }
@@ -111,11 +124,13 @@ router.post('/admin/payer-credentials', isAuthenticated, isAdminOrBilling, async
 });
 
 // Payer health check
-router.post('/admin/payer-integrations/:name/health-check', isAuthenticated, isAdminOrBilling, async (req, res) => {
+router.post('/admin/payer-integrations/:name/health-check', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
     const { name } = req.params;
     if (name === 'stedi') {
-      const creds = await storage.getPayerCredentials(1, 'stedi');
+      const practiceId = callerPracticeOrRefuse(req, res);
+      if (practiceId === null) return;
+      const creds = await storage.getPayerCredentials(practiceId, 'stedi');
       if (!creds) return res.status(404).json({ message: 'No Stedi credentials found' });
       const adapter = new StediAdapter((creds.credentials as any).apiKey);
       const result = await adapter.healthCheck();
@@ -129,8 +144,8 @@ router.post('/admin/payer-integrations/:name/health-check', isAuthenticated, isA
   }
 });
 
-// Hard delete expired patients
-router.post('/admin/hard-delete-expired', isAuthenticated, isAdmin, async (req: any, res) => {
+// Hard delete expired patients (runs across every practice: platform admin only)
+router.post('/admin/hard-delete-expired', isAuthenticated, isAdmin, isPlatformAdmin, async (req: any, res) => {
   try {
     logger.info('Manual hard deletion triggered', { userId: req.user?.claims?.sub });
     const result = await triggerHardDeletionNow();
@@ -158,7 +173,8 @@ router.post('/admin/hard-delete-expired', isAuthenticated, isAdmin, async (req: 
 
 // ==================== CACHE MANAGEMENT ====================
 
-router.post('/admin/cache/clear', isAuthenticated, isAdmin, async (req: any, res) => {
+// The cache is shared by every practice: platform admin only.
+router.post('/admin/cache/clear', isAuthenticated, isAdmin, isPlatformAdmin, async (req: any, res) => {
   try {
     await cache.clear();
     const stats = cache.getStats();
@@ -170,7 +186,7 @@ router.post('/admin/cache/clear', isAuthenticated, isAdmin, async (req: any, res
   }
 });
 
-router.get('/admin/cache/stats', isAuthenticated, isAdmin, async (_req, res) => {
+router.get('/admin/cache/stats', isAuthenticated, isAdmin, isPlatformAdmin, async (_req, res) => {
   try {
     const stats = cache.getStats();
     res.json(stats);
@@ -245,16 +261,19 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     // Tables with patient_id FK (must delete before patients)
     await run('eligibility_checks', sql`DELETE FROM eligibility_checks WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
     await run('eligibility_alerts', sql`DELETE FROM eligibility_alerts WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('soap_note_goal_progress', sql`DELETE FROM soap_note_goal_progress WHERE soap_note_id IN (SELECT id FROM soap_notes WHERE practice_id = ${practiceId})`);
+    // Notes carry no practice column: they are reached through their session.
+    // Sessions themselves go last (below), after everything that points at them.
+    await run('soap_note_goal_progress', sql`DELETE FROM soap_note_goal_progress WHERE soap_note_id IN (SELECT id FROM soap_notes WHERE session_id IN (SELECT id FROM treatment_sessions WHERE practice_id = ${practiceId}))`);
+    await run('activity_progress_log', sql`DELETE FROM activity_progress_log WHERE practice_id = ${practiceId}`);
     await run('soap_note_drafts', sql`DELETE FROM soap_note_drafts WHERE practice_id = ${practiceId}`);
-    await run('soap_notes', sql`DELETE FROM soap_notes WHERE practice_id = ${practiceId}`);
-    await run('treatment_sessions', sql`DELETE FROM treatment_sessions WHERE practice_id = ${practiceId}`);
-    await run('goal_progress_notes', sql`DELETE FROM goal_progress_notes WHERE goal_id IN (SELECT id FROM treatment_goals WHERE plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId}))`);
-    await run('treatment_objectives', sql`DELETE FROM treatment_objectives WHERE goal_id IN (SELECT id FROM treatment_goals WHERE plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId}))`);
-    await run('treatment_interventions', sql`DELETE FROM treatment_interventions WHERE goal_id IN (SELECT id FROM treatment_goals WHERE plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId}))`);
-    await run('treatment_goals', sql`DELETE FROM treatment_goals WHERE plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId})`);
+    await run('soap_notes', sql`DELETE FROM soap_notes WHERE session_id IN (SELECT id FROM treatment_sessions WHERE practice_id = ${practiceId})`);
+    await run('data_capture_events', sql`DELETE FROM data_capture_events WHERE practice_id = ${practiceId}`);
+    await run('goal_progress_notes', sql`DELETE FROM goal_progress_notes WHERE goal_id IN (SELECT id FROM treatment_goals WHERE practice_id = ${practiceId})`);
+    await run('treatment_objectives', sql`DELETE FROM treatment_objectives WHERE goal_id IN (SELECT id FROM treatment_goals WHERE practice_id = ${practiceId})`);
+    await run('treatment_interventions', sql`DELETE FROM treatment_interventions WHERE treatment_plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId})`);
+    await run('treatment_goals', sql`DELETE FROM treatment_goals WHERE practice_id = ${practiceId}`);
     await run('treatment_plans', sql`DELETE FROM treatment_plans WHERE practice_id = ${practiceId}`);
-    await run('payment_plan_installments', sql`DELETE FROM payment_plan_installments WHERE plan_id IN (SELECT id FROM payment_plans WHERE practice_id = ${practiceId})`);
+    await run('payment_plan_installments', sql`DELETE FROM payment_plan_installments WHERE payment_plan_id IN (SELECT id FROM payment_plans WHERE practice_id = ${practiceId})`);
     await run('payment_plans', sql`DELETE FROM payment_plans WHERE practice_id = ${practiceId}`);
     await run('payment_transactions', sql`DELETE FROM payment_transactions WHERE practice_id = ${practiceId}`);
     await run('patient_payments', sql`DELETE FROM patient_payments WHERE practice_id = ${practiceId}`);
@@ -264,7 +283,7 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     await run('remittance_line_items', sql`DELETE FROM remittance_line_items WHERE remittance_id IN (SELECT id FROM remittance_advice WHERE practice_id = ${practiceId})`);
     await run('remittance_advice', sql`DELETE FROM remittance_advice WHERE practice_id = ${practiceId}`);
     await run('expenses', sql`DELETE FROM expenses WHERE practice_id = ${practiceId}`);
-    await run('message_notifications', sql`DELETE FROM message_notifications WHERE conversation_id IN (SELECT id FROM conversations WHERE practice_id = ${practiceId})`);
+    await run('message_notifications', sql`DELETE FROM message_notifications WHERE message_id IN (SELECT id FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE practice_id = ${practiceId}))`);
     await run('messages', sql`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE practice_id = ${practiceId})`);
     await run('conversations', sql`DELETE FROM conversations WHERE practice_id = ${practiceId}`);
     await run('patient_documents', sql`DELETE FROM patient_documents WHERE practice_id = ${practiceId}`);
@@ -290,9 +309,10 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     await run('patient_feedback', sql`DELETE FROM patient_feedback WHERE practice_id = ${practiceId}`);
     await run('appointments', sql`DELETE FROM appointments WHERE practice_id = ${practiceId}`);
 
-    // Now safe to delete claims, insurances, patients
+    // Now safe to delete claims, sessions, patients. (The payer list is
+    // shared by every practice and is not touched.)
     await run('claims', sql`DELETE FROM claims WHERE practice_id = ${practiceId}`);
-    await run('insurances', sql`DELETE FROM insurances WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
+    await run('treatment_sessions', sql`DELETE FROM treatment_sessions WHERE practice_id = ${practiceId}`);
     await run('patients', sql`DELETE FROM patients WHERE practice_id = ${practiceId}`);
 
     // Re-seed through the demo practice's own routine, which only ever
