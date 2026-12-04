@@ -7,8 +7,8 @@
  * id is acted on only when it belongs to the caller's practice, with the
  * platform admin exempt (isOwnedByCaller). A record of another practice is
  * answered exactly like one that does not exist, and nothing else about it
- * is loaded, changed or audited. The practice an ordinary user acts in never
- * comes from the request.
+ * is loaded, changed or audited. Creating and listing act in the caller's
+ * own practice (utils/practiceScope), never one the request names.
  */
 import { storage } from '../storage';
 import { isOwnedByCaller } from './clinicalOwnership';
@@ -29,16 +29,4 @@ export async function loadOwnedIncident(req: any, id: number) {
   const incident = await storage.getBreachIncident(id);
   if (!incident || !isOwnedByCaller(req, incident.practiceId)) return undefined;
   return incident;
-}
-
-/**
- * The practice a create or list acts in. An ordinary user always acts in
- * their own practice, whatever the request names; a platform admin may name
- * another practice. Null when no practice can be established.
- */
-export function resolveIncidentPractice(req: any, requested: unknown): number | null {
-  const own: number | null = req.userPracticeId ?? null;
-  if (!req.isPlatformAdmin) return own;
-  const named = parseIncidentId(requested);
-  return named ?? own;
 }

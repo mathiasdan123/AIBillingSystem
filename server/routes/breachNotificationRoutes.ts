@@ -3,7 +3,8 @@ import { storage } from '../storage';
 import { logAuditEvent } from '../middleware/auditMiddleware';
 import { isAuthenticated } from '../replitAuth';
 import { stripImmutable } from '../utils/sanitizeUpdate';
-import { parseIncidentId, loadOwnedIncident, resolveIncidentPractice } from '../utils/incidentAccess';
+import { parseIncidentId, loadOwnedIncident } from '../utils/incidentAccess';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import { sendBreachNotificationAlert } from '../email';
 
 async function isAdmin(req: Request, res: Response, next: NextFunction) {
@@ -27,10 +28,8 @@ export function registerBreachNotificationRoutes(app: Express) {
   app.post('/api/admin/breach-incidents', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
       const userId = (req as any).user?.claims?.sub || (req as any).user?.id;
-      const practiceId = resolveIncidentPractice(req, req.body?.practiceId);
-      if (practiceId === null) {
-        return res.status(400).json({ error: 'User has no associated practice' });
-      }
+      const practiceId = callerPracticeOrRefuse(req, res);
+      if (practiceId === null) return;
       const incident = await storage.createBreachIncident({
         ...(stripImmutable(req.body) as any),
         practiceId,
@@ -58,10 +57,8 @@ export function registerBreachNotificationRoutes(app: Express) {
   // GET /api/admin/breach-incidents — list by practice
   app.get('/api/admin/breach-incidents', isAuthenticated, isAdmin, async (req: Request, res: Response) => {
     try {
-      const practiceId = resolveIncidentPractice(req, req.query.practiceId);
-      if (practiceId === null) {
-        return res.status(400).json({ error: 'User has no associated practice' });
-      }
+      const practiceId = callerPracticeOrRefuse(req, res);
+      if (practiceId === null) return;
 
       const incidents = await storage.getBreachIncidentsByPractice(practiceId);
 

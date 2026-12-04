@@ -415,24 +415,25 @@ run('incident record routes: practice scope against real Postgres', () => {
       expect((await incidentRow(incA2))).toMatchObject({ status: 'resolved', practice_id: PRACTICE_A });
     });
 
-    it('may name a practice to list or create in, and otherwise acts in their own', async () => {
-      const named = await asPlatform.get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`);
-      expect(named.status).toBe(200);
-      expect(named.body.map((i: any) => i.id).sort()).toEqual(await incidentIds(PRACTICE_A));
-      const own = await asPlatform.get('/api/admin/breach-incidents');
-      expect(own.status).toBe(200);
-      expect(own.body.map((i: any) => i.id).sort()).toEqual(await incidentIds(PRACTICE_B));
+    it('lists and creates in their own practice, whatever practice the request names', async () => {
+      for (const query of ['', `?practiceId=${PRACTICE_A}`]) {
+        const listed = await asPlatform.get(`/api/admin/breach-incidents${query}`);
+        expect(listed.status, query).toBe(200);
+        expect(listed.body.map((i: any) => i.id).sort(), query).toEqual(await incidentIds(PRACTICE_B));
+      }
 
-      const created = await asPlatform.post('/api/admin/breach-incidents').send({
-        practiceId: PRACTICE_A, discoveredAt: '2026-01-03', description: 'synthetic created', breachType: 'other',
-      });
-      expect(created.status).toBe(201);
-      expect(await incidentRow(created.body.id)).toMatchObject({ practice_id: PRACTICE_A });
-      const unnamed = await asPlatform.post('/api/admin/breach-incidents').send({
-        discoveredAt: '2026-01-03', description: 'synthetic created', breachType: 'other',
-      });
-      expect(unnamed.status).toBe(201);
-      expect(await incidentRow(unnamed.body.id)).toMatchObject({ practice_id: PRACTICE_B });
+      const inA = await incidentIds(PRACTICE_A);
+      for (const [url, body] of [
+        [`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`, { practiceId: PRACTICE_A }],
+        ['/api/admin/breach-incidents', {}],
+      ] as const) {
+        const created = await asPlatform.post(url).send({
+          ...body, discoveredAt: '2026-01-03', description: 'synthetic created', breachType: 'other',
+        });
+        expect(created.status, url).toBe(201);
+        expect(await incidentRow(created.body.id), url).toMatchObject({ practice_id: PRACTICE_B });
+      }
+      expect(await incidentIds(PRACTICE_A)).toEqual(inA);
     });
   });
 });

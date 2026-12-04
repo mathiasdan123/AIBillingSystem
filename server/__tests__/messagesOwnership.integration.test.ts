@@ -422,11 +422,11 @@ run('staff messaging routes: practice ownership against real Postgres', () => {
       expect(res.body.conversation.id).toBe(convAArchive);
     });
 
-    it('cannot attach a patient of one practice to a conversation in another', async () => {
+    it('cannot start a conversation in a practice the request names: the patient there reads as not found', async () => {
       await expectNoChange(async () => {
         const res = await asPlatform
           .post(`/api/messages/conversations?practiceId=${PRACTICE_A}`)
-          .send({ patientId: PATIENT_B_NEW });
+          .send({ patientId: PATIENT_A_NEW });
         expect(res.status).toBe(404);
       });
     });

@@ -278,13 +278,13 @@ describe('staff messaging routes: practice ownership', () => {
       expectNothingBeyondLookup();
     });
 
-    it('keeps a platform admin to patients of the practice the conversation is created in', async () => {
+    it('keeps a platform admin to patients of their own practice, whatever practice the request names', async () => {
       asPlatformAdmin();
-      await request(app).post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: PATIENT_B }).expect(404);
+      await request(app).post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: PATIENT_A }).expect(404);
       expectNothingBeyondLookup();
-      await request(app).post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: PATIENT_A }).expect(201);
+      await request(app).post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: PATIENT_B }).expect(201);
       expect(mockStorage.createConversation).toHaveBeenCalledWith(
-        expect.objectContaining({ practiceId: PRACTICE_A, patientId: PATIENT_A }),
+        expect.objectContaining({ practiceId: PRACTICE_B, patientId: PATIENT_B }),
       );
     });
   });

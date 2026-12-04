@@ -10,6 +10,8 @@
  *   routes/patients.ts          routes/insurance.ts       routes/eligibility.ts
  *   routes/authorizations.ts    routes/pdms2.ts
  *   routes/baaRoutes.ts
+ *   routes/auth.ts (staff, invites)   routes/admin.ts          routes/messages.ts
+ *   routes/credentialing.ts           routes/webhooks.ts       routes/breachNotificationRoutes.ts
  * and the no-practice check in the real isAuthenticated (replitAuth.ts), which
  * is also exercised against routes/patients.ts (not yet on the helper) and the
  * platform functions (support queue, vendor agreements, billing engine, audit
@@ -30,7 +32,8 @@
  *  - storage, PHI encryption and the database.
  *
  * What is not (by design):
- *  - the logger and outbound email are mocked;
+ *  - the logger and outbound email are mocked, and the outbound-URL check
+ *    passes this file's own synthetic webhook host without a DNS lookup;
  *  - the login and second-factor rate limiters are pass-throughs (this file
  *    signs in more accounts from one address than they allow);
  *  - the session store is in-memory with a non-secure cookie (supertest
@@ -70,7 +73,16 @@ vi.mock('../email', () => ({
   sendPasswordResetEmail: vi.fn(),
   sendEmailVerificationEmail: vi.fn(),
   sendSecurityAlertEmail: vi.fn(),
+  sendBreachNotificationAlert: vi.fn(),
 }));
+vi.mock('../utils/ssrf', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/ssrf')>();
+  return {
+    ...actual,
+    assertSafeOutboundUrl: async (url: string) =>
+      url.startsWith('https://hooks.synthetic.test/') ? new URL(url) : actual.assertSafeOutboundUrl(url),
+  };
+});
 vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValue(undefined), isSmtpConfigured: () => false }));
 // The clearinghouse is never reached from this file. While `stedi.on` is set
 // (the eligibility queue cases only) it answers with a canned active plan;
@@ -172,6 +184,34 @@ const WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
   ['post', '/api/pdms2-assessments', { patientId: 1, ageInMonths: 24 }],
 ];
 
+/** GET routes of the account, messaging, credentialing, webhook and incident files. */
+const ACCOUNT_LIST_ROUTES = [
+  '/api/users',
+  '/api/invites',
+  '/api/therapists',
+  '/api/messages/conversations',
+  '/api/messages/unread-count',
+  '/api/credentialing',
+  '/api/credentialing/at-risk',
+  '/api/credentialing/expiring',
+  '/api/webhooks',
+  '/api/admin/breach-incidents',
+];
+/** Of those, the ones for admins only; another role is turned away by role. */
+const ACCOUNT_ADMIN_ONLY_ROUTES = ['/api/users', '/api/invites', '/api/admin/breach-incidents'];
+/** Requests in those files that would write or reach outside, as [method, url, body]. */
+const ACCOUNT_WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
+  ['post', '/api/therapists', { email: 'tag-new-staff@synthetic.test', firstName: 'Syn', lastName: 'TAG-NEW staff' }],
+  ['post', '/api/admin/payer-credentials', { payerName: 'synthetic', apiKey: 'synthetic-key' }],
+  ['post', '/api/admin/eligibility-sweep/run', {}],
+  ['post', '/api/admin/stedi-enrollment-sync/run', {}],
+  ['post', '/api/messages/conversations', { patientId: 1 }],
+  ['post', '/api/credentialing', { providerId: 'tag-new-provider', providerName: 'TAG-NEW provider', payerName: 'TAG-NEW payer' }],
+  ['post', '/api/credentialing/draft-packet', { payerName: 'TAG-NEW payer', providerName: 'TAG-NEW provider' }],
+  ['post', '/api/webhooks', { url: 'https://hooks.synthetic.test/TAG-NEW', secret: 'synthetic-secret', events: ['claim.paid'] }],
+  ['post', '/api/admin/breach-incidents', { discoveredAt: '2026-01-02', description: 'TAG-NEW incident', breachType: 'other' }],
+];
+
 run('route files on the shared practice helper, against real Postgres', () => {
   let pool: Pool;
   let app: Express;
@@ -190,6 +230,8 @@ run('route files on the shared practice helper, against real Postgres', () => {
   const STEP: Record<number, number> = { [ONE]: 4, [PRACTICE_A]: 1, [PRACTICE_B]: 2 };
   const DENIED: Record<number, number> = { [ONE]: 3, [PRACTICE_A]: 2, [PRACTICE_B]: 1 };
   const PASSWORD = 'Synthetic-Fixture-Passw0rd!';
+  const staffOf: Record<number, string> = {}; // a therapist account per practice
+  const webhookOf: Record<number, number> = {};
 
   async function q(sql: string, params: any[] = []) {
     return (await pool.query(sql, params)).rows;
@@ -208,6 +250,12 @@ run('route files on the shared practice helper, against real Postgres', () => {
       authorizations: await q('SELECT id, authorization_number FROM treatment_authorizations WHERE practice_id = $1 ORDER BY id', [practiceId]),
       assessments: await q('SELECT id, patient_id FROM pdms2_assessments WHERE practice_id = $1 ORDER BY id', [practiceId]),
       eligibility: await q('SELECT id, patient_id FROM eligibility_checks WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      invites: await q('SELECT id, email, status FROM invites WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      conversations: await q('SELECT id, patient_id FROM conversations WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      credentials: await q('SELECT id, provider_name FROM provider_credentials WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      webhooks: await q('SELECT id, url FROM webhook_endpoints WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      incidents: await q('SELECT id, status FROM breach_incidents WHERE practice_id = $1 ORDER BY id', [practiceId]),
+      payerCredentials: (await q('SELECT count(*)::int AS n FROM payer_credentials WHERE practice_id = $1', [practiceId]))[0].n,
     };
   }
   const otherTags = (own: number) => Object.entries(TAG).filter(([id]) => Number(id) !== own).map(([, tag]) => tag);
@@ -251,9 +299,28 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
     const mkUser = async (key: string, practiceId: number | undefined, role: string) =>
       storage.createUserWithPassword({ email: `${key}@synthetic.test`, passwordHash, firstName: 'Syn', lastName: key, practiceId, role });
-    await mkUser('admin-one', ONE, 'admin');
-    await mkUser('admin-a', PRACTICE_A, 'admin');
-    await mkUser('admin-b', PRACTICE_B, 'admin');
+    const adminOf: Record<number, string> = {
+      [ONE]: (await mkUser('admin-one', ONE, 'admin')).id,
+      [PRACTICE_A]: (await mkUser('admin-a', PRACTICE_A, 'admin')).id,
+      [PRACTICE_B]: (await mkUser('admin-b', PRACTICE_B, 'admin')).id,
+    };
+    // Account, messaging, credentialing, webhook and incident rows, each with its practice's marker.
+    for (const [id, tag] of Object.entries(TAG).map(([k, v]) => [Number(k), v] as const)) {
+      staffOf[id] = (await storage.createUserWithPassword({
+        email: `staff-${id}@synthetic.test`, passwordHash, firstName: 'Syn', lastName: `${tag} staff`, practiceId: id, role: 'therapist',
+      })).id;
+      await q("INSERT INTO invites (practice_id, email, token, invited_by_id, expires_at) VALUES ($1, $2, $3, $4, now() + interval '7 days')",
+        [id, `${tag}-invite@synthetic.test`, `tok-fixture-${id}`, adminOf[id]]);
+      await storage.createConversation({ practiceId: id, patientId: id, therapistId: adminOf[id], subject: `${tag} conversation`, status: 'active' });
+      await q("INSERT INTO provider_credentials (practice_id, provider_id, provider_name, payer_name, expiration_date) VALUES ($1, $2, $3, 'Synthetic Payer', CURRENT_DATE + 30)",
+        [id, staffOf[id], `${tag} provider`]);
+      webhookOf[id] = (await q("INSERT INTO webhook_endpoints (practice_id, url, secret, events) VALUES ($1, $2, 'synthetic-secret', ARRAY['claim.paid']) RETURNING id",
+        [id, `https://hooks.synthetic.test/${tag}`]))[0].id;
+      await storage.createBreachIncident({
+        practiceId: id, createdBy: adminOf[id], discoveredAt: new Date('2026-01-02T00:00:00Z'), description: `${tag} incident`,
+        breachType: 'other', affectedIndividualsCount: 3, status: 'detected', notificationStatus: 'pending',
+      });
+    }
     await mkUser('therapist-b', PRACTICE_B, 'therapist');
     await mkUser('platform-admin', PRACTICE_B, 'admin');
     await mkUser('platform-orphan', undefined, 'admin');
@@ -279,6 +346,11 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const { default: eligibilityRouter } = await import('../routes/eligibility');
     const { default: treatmentAuthorizationsRouter } = await import('../routes/authorizations');
     const { default: pdms2Router } = await import('../routes/pdms2');
+    const { default: messagesRouter } = await import('../routes/messages');
+    const { default: adminRouter } = await import('../routes/admin');
+    const { default: webhooksRouter } = await import('../routes/webhooks');
+    const { default: credentialingRouter } = await import('../routes/credentialing');
+    const { registerBreachNotificationRoutes } = await import('../routes/breachNotificationRoutes');
 
     app = express();
     app.use(express.json());
@@ -298,6 +370,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const registered = express.Router();
     registerPatientRightsRoutes(registered as unknown as Express);
     registerBaaRoutes(registered as unknown as Express);
+    registerBreachNotificationRoutes(registered as unknown as Express);
     app.use(registered);
     app.use('/api', authRouter);
     app.use('/api/appointments', appointmentsRouter);
@@ -316,6 +389,10 @@ run('route files on the shared practice helper, against real Postgres', () => {
     app.use('/api/eligibility', eligibilityRouter);
     app.use('/api/treatment-authorizations', treatmentAuthorizationsRouter);
     app.use('/api', pdms2Router);
+    app.use('/api', messagesRouter);
+    app.use('/api', adminRouter);
+    app.use('/api', webhooksRouter);
+    app.use('/api/credentialing', credentialingRouter);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -357,6 +434,12 @@ run('route files on the shared practice helper, against real Postgres', () => {
     expect(mounts('eligibilityRouter')).toEqual(['/api/eligibility']);
     expect(mounts('treatmentAuthorizationsRouter')).toEqual(['/api/treatment-authorizations']);
     expect(mounts('pdms2Router')).toEqual(['/api']);
+    expect(mounts('authRouter')).toEqual(['/api']);
+    expect(mounts('messagesRouter')).toEqual(['/api']);
+    expect(mounts('adminRouter')).toEqual(['/api']);
+    expect(mounts('webhooksRouter')).toEqual(['/api']);
+    expect(mounts('credentialingRouter')).toEqual(['/api/credentialing']);
+    expect(routesTs).toMatch(/registerBreachNotificationRoutes\(app\)/);
   });
 
   it('the fixtures are what the tests below assume', async () => {
@@ -373,12 +456,17 @@ run('route files on the shared practice helper, against real Postgres', () => {
     }
     expect((await agent.get('/api/onboarding/status')).body.step).toBe(STEP[ONE]);
     expect((await agent.get('/api/billing-tasks/summary')).body.deniedClaims).toBe(DENIED[ONE]);
+    for (const url of ACCOUNT_LIST_ROUTES.filter((u) => u !== '/api/messages/unread-count')) {
+      const res = await agent.get(url);
+      expect(res.status, url).toBe(200);
+      expect(res.text, url).toContain(TAG[ONE]);
+    }
   });
 
   describe('an account that belongs to no practice', () => {
     for (const role of ['admin', 'billing', 'therapist']) {
       it(`${role}: is refused on every list route and sees no practice's rows`, async () => {
-        for (const url of [...LIST_ROUTES, ...REFUSAL_ONLY_ROUTES]) {
+        for (const url of [...LIST_ROUTES, ...REFUSAL_ONLY_ROUTES, ...ACCOUNT_LIST_ROUTES]) {
           for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
             const res = await orphans[role].get(`${url}${query}`);
             expect(res.status, `${url}${query}`).toBe(403);
@@ -390,7 +478,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
       it(`${role}: can write to no practice`, async () => {
         const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
-        for (const [method, url, body] of WRITE_ROUTES) {
+        for (const [method, url, body] of [...WRITE_ROUTES, ...ACCOUNT_WRITE_ROUTES]) {
           for (const query of ['', '?practiceId=1']) {
             const res = await (orphans[role] as any)[method](`${url}${query}`).send({ ...body, practiceId: 1 });
             expect(res.status, `${method} ${url}${query}`).toBe(403);
@@ -432,7 +520,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
   describe('a platform admin account that belongs to no practice', () => {
     it("is refused on every practice-scoped route and sees no practice's rows", async () => {
-      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES];
+      const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES, ...ACCOUNT_LIST_ROUTES];
       for (const url of scoped) {
         for (const query of ['', '?practiceId=1', `?practiceId=${PRACTICE_A}`]) {
           const res = await asPlatformOrphan.get(`${url}${query}`);
@@ -445,7 +533,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
 
     it('can write to no practice', async () => {
       const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };
-      for (const [method, url, body] of WRITE_ROUTES.filter(([, u]) => u !== '/api/baa')) {
+      for (const [method, url, body] of [...WRITE_ROUTES.filter(([, u]) => u !== '/api/baa'), ...ACCOUNT_WRITE_ROUTES]) {
         for (const query of ['', '?practiceId=1']) {
           const res = await (asPlatformOrphan as any)[method](`${url}${query}`).send({ ...body, practiceId: 1 });
           expect(res.status, `${method} ${url}${query}`).toBe(403);
@@ -505,7 +593,93 @@ run('route files on the shared practice helper, against real Postgres', () => {
         expect((await agent().get(`/api/onboarding/status?practiceId=${ONE}`)).body.step).toBe(STEP[own]);
         expect((await agent().get(`/api/billing-tasks/summary?practiceId=${ONE}`)).body.deniedClaims).toBe(DENIED[own]);
       });
+
+      it(`${who} naming practice 1 or another practice gets only their own staff, invites, conversations, credentialing, webhooks and incidents`, async () => {
+        const named = [ONE, own === PRACTICE_A ? PRACTICE_B : PRACTICE_A];
+        for (const url of ACCOUNT_LIST_ROUTES) {
+          for (const practiceId of named) {
+            const res = await agent().get(`${url}?practiceId=${practiceId}`);
+            expect(res.status, `${url}?practiceId=${practiceId}`).toBe(!isAdmin && ACCOUNT_ADMIN_ONLY_ROUTES.includes(url) ? 403 : 200);
+            expectOnlyOwn(res, own, `${url}?practiceId=${practiceId}`);
+          }
+        }
+        // And the rows that do come back are the caller's own.
+        for (const url of [
+          '/api/therapists', '/api/credentialing', '/api/credentialing/at-risk', '/api/credentialing/expiring', '/api/webhooks',
+          ...(isAdmin ? ACCOUNT_ADMIN_ONLY_ROUTES : []),
+        ]) {
+          expect((await agent().get(`${url}?practiceId=${ONE}`)).text, url).toContain(TAG[own]);
+        }
+      });
     }
+
+    it('the conversation list is the caller’s own, in their own practice', async () => {
+      for (const [agent, own] of [[asAdminA, PRACTICE_A], [asAdminB, PRACTICE_B]] as const) {
+        const res = await agent.get(`/api/messages/conversations?practiceId=${ONE}`);
+        expect(res.status).toBe(200);
+        expect(res.body.map((c: any) => c.practiceId)).toEqual([own]);
+        expect(res.text).toContain(TAG[own]);
+      }
+    });
+
+    it('account, messaging, credentialing, webhook and incident writes land in the caller’s own practice, and practice 1 and the named practice are untouched', async () => {
+      const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
+      const bBefore = await stateOf(PRACTICE_B);
+      const newPatient = (await q("INSERT INTO patients (practice_id, first_name, last_name) VALUES ($1, 'Fake', 'TAG-BBB message patient') RETURNING id", [PRACTICE_B]))[0].id as number;
+      let n = 0;
+      for (const agent of [asAdminB, asPlatform]) {
+        n++;
+        const staff = await agent.post(`/api/therapists?practiceId=${ONE}`).send({
+          email: `tag-bbb-second-staff-${n}@synthetic.test`, firstName: 'Syn', lastName: 'TAG-BBB second staff', practiceId: ONE, role: 'admin',
+        });
+        expect(staff.status).toBe(201);
+        expect((await q('SELECT practice_id, role FROM users WHERE id = $1', [staff.body.id]))[0]).toEqual({ practice_id: PRACTICE_B, role: 'therapist' });
+        const credential = await agent.post(`/api/credentialing?practiceId=${PRACTICE_A}`).send({
+          providerId: staffOf[PRACTICE_B], providerName: 'TAG-BBB second provider', payerName: 'Synthetic Payer', practiceId: PRACTICE_A,
+        });
+        expect(credential.status).toBe(201);
+        const webhook = await agent.post(`/api/webhooks?practiceId=${ONE}`).send({
+          url: 'https://hooks.synthetic.test/TAG-BBB-second', secret: 'synthetic-secret', events: ['claim.paid'], practiceId: ONE,
+        });
+        expect(webhook.status).toBe(201);
+        const incident = await agent.post(`/api/admin/breach-incidents?practiceId=${ONE}`).send({
+          practiceId: ONE, discoveredAt: '2026-01-02', description: 'TAG-BBB second incident', breachType: 'other',
+        });
+        expect(incident.status).toBe(201);
+        expect(incident.body.practiceId).toBe(PRACTICE_B);
+
+        // A conversation starts with the caller's own patient only; a patient of the named practice reads as not found.
+        const conversation = await agent.post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: newPatient, practiceId: PRACTICE_A });
+        expect(conversation.status).toBeLessThan(300);
+        expect(conversation.body.conversation.practiceId).toBe(PRACTICE_B);
+        expect((await agent.post(`/api/messages/conversations?practiceId=${PRACTICE_A}`).send({ patientId: PRACTICE_A, practiceId: PRACTICE_A })).status).toBe(404);
+        expect((await agent.post(`/api/messages/conversations?practiceId=${ONE}`).send({ patientId: ONE, practiceId: ONE })).status).toBe(404);
+
+        // Records of the named practice reached by id through these files read as not found.
+        expect((await agent.delete(`/api/webhooks/${webhookOf[PRACTICE_A]}?practiceId=${PRACTICE_A}`)).status).toBe(404);
+        expect((await agent.delete(`/api/webhooks/${webhookOf[ONE]}?practiceId=${ONE}`)).status).toBe(404);
+        expect((await agent.patch(`/api/users/${staffOf[PRACTICE_A]}/role?practiceId=${PRACTICE_A}`).send({ role: 'admin', practiceId: PRACTICE_A })).status).toBe(404);
+        expect((await agent.patch(`/api/users/${staffOf[ONE]}/role?practiceId=${ONE}`).send({ role: 'admin', practiceId: ONE })).status).toBe(404);
+      }
+      // A therapist is turned away by role where the route is for admins.
+      for (const [url, body] of [
+        ['/api/therapists', { email: 'tag-new-staff@synthetic.test', firstName: 'Syn', lastName: 'TAG-NEW staff' }],
+        ['/api/credentialing', { providerId: 'x', providerName: 'TAG-NEW provider', payerName: 'TAG-NEW payer' }],
+        ['/api/admin/breach-incidents', { discoveredAt: '2026-01-02', description: 'TAG-NEW incident', breachType: 'other' }],
+      ] as const) {
+        expect((await asTherapistB.post(`${url}?practiceId=${ONE}`).send({ ...body, practiceId: ONE })).status, url).toBe(403);
+      }
+
+      expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A) }).toEqual(before);
+      const b = await stateOf(PRACTICE_B);
+      expect(b.users.length - bBefore.users.length).toBe(2);
+      expect(b.credentials.map((c: any) => c.provider_name).filter((name: string) => name === 'TAG-BBB second provider')).toHaveLength(2);
+      expect(b.webhooks.map((w: any) => w.url).filter((url: string) => url === 'https://hooks.synthetic.test/TAG-BBB-second')).toHaveLength(2);
+      expect(b.incidents.length - bBefore.incidents.length).toBe(2);
+      // The second caller is handed the conversation the first one started.
+      expect(b.conversations.filter((c: any) => c.patient_id === newPatient)).toHaveLength(1);
+      expect(b.invites).toEqual(bBefore.invites);
+    });
 
     it('writes land in the caller’s own practice, and practice 1 and the named practice are untouched', async () => {
       const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A) };
@@ -664,7 +838,7 @@ run('route files on the shared practice helper, against real Postgres', () => {
       expect((await stepRow()).onboarding_completed).toBe(true);
 
       // The other routes in this batch answer for the demo practice too.
-      for (const url of LIST_ROUTES.filter((u) => u !== '/api/baa')) {
+      for (const url of [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...ACCOUNT_LIST_ROUTES]) {
         const res = await demo.get(`${url}?practiceId=${ONE}`);
         expect(res.status, url).toBe(200);
         for (const tag of Object.values(TAG)) expect(res.text, url).not.toContain(tag);

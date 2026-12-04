@@ -244,10 +244,14 @@ describe('incident record routes: practice scope', () => {
 
     it('an admin who belongs to no practice can neither list nor create', async () => {
       asNoPractice();
-      expect((await request(app).get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`)).status).toBe(400);
-      expect((await request(app).post('/api/admin/breach-incidents').send({
+      const listed = await request(app).get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`);
+      const created = await request(app).post('/api/admin/breach-incidents').send({
         practiceId: PRACTICE_A, discoveredAt: '2026-01-02', description: 'synthetic', breachType: 'other',
-      })).status).toBe(400);
+      });
+      for (const res of [listed, created]) {
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('NO_PRACTICE');
+      }
       expect((await request(app).get('/api/compliance/breach-incidents')).status).toBe(400);
       expect((await request(app).get('/api/breach-management/incidents')).status).toBe(400);
       expectNothingBeyondLookup();
@@ -291,22 +295,24 @@ describe('incident record routes: practice scope', () => {
       expect((await request(app).put(`/api/compliance/breach-incidents/${INCIDENT_A}`).send({ status: 'investigating' })).status).toBe(200);
     });
 
-    it('may name a practice to list or create in, and otherwise acts in their own', async () => {
+    it('lists and creates in their own practice, whatever practice the request names', async () => {
       asPlatform();
-      const named = await request(app).get(`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`);
-      expect(named.status).toBe(200);
-      expect(named.body.map((i: any) => i.id)).toEqual([INCIDENT_A]);
-      const own = await request(app).get('/api/admin/breach-incidents');
-      expect(own.body.map((i: any) => i.id)).toEqual([INCIDENT_B]);
+      for (const query of ['', `?practiceId=${PRACTICE_A}`]) {
+        const listed = await request(app).get(`/api/admin/breach-incidents${query}`);
+        expect(listed.status, query).toBe(200);
+        expect(listed.body.map((i: any) => i.id), query).toEqual([INCIDENT_B]);
+      }
+      expect(mockStorage.getBreachIncidentsByPractice).not.toHaveBeenCalledWith(PRACTICE_A);
 
-      const created = await request(app).post('/api/admin/breach-incidents').send({
-        practiceId: PRACTICE_A, discoveredAt: '2026-01-02', description: 'synthetic', breachType: 'other',
-      });
-      expect(created.status).toBe(201);
-      expect(mockStorage.createBreachIncident.mock.calls[0][0]).toMatchObject({ practiceId: PRACTICE_A, createdBy: 'platform' });
-      mockStorage.createBreachIncident.mockClear();
-      await request(app).post('/api/admin/breach-incidents').send({ discoveredAt: '2026-01-02', description: 'synthetic', breachType: 'other' });
-      expect(mockStorage.createBreachIncident.mock.calls[0][0]).toMatchObject({ practiceId: PRACTICE_B });
+      for (const [url, body] of [
+        [`/api/admin/breach-incidents?practiceId=${PRACTICE_A}`, { practiceId: PRACTICE_A }],
+        ['/api/admin/breach-incidents', {}],
+      ] as const) {
+        mockStorage.createBreachIncident.mockClear();
+        const created = await request(app).post(url).send({ ...body, discoveredAt: '2026-01-02', description: 'synthetic', breachType: 'other' });
+        expect(created.status, url).toBe(201);
+        expect(mockStorage.createBreachIncident.mock.calls[0][0], url).toMatchObject({ practiceId: PRACTICE_B, createdBy: 'platform' });
+      }
     });
 
     it('a malformed practice id falls back to their own practice', async () => {
