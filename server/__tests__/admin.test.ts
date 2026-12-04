@@ -2,9 +2,12 @@
  * Tests for server/routes/admin.ts
  *
  * Covers:
- *  - POST /api/admin/cache/clear  — requires admin role
- *  - GET  /api/admin/cache/stats  — requires admin role
- *  - GET  /api/admin/payer-integrations  — requires admin or billing role
+ *  - POST /api/admin/cache/clear  — platform admin only
+ *  - GET  /api/admin/cache/stats  — platform admin only
+ *  - POST /api/admin/hard-delete-expired — platform admin only
+ *  - GET  /api/admin/payer-integrations  — requires admin or billing role;
+ *    the caller's own practice, without the stored secret
+ *  - POST /api/admin/payer-integrations/:name/health-check — the caller's own practice
  *  - POST /api/admin/payer-credentials  — requires admin or billing role
  */
 
@@ -56,12 +59,15 @@ vi.mock('../payer-integrations/adapters/payers/StediAdapter', () => ({
 // replitAuth mock — role is controlled per-test via the variable below
 // ---------------------------------------------------------------------------
 let currentUserRole = 'admin';
+let currentPracticeId = 1;
+let currentIsPlatformAdmin = false;
 
 vi.mock('../replitAuth', () => ({
   isAuthenticated: (req: any, _res: any, next: any) => {
     req.user = { claims: { sub: 'test-admin-1' } };
-    req.userPracticeId = 1;
+    req.userPracticeId = currentPracticeId;
     req.userRole = currentUserRole;
+    req.isPlatformAdmin = currentIsPlatformAdmin;
     next();
   },
   setupAuth: vi.fn(),
@@ -78,6 +84,7 @@ vi.mock('../services/logger', () => ({
 // Import router under test
 // ---------------------------------------------------------------------------
 import adminRouter from '../routes/admin';
+import { triggerHardDeletionNow } from '../scheduler';
 
 function buildApp(): Express {
   const app = express();
@@ -96,6 +103,8 @@ describe('Admin Routes (/api/admin)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     currentUserRole = 'admin';
+    currentPracticeId = 1;
+    currentIsPlatformAdmin = false;
     app = buildApp();
   });
 
@@ -104,7 +113,8 @@ describe('Admin Routes (/api/admin)', () => {
   // =========================================================================
 
   describe('POST /api/admin/cache/clear', () => {
-    it('should clear the cache and return stats for an admin user', async () => {
+    it('should clear the cache and return stats for a platform admin', async () => {
+      currentIsPlatformAdmin = true;
       mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
 
       const res = await request(app)
@@ -142,6 +152,7 @@ describe('Admin Routes (/api/admin)', () => {
     });
 
     it('should return 500 when cache.clear throws', async () => {
+      currentIsPlatformAdmin = true;
       mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
       mockCache.clear.mockRejectedValueOnce(new Error('Redis unavailable'));
 
@@ -154,7 +165,8 @@ describe('Admin Routes (/api/admin)', () => {
   });
 
   describe('GET /api/admin/cache/stats', () => {
-    it('should return cache stats for an admin user', async () => {
+    it('should return cache stats for a platform admin', async () => {
+      currentIsPlatformAdmin = true;
       mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
 
       const res = await request(app)
@@ -179,6 +191,7 @@ describe('Admin Routes (/api/admin)', () => {
     });
 
     it('should return 500 when getStats throws', async () => {
+      currentIsPlatformAdmin = true;
       mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
       mockCache.getStats.mockImplementationOnce(() => { throw new Error('Stats error'); });
 
@@ -187,6 +200,50 @@ describe('Admin Routes (/api/admin)', () => {
         .expect(500);
 
       expect(res.body.message).toBe('Failed to fetch cache stats');
+    });
+  });
+
+  // =========================================================================
+  // Platform-wide operations
+  // =========================================================================
+
+  describe('platform-wide operations are for the platform admin only', () => {
+    it('a practice admin is refused on the cache routes and the retention purge', async () => {
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
+
+      for (const [method, url] of [
+        ['post', '/api/admin/cache/clear'],
+        ['get', '/api/admin/cache/stats'],
+        ['post', '/api/admin/hard-delete-expired'],
+      ] as const) {
+        const res = await (request(app) as any)[method](url);
+        expect(res.status, url).toBe(403);
+        expect(res.body.message, url).toMatch(/Platform administrator access required/i);
+      }
+      expect(mockCache.clear).not.toHaveBeenCalled();
+      expect(mockCache.getStats).not.toHaveBeenCalled();
+      expect(triggerHardDeletionNow).not.toHaveBeenCalled();
+      expect(mockStorage.createAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('a platform admin runs the retention purge', async () => {
+      currentIsPlatformAdmin = true;
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
+
+      const res = await request(app).post('/api/admin/hard-delete-expired').expect(200);
+
+      expect(res.body.deletedCount).toBe(0);
+      expect(triggerHardDeletionNow).toHaveBeenCalledOnce();
+      expect(mockStorage.createAuditLog).toHaveBeenCalledOnce();
+    });
+
+    it('a platform admin without the admin role is still refused', async () => {
+      currentIsPlatformAdmin = true;
+      currentUserRole = 'billing';
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'billing' });
+
+      await request(app).post('/api/admin/hard-delete-expired').expect(403);
+      expect(triggerHardDeletionNow).not.toHaveBeenCalled();
     });
   });
 
@@ -207,6 +264,38 @@ describe('Admin Routes (/api/admin)', () => {
 
       expect(res.body).toHaveLength(1);
       expect(res.body[0].payerName).toBe('stedi');
+    });
+
+    it.each(['admin', 'billing'])("lists only the caller's own practice for %s, whatever practice the request names", async (role) => {
+      currentUserRole = role;
+      currentPracticeId = 7;
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role });
+      mockStorage.getAllPayerCredentialsList.mockResolvedValue([]);
+
+      for (const query of ['', '?practiceId=1', '?practiceId=4']) {
+        await request(app).get(`/api/admin/payer-integrations${query}`).expect(200);
+      }
+
+      expect(mockStorage.getAllPayerCredentialsList).toHaveBeenCalledTimes(3);
+      for (const call of mockStorage.getAllPayerCredentialsList.mock.calls) expect(call).toEqual([7]);
+    });
+
+    it('never returns the stored secret', async () => {
+      currentPracticeId = 7;
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
+      mockStorage.getAllPayerCredentialsList.mockResolvedValue([
+        {
+          id: 3, practiceId: 7, payerIntegrationId: 2, credentialType: 'api_key', isActive: true, lastError: null,
+          encryptedCredentials: 'ciphertext', credentialsIv: 'iv', credentialsTag: 'tag',
+        },
+      ]);
+
+      const res = await request(app).get('/api/admin/payer-integrations').expect(200);
+
+      expect(res.body).toEqual([
+        { id: 3, practiceId: 7, payerIntegrationId: 2, credentialType: 'api_key', isActive: true, lastError: null },
+      ]);
+      expect(JSON.stringify(res.body)).not.toMatch(/ciphertext|credentialsIv|credentialsTag|encryptedCredentials/);
     });
 
     it('should return payer integrations list for billing role', async () => {
@@ -232,6 +321,39 @@ describe('Admin Routes (/api/admin)', () => {
         .expect(403);
 
       expect(res.body.message).toMatch(/Admin or billing role required/i);
+    });
+  });
+
+  describe('POST /api/admin/payer-integrations/:name/health-check', () => {
+    it("looks up the caller's own practice, whatever practice the request names", async () => {
+      currentPracticeId = 7;
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
+      mockStorage.getPayerCredentials.mockResolvedValue(undefined);
+
+      for (const query of ['', '?practiceId=1']) {
+        await request(app).post(`/api/admin/payer-integrations/stedi/health-check${query}`).send({ practiceId: 1 }).expect(404);
+      }
+
+      expect(mockStorage.getPayerCredentials).toHaveBeenCalledTimes(2);
+      for (const call of mockStorage.getPayerCredentials.mock.calls) expect(call).toEqual([7, 'stedi']);
+      expect(mockStorage.updatePayerHealthStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('an account that belongs to no practice', () => {
+    it('is refused on the payer list and the health check, and nothing is looked up', async () => {
+      currentPracticeId = undefined as any;
+      mockStorage.getUser.mockResolvedValue({ id: 'test-admin-1', role: 'admin' });
+
+      for (const res of [
+        await request(app).get('/api/admin/payer-integrations?practiceId=1'),
+        await request(app).post('/api/admin/payer-integrations/stedi/health-check?practiceId=1').send({ practiceId: 1 }),
+      ]) {
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('NO_PRACTICE');
+      }
+      expect(mockStorage.getAllPayerCredentialsList).not.toHaveBeenCalled();
+      expect(mockStorage.getPayerCredentials).not.toHaveBeenCalled();
     });
   });
 
