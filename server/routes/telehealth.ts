@@ -23,6 +23,8 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { telehealthJoinLimiter } from '../middleware/rate-limiter';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
 
@@ -171,18 +173,25 @@ router.get('/telehealth/sessions/:id', isAuthenticated, async (req: any, res) =>
 // Create a telehealth session for an appointment
 router.post('/telehealth/sessions', isAuthenticated, async (req: any, res) => {
   try {
-    const { appointmentId } = req.body;
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+
+    // The appointment must be the caller's practice's before anything is read
+    // or created for it. Another practice's appointment reads exactly like
+    // one that does not exist.
+    const appointmentId = parseRefId(req.body?.appointmentId);
+    const appointment = appointmentId === null ? undefined : await storage.getAppointment(appointmentId);
+    if (!appointment || appointmentId === null || appointment.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Appointment not found' });
+    }
 
     // Check if session already exists for this appointment
     const existing = await storage.getTelehealthSessionByAppointment(appointmentId);
     if (existing) {
+      if (existing.practiceId !== practiceId) {
+        return res.status(404).json({ message: 'Appointment not found' });
+      }
       return res.json(existing);
-    }
-
-    // Get the appointment
-    const appointment = await storage.getAppointment(appointmentId);
-    if (!appointment) {
-      return res.status(404).json({ message: 'Appointment not found' });
     }
 
     // Generate room name and access code

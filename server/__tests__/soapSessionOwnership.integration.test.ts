@@ -212,6 +212,10 @@ run('SOAP save routes in registration order: practice ownership against real Pos
     passport.deserializeUser((user: any, cb) => cb(null, user));
     app.use('/api/auth', localAuthRoutes);
     for (const mount of registrationOrder()) app.use(mount.prefix, routers[mount.name]);
+    // The scheduling routers, for the by-id cases at the end of this file.
+    // Neither declares a path the routers above answer.
+    app.use('/api', (await import('../routes/booking')).default);
+    app.use('/api', (await import('../routes/telehealth')).default);
 
     const login = async (email: string) => {
       const agent = request.agent(app);
@@ -516,6 +520,193 @@ run('SOAP save routes in registration order: practice ownership against real Pos
       expect(withParam.status).toBe(200);
       expect(await q('SELECT practice_id, patient_id FROM claims WHERE session_id = $1', [theirs])).toEqual([
         { practice_id: PRACTICE_A, patient_id: PATIENT_A },
+      ]);
+    });
+  });
+
+  // ==================== scheduling records addressed by id ====================
+
+  describe('scheduling records addressed by id', () => {
+    const SCHEDULING_TABLES = [
+      'appointment_types', 'therapist_availability', 'therapist_time_off', 'online_bookings',
+      'appointments', 'telehealth_sessions', 'claims', 'claim_line_items',
+    ];
+    const LINES = [{ cptCodeId: CPT_CODE_ID, units: 1 }];
+    let typeA: number, typeB: number;
+    let apptWithSessionA: number, apptPlainA: number, apptB: number;
+    let sessionOwnA: number; // practice A, PATIENT_A
+
+    async function schedulingSnapshot() {
+      const out: Record<string, any[]> = {};
+      for (const t of SCHEDULING_TABLES) out[t] = await q(`SELECT * FROM ${t} ORDER BY id`);
+      return out;
+    }
+    const one = async (sql: string, params: any[]) => (await q(sql, params))[0].id as number;
+    const newType = (practiceId: number) =>
+      one('INSERT INTO appointment_types (practice_id, name, duration) VALUES ($1,$2,45) RETURNING id', [practiceId, 'Synthetic type']);
+    const newAvailability = (practiceId: number, therapist: string, day: number) =>
+      one("INSERT INTO therapist_availability (practice_id, therapist_id, day_of_week, start_time, end_time) VALUES ($1,$2,$3,'09:00','17:00') RETURNING id", [practiceId, therapist, day]);
+    const newTimeOff = (practiceId: number, therapist: string) =>
+      one("INSERT INTO therapist_time_off (practice_id, therapist_id, start_date, end_date) VALUES ($1,$2,'2027-01-04','2027-01-05') RETURNING id", [practiceId, therapist]);
+    const newBooking = (practiceId: number, typeId: number, therapist: string) =>
+      one(
+        "INSERT INTO online_bookings (practice_id, appointment_type_id, therapist_id, guest_first_name, guest_last_name, guest_email, requested_date, requested_time, notes) VALUES ($1,$2,$3,'Fake','Guest','guest@synthetic.test','2027-01-06','10:00','synthetic note') RETURNING id",
+        [practiceId, typeId, therapist],
+      );
+    const newAppointment = (practiceId: number, patientId: number, therapist: string) =>
+      one(
+        "INSERT INTO appointments (practice_id, patient_id, therapist_id, title, start_time, end_time) VALUES ($1,$2,$3,'Synthetic','2027-01-07T15:00:00Z','2027-01-07T16:00:00Z') RETURNING id",
+        [practiceId, patientId, therapist],
+      );
+
+    beforeAll(async () => {
+      typeA = await newType(PRACTICE_A);
+      typeB = await newType(PRACTICE_B);
+      apptWithSessionA = await newAppointment(PRACTICE_A, PATIENT_A, userA);
+      apptPlainA = await newAppointment(PRACTICE_A, PATIENT_A, userA);
+      apptB = await newAppointment(PRACTICE_B, PATIENT_B, userB);
+      await storage.createTelehealthSession({
+        practiceId: PRACTICE_A, appointmentId: apptWithSessionA, patientId: PATIENT_A, therapistId: userA,
+        roomName: 'synthetic-room-a', roomUrl: '/telehealth/room/synthetic-room-a',
+        hostUrl: '/telehealth/room/synthetic-room-a?host=true', patientAccessCode: 'SYNTH-A',
+        scheduledStart: new Date('2027-01-07T15:00:00Z'), scheduledEnd: new Date('2027-01-07T16:00:00Z'),
+        status: 'scheduled', waitingRoomEnabled: true,
+      });
+      sessionOwnA = await newSession(PRACTICE_A, PATIENT_A, userA);
+    });
+
+    it("another practice's appointment type, availability, time off or booking is refused exactly as a nonexistent id, and nothing changes", async () => {
+      const availA = await newAvailability(PRACTICE_A, userA, 1);
+      const timeOffA = await newTimeOff(PRACTICE_A, userA);
+      const bookingA = await newBooking(PRACTICE_A, typeA, userA);
+      const before = await schedulingSnapshot();
+
+      const attempts = (agent: request.SuperAgentTest, suffix: string) => [
+        { label: 'type patch', theirs: () => agent.patch(`/api/booking/appointment-types/${typeA}${suffix}`).send({ name: 'taken', practiceId: PRACTICE_B }), missing: () => agent.patch(`/api/booking/appointment-types/${MISSING}`).send({ name: 'taken' }) },
+        { label: 'type delete', theirs: () => agent.delete(`/api/booking/appointment-types/${typeA}${suffix}`), missing: () => agent.delete(`/api/booking/appointment-types/${MISSING}`) },
+        { label: 'availability delete', theirs: () => agent.delete(`/api/booking/availability/${availA}${suffix}`), missing: () => agent.delete(`/api/booking/availability/${MISSING}`) },
+        { label: 'time off delete', theirs: () => agent.delete(`/api/booking/time-off/${timeOffA}${suffix}`), missing: () => agent.delete(`/api/booking/time-off/${MISSING}`) },
+        { label: 'booking confirm', theirs: () => agent.post(`/api/booking/bookings/${bookingA}/confirm${suffix}`).send({}), missing: () => agent.post(`/api/booking/bookings/${MISSING}/confirm`).send({}) },
+        { label: 'booking cancel', theirs: () => agent.post(`/api/booking/bookings/${bookingA}/cancel${suffix}`).send({ reason: 'x' }), missing: () => agent.post(`/api/booking/bookings/${MISSING}/cancel`).send({ reason: 'x' }) },
+      ];
+      for (const [who, agent] of [['admin of B', asB], ['platform admin', asPlatform]] as const) {
+        for (const suffix of ['', `?practiceId=${PRACTICE_A}`]) {
+          for (const attempt of attempts(agent, suffix)) {
+            const theirs = await attempt.theirs();
+            const missing = await attempt.missing();
+            expect(theirs.status, `${who} ${attempt.label} ${suffix}`).toBe(404);
+            expect(theirs.body, `${who} ${attempt.label} ${suffix}`).toEqual(missing.body);
+            expect(Object.keys(theirs.body)).toEqual(['message']);
+          }
+        }
+      }
+      expect(await schedulingSnapshot()).toEqual(before);
+    });
+
+    it('the owning practice keeps these routes, and what they write stays in that practice', async () => {
+      const availA = await newAvailability(PRACTICE_A, userA, 2);
+      const timeOffA = await newTimeOff(PRACTICE_A, userA);
+      const toConfirm = await newBooking(PRACTICE_A, typeA, userA);
+      const toCancel = await newBooking(PRACTICE_A, typeA, userA);
+
+      expect((await asA.delete(`/api/booking/availability/${availA}`)).status).toBe(200);
+      expect(await q('SELECT id FROM therapist_availability WHERE id = $1', [availA])).toEqual([]);
+      expect((await asA.delete(`/api/booking/time-off/${timeOffA}`)).status).toBe(200);
+      expect(await q('SELECT id FROM therapist_time_off WHERE id = $1', [timeOffA])).toEqual([]);
+
+      const confirmed = await asA.post(`/api/booking/bookings/${toConfirm}/confirm`).send({});
+      expect(confirmed.status).toBe(200);
+      expect(await q('SELECT practice_id, status FROM online_bookings WHERE id = $1', [toConfirm])).toEqual([
+        { practice_id: PRACTICE_A, status: 'confirmed' },
+      ]);
+      expect(await q('SELECT practice_id FROM appointments WHERE id = $1', [confirmed.body.appointment.id])).toEqual([
+        { practice_id: PRACTICE_A },
+      ]);
+
+      const cancelled = await asA.post(`/api/booking/bookings/${toCancel}/cancel`).send({ reason: 'synthetic' });
+      expect(cancelled.status).toBe(200);
+      expect(await q('SELECT status, cancellation_reason FROM online_bookings WHERE id = $1', [toCancel])).toEqual([
+        { status: 'cancelled', cancellation_reason: 'synthetic' },
+      ]);
+
+      // An admin changes and deletes a type of their own practice; the body
+      // cannot move it to another practice.
+      const patched = await asB.patch(`/api/booking/appointment-types/${typeB}`).send({ name: 'Renamed', practiceId: PRACTICE_A });
+      expect(patched.status).toBe(200);
+      expect(await q('SELECT practice_id, name FROM appointment_types WHERE id = $1', [typeB])).toEqual([
+        { practice_id: PRACTICE_B, name: 'Renamed' },
+      ]);
+      const spare = await newType(PRACTICE_B);
+      expect((await asB.delete(`/api/booking/appointment-types/${spare}`)).status).toBe(200);
+      expect(await q('SELECT id FROM appointment_types WHERE id = $1', [spare])).toEqual([]);
+    });
+
+    it("a telehealth session is created or returned only for an appointment of the caller's own practice", async () => {
+      const before = await schedulingSnapshot();
+      const missing = await asB.post('/api/telehealth/sessions').send({ appointmentId: MISSING });
+      expect(missing.status).toBe(404);
+      for (const [who, agent] of [['admin of B', asB], ['platform admin', asPlatform]] as const) {
+        for (const suffix of ['', `?practiceId=${PRACTICE_A}`]) {
+          for (const appointmentId of [apptWithSessionA, apptPlainA]) {
+            const res = await agent.post(`/api/telehealth/sessions${suffix}`).send({ appointmentId, practiceId: PRACTICE_A });
+            expect(res.status, `${who} ${suffix} ${appointmentId}`).toBe(404);
+            expect(res.body).toEqual(missing.body);
+            expect(JSON.stringify(res.body)).not.toContain('SYNTH-A');
+          }
+        }
+      }
+      expect(await schedulingSnapshot()).toEqual(before);
+
+      // The owning practice gets its existing session back, and a new one for
+      // an appointment that has none; another practice does the same for its own.
+      const existing = await asA.post('/api/telehealth/sessions').send({ appointmentId: apptWithSessionA });
+      expect(existing.status).toBe(200);
+      expect(existing.body.patientAccessCode).toBe('SYNTH-A');
+      const created = await asA.post('/api/telehealth/sessions').send({ appointmentId: apptPlainA });
+      expect(created.status).toBe(201);
+      expect(await q('SELECT practice_id, patient_id FROM telehealth_sessions WHERE appointment_id = $1', [apptPlainA])).toEqual([
+        { practice_id: PRACTICE_A, patient_id: PATIENT_A },
+      ]);
+      const own = await asB.post('/api/telehealth/sessions').send({ appointmentId: apptB });
+      expect(own.status).toBe(201);
+      expect(await q('SELECT practice_id FROM telehealth_sessions WHERE appointment_id = $1', [apptB])).toEqual([
+        { practice_id: PRACTICE_B },
+      ]);
+    });
+
+    it("a superbill is created only for a patient, and a session, of the caller's own practice", async () => {
+      const before = await schedulingSnapshot();
+      const missing = await asB.post('/api/superbills').send({ patientId: MISSING, lineItems: LINES });
+      expect(missing.status).toBe(404);
+      expect(missing.body).toEqual({ message: 'Patient not found' });
+      for (const [who, agent] of [['admin of B', asB], ['platform admin', asPlatform]] as const) {
+        for (const suffix of ['', `?practiceId=${PRACTICE_A}`]) {
+          const theirs = await agent.post(`/api/superbills${suffix}`).send({ patientId: PATIENT_A, practiceId: PRACTICE_A, lineItems: LINES });
+          expect(theirs.status, `${who} ${suffix}`).toBe(404);
+          expect(theirs.body).toEqual(missing.body);
+
+          // An own patient does not carry another practice's session onto a claim.
+          const session = await agent.post(`/api/superbills${suffix}`).send({ patientId: PATIENT_B, sessionId: sessionOwnA, lineItems: LINES });
+          expect(session.status, `${who} ${suffix} session`).toBe(404);
+          expect(session.body).toEqual({ message: 'Session not found' });
+        }
+      }
+      // Nor a session filed under the caller's practice for another practice's patient,
+      // nor another patient's session inside the caller's own practice.
+      for (const body of [
+        { patientId: PATIENT_A, sessionId: sessionMixed, lineItems: LINES },
+        { patientId: PATIENT_A2, sessionId: sessionOwnA, lineItems: LINES },
+        { patientId: PATIENT_B, sessionId: sessionMixed, lineItems: LINES },
+      ]) {
+        const res = await asA.post('/api/superbills').send(body);
+        expect(res.status, JSON.stringify(body)).toBe(404);
+      }
+      expect(await schedulingSnapshot()).toEqual(before);
+
+      const ok = await asB.post(`/api/superbills?practiceId=${PRACTICE_A}`).send({ patientId: PATIENT_B, sessionId: sessionB, practiceId: PRACTICE_A, lineItems: LINES });
+      expect(ok.status).toBe(200);
+      expect(await q('SELECT practice_id, patient_id, session_id, total_amount FROM claims WHERE id = $1', [ok.body.claim.id])).toEqual([
+        { practice_id: PRACTICE_B, patient_id: PATIENT_B, session_id: sessionB, total_amount: '100.00' },
       ]);
     });
   });

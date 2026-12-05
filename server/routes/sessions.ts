@@ -19,7 +19,8 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
-import { parseRefId } from '../utils/clinicalOwnership';
+import { parseRefId, sessionBelongsTo } from '../utils/clinicalOwnership';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -456,12 +457,28 @@ router.get('/sessions/unbilled', isAuthenticated, async (req: any, res) => {
 
 router.post('/superbills', isAuthenticated, async (req: any, res) => {
   try {
-    const { patientId, insuranceId, dateOfService, lineItems, sessionId } = req.body;
-    const practiceId = getAuthorizedPracticeId(req);
+    const { insuranceId, dateOfService, lineItems, sessionId: rawSessionId } = req.body ?? {};
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
-    if (!patientId || !lineItems || !Array.isArray(lineItems) || lineItems.length === 0) {
+    if (!req.body?.patientId || !lineItems || !Array.isArray(lineItems) || lineItems.length === 0) {
       return res.status(400).json({ message: 'Patient ID and at least one line item are required' });
     }
+
+    // The patient must be a patient of the caller's practice, and a session,
+    // when one is named, must be that patient's session in that practice,
+    // before anything is priced or written. Anything else reads exactly like
+    // an id that does not exist.
+    const patientId = parseRefId(req.body.patientId);
+    const patient = patientId === null ? undefined : await storage.getPatient(patientId);
+    if (!patient || patientId === null || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+    const hasSession = !!rawSessionId;
+    if (hasSession && !(await sessionBelongsTo(rawSessionId, practiceId, patientId))) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
+    const sessionId = hasSession ? parseRefId(rawSessionId) : null;
 
     const cptCodes = await storage.getCptCodes();
     const icd10Codes = await storage.getIcd10Codes();
@@ -507,7 +524,7 @@ router.post('/superbills', isAuthenticated, async (req: any, res) => {
 
     const claimNumber = generateSecureClaimNumber("SB");
     const claim = await storage.createClaim({
-      practiceId, patientId, sessionId: sessionId || null,
+      practiceId, patientId, sessionId,
       insuranceId: insuranceId || null, claimNumber,
       totalAmount: totalAmount.toFixed(2), status: 'draft',
     });
