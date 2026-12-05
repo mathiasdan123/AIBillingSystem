@@ -130,6 +130,11 @@ export async function bulkUpdateClaimStatus(
         continue;
       }
 
+      if (claim.status === 'voided') {
+        results.push({ claimId, success: false, error: 'Claim is voided and cannot be changed' });
+        continue;
+      }
+
       const updateData: Record<string, any> = { status };
       if (status === 'submitted') {
         updateData.submittedAt = new Date();

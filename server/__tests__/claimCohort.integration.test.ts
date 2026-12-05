@@ -37,6 +37,7 @@ run('claim rate cohort against real Postgres', () => {
   let testDb: ReturnType<typeof drizzle>;
   let getDashboardStats: (practiceId: number) => Promise<any>;
   let getClaimsStatusSummary: (practiceId: number) => Promise<any>;
+  let getCollectionRate: (practiceId: number) => Promise<any>;
   let getClaimCountsByDateRange: (db: any, practiceId: number, start: Date, end: Date) => Promise<any>;
 
   const PRACTICE = 1;
@@ -63,6 +64,10 @@ run('claim rate cohort against real Postgres', () => {
     // ---- not in the cohort ---------------------------------------------
     plainDraft: ['draft', null, null, false, PRACTICE],
     held: ['held', null, null, false, PRACTICE],
+    // Sent, then closed on purpose with a reason (for example a duplicate sent
+    // in error). The send timestamps are still there; the status takes it out.
+    voidedAfterSend: ['voided', SENT, SENT, false, PRACTICE],
+    voidedNoTimestamps: ['voided', null, null, false, PRACTICE],
     // ---- excluded rows ---------------------------------------------------
     demoPaid: ['paid', SENT, SENT, true, PRACTICE],
     demoDenied: ['denied', SENT, SENT, true, PRACTICE],
@@ -94,8 +99,11 @@ run('claim rate cohort against real Postgres', () => {
         paid_at timestamp,
         clearinghouse_submitted_at timestamp,
         denial_prediction jsonb,
+        insurance_id integer,
         created_at timestamp DEFAULT now()
       )`);
+    // The collection rate groups by payer name.
+    await admin.query(`CREATE TABLE ${SCHEMA}.insurances (id serial PRIMARY KEY, name varchar)`);
     for (const [status, submittedAt, chAt, isDemo, practice] of Object.values(rows)) {
       await admin.query(
         `INSERT INTO ${SCHEMA}.claims (practice_id, is_demo, status, submitted_at, clearinghouse_submitted_at, paid_amount, paid_at)
@@ -104,7 +112,7 @@ run('claim rate cohort against real Postgres', () => {
       );
     }
     testDb = drizzle(new Pool({ connectionString: DB_URL, options: `-c search_path=${SCHEMA}` }));
-    ({ getDashboardStats } = await import('../storage/analytics'));
+    ({ getDashboardStats, getCollectionRate } = await import('../storage/analytics'));
     ({ getClaimsStatusSummary } = await import('../storage/claims'));
     ({ getClaimCountsByDateRange } = await import('../services/insightsReportService'));
   }, 60_000);
@@ -147,8 +155,9 @@ run('claim rate cohort against real Postgres', () => {
     const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     const end = new Date(Date.now() + 60 * 60 * 1000);
     const counts = await getClaimCountsByDateRange(testDb, PRACTICE, start, end);
-    // 11 non-demo claims for the practice (9 in the cohort + plain draft + held).
-    expect(counts.total).toBe(11);
+    // 13 non-demo claims for the practice (9 in the cohort + plain draft + held
+    // + 2 voided). This is a count of rows, not of the cohort.
+    expect(counts.total).toBe(13);
   });
 
   it('a claim reopened for correction stays in the base but is not counted as denied', async () => {
@@ -156,6 +165,27 @@ run('claim rate cohort against real Postgres', () => {
     // 1 denied of 9, not 1 of 7: the two reopened claims did not drop out of the base.
     expect(stats.denialRate).toBeCloseTo((1 / 9) * 100, 6);
     expect(stats.denialRate).not.toBeCloseTo((1 / 7) * 100, 2);
+  });
+
+  it('a voided claim is outside every rate and billed total, and is counted on its own', async () => {
+    const stats = await getDashboardStats(PRACTICE);
+    expect(stats.transmittedClaims).toBe(EXPECTED.transmitted);
+
+    const summary = await getClaimsStatusSummary(PRACTICE);
+    expect(summary.voided).toBe(2);
+    expect(summary.transmitted).toBe(EXPECTED.transmitted);
+    // 14 rows for the practice are not voided (11 + 3 demo-tagged), 100.00 each.
+    expect(summary.totalAmount).toBe(1400);
+
+    const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const end = new Date(Date.now() + 60 * 60 * 1000);
+    const counts = await getClaimCountsByDateRange(testDb, PRACTICE, start, end);
+    expect(counts.transmitted).toBe(EXPECTED.transmitted);
+
+    // Billed: the 11 non-demo, non-voided rows. Collected: the 2 paid rows.
+    const rate = await getCollectionRate(PRACTICE);
+    expect(rate.totalBilled).toBe(1100);
+    expect(rate.totalCollected).toBe(200);
   });
 
   it('a rejected claim lowers the paid rate but is not counted as a denial', async () => {

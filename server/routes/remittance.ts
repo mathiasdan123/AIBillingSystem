@@ -417,6 +417,9 @@ function describeDenialOutcome(
   if (denial.skippedReason === 'claim_reopened') {
     return { message: `${lead} The payer denied the earlier submission (${denial.denialReason}); claim ${claimLabel} stays a draft while you correct it.`, partial: false, denialBlock };
   }
+  if (denial.skippedReason === 'claim_voided') {
+    return { message: `${lead} The payer denied this line (${denial.denialReason}); claim ${claimLabel} is voided, so its status is unchanged and no appeal was drafted.`, partial: false, denialBlock };
+  }
   if (!denial.pipeline.ran && denial.claimStatus === 'appeal') {
     return {
       message: `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); the claim is already under appeal, so the appeal draft and follow-up steps did not run.`,

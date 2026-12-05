@@ -17,6 +17,12 @@
  * too: they were transmitted, and leaving them out would flatter the rates.
  * Claims that never left draft or hold are not in it.
  *
+ * VOIDED claims are not in it either. A claim is voided (with a recorded
+ * reason) when it was sent but should never have counted as a filing, such as
+ * a duplicate sent in error. It is taken out of both the numerator and the
+ * denominator and reported as its own count, so voiding is visible instead of
+ * quietly moving a rate.
+ *
  * RATES are CURRENT-STATUS SNAPSHOTS of that cohort, not outcome histories:
  *   - paid rate   = cohort claims whose status is now "paid"      / cohort
  *   - denial rate = cohort claims whose status is now "denied"    / cohort
@@ -43,7 +49,7 @@ export const notDemoClaim = () => eq(claims.isDemo, false);
 
 /** True for claims in the transmitted cohort (see the module comment). */
 export const transmittedClaim = () =>
-  sql`(${claims.status} IN (${sql.join(TRANSMITTED_CLAIM_STATUSES.map((s) => sql`${s}`), sql`, `)}) OR ${claims.submittedAt} IS NOT NULL OR ${claims.clearinghouseSubmittedAt} IS NOT NULL)`;
+  sql`(${claims.status} IS DISTINCT FROM 'voided' AND (${claims.status} IN (${sql.join(TRANSMITTED_CLAIM_STATUSES.map((s) => sql`${s}`), sql`, `)}) OR ${claims.submittedAt} IS NOT NULL OR ${claims.clearinghouseSubmittedAt} IS NOT NULL))`;
 
 /**
  * Aggregate columns for the cohort. Each one also excludes is_demo rows itself,

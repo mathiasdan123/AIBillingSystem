@@ -157,7 +157,7 @@ export interface ApplyDenialResult {
    * should leave the line's denial pending so the next run tries again.
    */
   applied: boolean;
-  skippedReason?: 'not_denied' | 'claim_not_found' | 'claim_has_payments' | 'claim_reopened';
+  skippedReason?: 'not_denied' | 'claim_not_found' | 'claim_has_payments' | 'claim_reopened' | 'claim_voided';
   pipeline: DenialPipelineState;
   /**
    * The denial itself went through but its outcome could not be written on
@@ -288,6 +288,22 @@ export async function applyRemittanceDenial(
       practiceId,
       eventType: 'note_added',
       summary: `ERA for the earlier submission denied ${lineLabel}: ${clip(denialReason)} (claim is a draft being corrected; status unchanged)`,
+      metadata: { ...baseMetadata, previousStatus: claim.status, statusChanged: false },
+      createdBy: opts.postedBy ?? null,
+    });
+    return result;
+  }
+
+  if (claim.status === 'voided') {
+    // A person closed this claim on purpose. The payer's verdict is kept on
+    // the timeline, but the claim is not reopened as a denial and no appeal
+    // is drafted for it.
+    result.skippedReason = 'claim_voided';
+    await recordClaimEvent({
+      claimId,
+      practiceId,
+      eventType: 'note_added',
+      summary: `ERA denied ${lineLabel}: ${clip(denialReason)} (claim is voided; status unchanged)`,
       metadata: { ...baseMetadata, previousStatus: claim.status, statusChanged: false },
       createdBy: opts.postedBy ?? null,
     });
