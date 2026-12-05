@@ -17,6 +17,7 @@ import { assessUnderpayment } from '../services/underpaymentAnalyzer';
 import { postPayment } from '../services/paymentPostingService';
 import { ensureUnderpaymentFollowUp } from '../services/underpaymentPipelineService';
 import { autoMatchRemittance } from '../services/eraAutoMatchService';
+import { applyRemittanceTakeback, isReversalRemittanceLine, type TakebackResult } from '../services/eraTakebackService';
 import { ingestRemittance } from '../services/remittanceIngestionService';
 import {
   applyRemittanceDenialToLine,
@@ -338,7 +339,12 @@ router.post('/:id/auto-match', isAuthenticated, async (req: any, res: Response) 
           : '') +
       (result.linesNeedingReview.length > 0
         ? ` ${result.linesNeedingReview.length} matched line(s) need manual review: their posting could not be confirmed by this flow, so nothing was applied to them.`
-        : '');
+        : '') +
+      (result.takebackFailures.length > 0
+        ? ` ${result.takebackFailures.length} takeback(s) were posted but could not be added to the work queue; run Auto-Match again.`
+        : result.takebacksRecorded > 0
+          ? ` ${result.takebacksRecorded} takeback(s) noted on their claim and added to Disputes.`
+          : '');
     // No early return on total === 0: autoMatchRemittance has already retried
     // any pending denials, and that outcome must be reported (#497 review).
     res.json({
@@ -356,6 +362,8 @@ router.post('/:id/auto-match', isAuthenticated, async (req: any, res: Response) 
       denialsApplied: result.denialsApplied,
       denialFailures: result.denialFailures,
       linesNeedingReview: result.linesNeedingReview,
+      takebacksRecorded: result.takebacksRecorded,
+      takebackFailures: result.takebackFailures,
       needsReview: result.needsReview,
       // Non-empty means money was matched but NOT recorded — must not be
       // presented as a clean success.
@@ -761,6 +769,20 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
       });
     }
 
+    // A reversal line (CLP02 22): the negative amount is recorded above.
+    // Note the takeback on the claim and open its task. Only once the
+    // posting is confirmed, the same condition Auto-Match's pass uses.
+    let takeback: TakebackResult | null = null;
+    if (postingConfirmed && isReversalRemittanceLine(lineItem as any)) {
+      takeback = await applyRemittanceTakeback(practiceId, targetClaimId, lineItem as any, {
+        remittanceId,
+        payerName: remittance.payerName,
+        checkNumber: remittance.checkNumber ?? null,
+        postedBy: req.user?.claims?.sub ?? null,
+        remittanceDate: remittanceDenialDate(remittance),
+      });
+    }
+
     // 'processed' means done: every line matched, every line's posting
     // confirmed by this flow, and no denied line pending or needing review.
     const allItems = (await db
@@ -788,7 +810,13 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
           denialBlock: isDenial ? { applied: false, needsReview: true } : null,
         }
       : describeDenialOutcome(denial, label, denial ? `Line matched to claim ${label}. Payment recorded.` : 'Line item matched to claim successfully');
-    const { message, denialBlock, partial } = described;
+    const { denialBlock, partial } = described;
+    const takebackNote = !takeback
+      ? ''
+      : takeback.error || takeback.skippedReason
+        ? ' This line reverses an earlier payment. The amount was recorded, but the takeback could not be added to the work queue; run Auto-Match on this remittance to try again.'
+        : ` This line reverses an earlier payment${takeback.amount > 0 ? ` ($${takeback.amount.toFixed(2)} taken back)` : ''}. It is noted on the claim and listed under Disputes.`;
+    const message = `${described.message}${takebackNote}`;
 
     res.json({
       message,
@@ -801,6 +829,14 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
       claimStatus: denial?.claimStatus ?? null,
       denialReason: denial && denial.skippedReason !== 'not_denied' ? denial.denialReason : null,
       denial: denialBlock,
+      takeback: takeback
+        ? {
+            amount: takeback.amount,
+            recorded: !takeback.error && !takeback.skippedReason,
+            followUpCreated: takeback.followUpCreated,
+            error: takeback.error ?? null,
+          }
+        : null,
     });
   } catch (error) {
     return safeErrorResponse(res, 500, 'Failed to manually match line item', error);

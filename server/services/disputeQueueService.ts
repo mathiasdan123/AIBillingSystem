@@ -17,11 +17,12 @@ import { decryptField } from './phiEncryptionService';
 import { describeDeadlineBasis } from './appealGroundingService';
 import { storedTriageFromEvents, triageFromStored, type DenialVerdict } from './denialTriageService';
 import { getBusinessTimeZone, zonedDateString } from '../utils/timezone';
+import { TAKEBACK_FOLLOW_UP_TYPE, latestTakebackFromEvents } from './takebackRecord';
 
 export type DisputeKind = 'denial' | 'underpayment' | 'takeback';
 
 /** Follow-up types that are a dispute with a payer. */
-export const DISPUTE_FOLLOW_UP_TYPES = ['denial_appeal', 'denial_review', 'underpayment'] as const;
+export const DISPUTE_FOLLOW_UP_TYPES = ['denial_appeal', 'denial_review', 'underpayment', TAKEBACK_FOLLOW_UP_TYPE] as const;
 /** A denial task counts only while its claim is still denied or under appeal. */
 const DENIAL_CLAIM_STATUSES = new Set(['denied', 'appeal']);
 /** Appeals that are still in play. */
@@ -54,7 +55,7 @@ export interface DisputeQueueItem {
   payerName: string | null;
   /** Dollars in dispute, and what that figure is. */
   amount: number;
-  amountBasis: 'billed' | 'appealed' | 'underpaid';
+  amountBasis: 'billed' | 'appealed' | 'underpaid' | 'taken_back';
   verdict: { verdict: DenialVerdict; label: string; codes: string[]; setByBiller: boolean } | null;
   /**
    * True when the verdict says the payer is probably right (a duplicate, the
@@ -88,8 +89,8 @@ export interface DisputeQueueSummary {
   deadlinePassed: number;
   deadlineSoon: number;
   /**
-   * Denials and takebacks with no appeal yet. The payer's clock is running
-   * on these, but no filing deadline is on record until an appeal is created.
+   * Denials with no appeal yet. The payer's clock is running on these,
+   * but no filing deadline is on record until an appeal is created.
    */
   noDeadline: number;
   /** Appeal drafts that have not passed the readiness check. */
@@ -226,12 +227,13 @@ export function assembleDisputeQueue(input: {
   const seen = new Set<string>();
   for (const row of ordered) {
     const isUnderpayment = row.followUpType === 'underpayment';
-    if (!isUnderpayment && !DENIAL_CLAIM_STATUSES.has(String(row.claimStatus))) {
+    const isTakeback = row.followUpType === TAKEBACK_FOLLOW_UP_TYPE;
+    if (!isUnderpayment && !isTakeback && !DENIAL_CLAIM_STATUSES.has(String(row.claimStatus))) {
       // Reopened to draft, paid since, voided: no longer a dispute. The task
       // stays in the work queue, where it reads as what it now is.
       continue;
     }
-    const key = `${isUnderpayment ? 'underpayment' : 'denial'}:${row.claimId}`;
+    const key = `${isUnderpayment ? 'underpayment' : isTakeback ? 'takeback' : 'denial'}:${row.claimId}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
@@ -265,6 +267,32 @@ export function assembleDisputeQueue(input: {
         likelyNotDispute: false,
         nextStep:
           'Compare the payment with the contracted rate. If the contract supports the difference, dispute it with the payer.',
+        appeal: null,
+        deadline: null,
+        deadlineBasis: null,
+        deadlineEstimated: false,
+        daysToDeadline: null,
+        deadlinePassed: false,
+      });
+      continue;
+    }
+
+    if (isTakeback) {
+      // A payer reversed a payment. Listed whatever the claim's status:
+      // the claim usually still reads paid or partial.
+      const takeback = latestTakebackFromEvents(eventsByClaim.get(row.claimId) ?? []);
+      const amount = takeback?.amount ?? 0;
+      const what = amount > 0 ? `$${amount.toFixed(2)}` : 'a previous payment';
+      items.push({
+        ...base,
+        kind: 'takeback',
+        amount,
+        amountBasis: 'taken_back',
+        verdict: { verdict: 'takeback', label: 'Takeback', codes: takeback?.codes ?? [], setByBiller: false },
+        likelyNotDispute: false,
+        nextStep:
+          `The payer reversed ${what}${takeback?.date ? ` on ${takeback.date}` : ''}. Compare the reversal with the original payment and the reason codes. ` +
+          'If the original payment was correct, dispute the takeback with the payer.',
         appeal: null,
         deadline: null,
         deadlineBasis: null,
@@ -355,7 +383,7 @@ export function assembleDisputeQueue(input: {
     summary.byKind[item.kind].count++;
     summary.byKind[item.kind].amount = money(summary.byKind[item.kind].amount + item.amount);
     if (item.deadline == null) {
-      if (item.kind !== 'underpayment' && item.appeal == null) summary.noDeadline++;
+      if (item.kind === 'denial' && item.appeal == null) summary.noDeadline++;
     } else if (item.deadlinePassed) summary.deadlinePassed++;
     else if ((item.daysToDeadline as number) <= DEADLINE_SOON_DAYS) summary.deadlineSoon++;
     if (item.appeal?.status === 'draft') summary.draftsNotReady++;

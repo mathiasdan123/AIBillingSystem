@@ -23,7 +23,7 @@ export interface DisputeItem {
   patientName: string | null;
   payerName: string | null;
   amount: number;
-  amountBasis: "billed" | "appealed" | "underpaid";
+  amountBasis: "billed" | "appealed" | "underpaid" | "taken_back";
   verdict: { verdict: string; label: string; codes: string[]; setByBiller: boolean } | null;
   likelyNotDispute: boolean;
   nextStep: string;
@@ -64,6 +64,7 @@ const AMOUNT_BASIS_LABEL: Record<DisputeItem["amountBasis"], string> = {
   billed: "billed",
   appealed: "under appeal",
   underpaid: "underpaid",
+  taken_back: "taken back",
 };
 
 type KindFilter = "all" | DisputeKind;

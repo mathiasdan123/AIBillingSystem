@@ -486,3 +486,86 @@ describe('getDisputeQueue', () => {
     expect(dbState.wheres).toHaveLength(1);
   });
 });
+
+describe('takebacks', () => {
+  const takebackNote = (claimId: number, takeback: Record<string, unknown>): DisputeEventRow => ({
+    claimId,
+    eventType: 'note_added',
+    metadata: { source: 'era', takeback: { remittanceId: 500, remittanceLineItemId: 1, date: '2026-12-01', codes: ['CO-45'], ...takeback } },
+  });
+
+  it.each(['paid', 'partial', 'submitted', 'denied', null])('lists a takeback task whatever the claim status (%s)', (claimStatus) => {
+    const row = followUp({ followUpType: 'takeback_review', claimStatus, totalAmount: '250.00', paidAmount: '0.00' });
+    const queue = assemble({ followUps: [row], events: [takebackNote(row.claimId, { amount: 160 })] });
+    expect(queue.items).toHaveLength(1);
+    expect(queue.items[0]).toMatchObject({
+      kind: 'takeback',
+      amount: 160,
+      amountBasis: 'taken_back',
+      verdict: { verdict: 'takeback', label: 'Takeback', codes: ['CO-45'], setByBiller: false },
+      likelyNotDispute: false,
+      appeal: null,
+      deadline: null,
+    });
+    expect(queue.items[0].nextStep).toBe(
+      'The payer reversed $160.00 on 2026-12-01. Compare the reversal with the original payment and the reason codes. If the original payment was correct, dispute the takeback with the payer.',
+    );
+  });
+
+  it('adds up the lines one remittance reversed, and ignores an older remittance', () => {
+    const row = followUp({ followUpType: 'takeback_review', claimStatus: 'paid' });
+    const queue = assemble({
+      followUps: [row],
+      events: [
+        takebackNote(row.claimId, { amount: 300, remittanceId: 400, date: '2026-10-01', codes: ['CO-97'] }),
+        takebackNote(row.claimId, { amount: 100.1, remittanceLineItemId: 1 }),
+        takebackNote(row.claimId, { amount: 60.2, remittanceLineItemId: 2, codes: ['CO-253'] }),
+      ],
+    });
+    expect(queue.items[0]).toMatchObject({ amount: 160.3, verdict: { codes: ['CO-45', 'CO-253'] } });
+  });
+
+  it('counts in the dollar total and under its own type, and has no deadline to chase', () => {
+    const row = followUp({ followUpType: 'takeback_review', claimStatus: 'paid' });
+    const queue = assemble({ followUps: [row], events: [takebackNote(row.claimId, { amount: 160 })] });
+    expect(queue.summary).toMatchObject({
+      total: 1,
+      totalAmount: 160,
+      byKind: { takeback: { count: 1, amount: 160 }, denial: { count: 0, amount: 0 } },
+      noDeadline: 0,
+      deadlinePassed: 0,
+      deadlineSoon: 0,
+    });
+  });
+
+  it('still lists the task when its note cannot be found, without inventing an amount', () => {
+    const row = followUp({ followUpType: 'takeback_review', claimStatus: 'paid', totalAmount: '250.00' });
+    const queue = assemble({ followUps: [row] });
+    expect(queue.items[0]).toMatchObject({ kind: 'takeback', amount: 0, verdict: { codes: [] } });
+    expect(queue.items[0].nextStep).toMatch(/^The payer reversed a previous payment\. Compare/);
+  });
+
+  it('keeps a denial and a takeback on the same claim as two rows, each with its own figures', () => {
+    const denial = followUp({ claimId: 9, claimStatus: 'denied', totalAmount: '250.00' });
+    const takeback = followUp({ claimId: 9, followUpType: 'takeback_review', claimStatus: 'denied' });
+    const queue = assemble({
+      followUps: [denial, takeback],
+      events: [takebackNote(9, { amount: 160 }), verdictEvent(9, 'appeal_candidate')],
+    });
+    const byKind = Object.fromEntries(queue.items.map((i) => [i.kind, i]));
+    expect(byKind.denial).toMatchObject({ amount: 250, verdict: { verdict: 'appeal_candidate' } });
+    expect(byKind.takeback).toMatchObject({ amount: 160, verdict: { verdict: 'takeback' } });
+  });
+
+  it("does not read another claim's takeback note", () => {
+    const row = followUp({ followUpType: 'takeback_review', claimStatus: 'paid' });
+    const queue = assemble({ followUps: [row], events: [takebackNote(row.claimId + 1, { amount: 999 })] });
+    expect(queue.items[0].amount).toBe(0);
+  });
+
+  it('a takeback note does not turn a denial row into a takeback or change its verdict', () => {
+    const denial = followUp({ claimStatus: 'denied' });
+    const queue = assemble({ followUps: [denial], events: [verdictEvent(denial.claimId, 'coverage'), takebackNote(denial.claimId, { amount: 160 })] });
+    expect(queue.items[0]).toMatchObject({ kind: 'denial', verdict: { verdict: 'coverage' } });
+  });
+});

@@ -164,6 +164,31 @@ describe('Disputes page', () => {
     expect(row).toHaveTextContent('Sample Payer');
   });
 
+  it('shows a takeback with the amount the payer took back and no filing deadline', async () => {
+    response = queue([
+      item(4, {
+        kind: 'takeback',
+        amount: 160,
+        amountBasis: 'taken_back',
+        verdict: { verdict: 'takeback', label: 'Takeback', codes: ['CO-45'], setByBiller: false },
+        nextStep: 'The payer reversed $160.00 on 2026-12-01. Compare the reversal with the original payment and the reason codes.',
+        appeal: null,
+        deadline: null,
+        deadlineBasis: null,
+        daysToDeadline: null,
+      }),
+    ]);
+    renderPage();
+    const row = await screen.findByTestId('dispute-row-4');
+    expect(row).toHaveTextContent('Takeback');
+    expect(row).toHaveTextContent('CO-45');
+    expect(row).toHaveTextContent('$160.00');
+    expect(row).toHaveTextContent('taken back');
+    expect(row).toHaveTextContent('The payer reversed $160.00 on 2026-12-01.');
+    expect(row).not.toHaveTextContent('set by a biller');
+    expect(screen.queryByTestId('dispute-appeal-link-4')).toBeNull();
+  });
+
   it('shows the filing deadline with how it was arrived at, and marks an estimate', async () => {
     response = queue([
       item(1, {

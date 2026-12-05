@@ -35,6 +35,7 @@ const H = vi.hoisted(() => ({
   postPayment: vi.fn(),
   ensureFollowUp: vi.fn(),
   applyDenial: vi.fn(),
+  applyTakebacks: vi.fn(async (..._args: any[]) => ({ takebacksRecorded: 0, takebackFailures: [] as any[] })),
 }));
 
 vi.mock('../services/logger', () => ({
@@ -52,6 +53,11 @@ vi.mock('../services/eraDenialService', async (importOriginal) => ({
 vi.mock('../services/underpaymentPipelineService', () => ({
   ensureUnderpaymentFollowUp: H.ensureFollowUp,
 }));
+vi.mock('../services/eraTakebackService', async (importOriginal) => ({
+  ...(await importOriginal<any>()),
+  applyPendingTakebacks: H.applyTakebacks,
+}));
+vi.mock('../storage', () => ({ storage: {} }));
 
 vi.mock('../db', async () => {
   // Pull real table objects so from(table) can be told apart by identity.
@@ -710,5 +716,86 @@ describe('autoMatchRemittance — denials and reason codes (demo billing test 20
     expect(H.postPayment).not.toHaveBeenCalled();
     expect(second!.linesNeedingReview).toEqual([{ claimId: 7, lineItemId: 1 }]);
     expect(H.state.remitUpdates.at(-1).status).toBe('pending');
+  });
+});
+
+describe('autoMatchRemittance: reversal lines (835 claim status 22)', () => {
+  const FEE = { practiceId: 1, cptCode: '97153', payerName: 'Horizon BCBS NJ', expectedReimbursement: '200.00', effectiveDate: '2026-01-01' };
+  const REVERSAL = { claimReference: 'CLM-1001', claimStatusCode: '22', chargedAmount: '250.00', allowedAmount: null, paidAmount: '-160.00', adjustmentAmount: '0.00', patientResponsibility: '0.00', denialAppliedAt: null, denialError: null };
+
+  it('posts the negative amount as sent and does not read it as an underpayment', async () => {
+    H.state.claims = [claim({ status: 'paid' })];
+    H.state.feeSchedules = [FEE];
+    H.state.remittance.lineItems = [line(REVERSAL)];
+
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(result!.posted).toBe(1);
+    expect(H.postPayment.mock.calls[0][1]).toMatchObject({ source: 'era', claimId: 7, paymentAmount: '-160.00' });
+    // A reversal is not "paid below the contracted rate".
+    expect(H.ensureFollowUp).not.toHaveBeenCalled();
+    expect(H.state.claimUpdates.some((u: any) => 'expectedAmount' in u)).toBe(false);
+    // Not a denial either.
+    expect(H.applyDenial).not.toHaveBeenCalled();
+    expect(H.state.remittance.lineItems[0].denialError).toBe(POSTING_CONFIRMED_MARKER);
+  });
+
+  it('an ordinary paid line below the contracted rate still opens its underpayment task', async () => {
+    H.state.claims = [claim()];
+    H.state.feeSchedules = [FEE];
+    H.state.remittance.lineItems = [line({ claimReference: 'CLM-1001', claimStatusCode: '1' })];
+
+    await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(H.ensureFollowUp).toHaveBeenCalledTimes(1);
+    expect(H.ensureFollowUp.mock.calls[0][0]).toMatchObject({ claimId: 7, expectedAmount: 200, paidAmount: 160 });
+  });
+
+  it('hands the remittance lines to the takeback step after posting, with the remittance date', async () => {
+    H.state.claims = [claim({ status: 'paid' })];
+    H.state.remittance.lineItems = [line(REVERSAL)];
+    H.applyTakebacks.mockResolvedValueOnce({ takebacksRecorded: 1, takebackFailures: [] });
+
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(H.applyTakebacks).toHaveBeenCalledTimes(1);
+    const [practiceId, remittance, lines, opts] = H.applyTakebacks.mock.calls[0];
+    expect(practiceId).toBe(1);
+    expect(remittance.id).toBe(500);
+    expect(opts).toEqual({ postedBy: 'user-1', remittanceDate: '2026-08-20' });
+    // The line arrives already carrying the proof its payment was recorded.
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ id: 1, claimId: 7, status: 'matched', claimStatusCode: '22', denialError: POSTING_CONFIRMED_MARKER });
+    expect(H.postPayment.mock.invocationCallOrder[0]).toBeLessThan(H.applyTakebacks.mock.invocationCallOrder[0]);
+    expect(result).toMatchObject({ takebacksRecorded: 1, takebackFailures: [] });
+  });
+
+  it('reports a takeback that could not be recorded; the money stays posted', async () => {
+    H.state.claims = [claim({ status: 'paid' })];
+    H.state.remittance.lineItems = [line(REVERSAL)];
+    H.applyTakebacks.mockResolvedValueOnce({ takebacksRecorded: 0, takebackFailures: [{ claimId: 7, lineItemId: 1, error: 'db down' }] });
+
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(result!.posted).toBe(1);
+    expect(result!.postingFailures).toEqual([]);
+    expect(result!.takebackFailures).toEqual([{ claimId: 7, lineItemId: 1, error: 'db down' }]);
+  });
+
+  it('runs the takeback step again on a later pass without posting again', async () => {
+    H.state.claims = [claim({ status: 'paid' })];
+    H.state.remittance.lineItems = [line(REVERSAL)];
+    await autoMatchRemittance(1, 500, 'user-1');
+    await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(H.postPayment).toHaveBeenCalledTimes(1);
+    expect(H.applyTakebacks).toHaveBeenCalledTimes(2);
+  });
+
+  it('always returns the two takeback fields', async () => {
+    H.state.claims = [claim()];
+    H.state.remittance.lineItems = [line({ claimReference: 'CLM-1001', claimStatusCode: '1' })];
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+    expect(result).toMatchObject({ takebacksRecorded: 0, takebackFailures: [] });
   });
 });

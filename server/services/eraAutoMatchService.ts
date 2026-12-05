@@ -57,6 +57,7 @@ import {
   remittanceDenialDate,
 } from './eraDenialService';
 import { ensureUnderpaymentFollowUp } from './underpaymentPipelineService';
+import { applyPendingTakebacks, isReversalRemittanceLine } from './eraTakebackService';
 import { scoreClaimAgainstRemittanceLine, isAutoMatch } from './eraMatchScoring';
 import { decryptRemittanceLineItem, decryptField } from './phiEncryptionService';
 import logger from './logger';
@@ -127,6 +128,10 @@ export interface AutoMatchResult {
    * retried; the biller reconciles first.
    */
   linesNeedingReview: Array<{ claimId: number; lineItemId: number }>;
+  /** Reversal (CLP02 22) lines noted on their claim and put in the work queue on this run. */
+  takebacksRecorded: number;
+  /** Reversal lines whose money IS recorded but whose note or task could not be written. Retried on the next run. */
+  takebackFailures: Array<{ claimId: number; lineItemId: number; error: string }>;
 }
 
 export interface PendingDenialResult {
@@ -557,8 +562,11 @@ export async function autoMatchRemittance(
     };
 
     // --- Underpayment detection ---
-    // Look up the fee schedule for this payer + CPT code to find expected reimbursement
-    if (lineItem.cptCode && remittance.payerName) {
+    // Look up the fee schedule for this payer + CPT code to find expected reimbursement.
+    // Not for a reversal line: its paid amount is negative by design, and
+    // reading that as "paid below the contracted rate" would open an
+    // underpayment task for the contracted rate plus the amount taken back.
+    if (lineItem.cptCode && remittance.payerName && !isReversalRemittanceLine(lineItem)) {
       try {
         const today = new Date().toISOString().split('T')[0];
         const feeScheduleEntries = await db
@@ -721,6 +729,14 @@ export async function autoMatchRemittance(
   const { denialsApplied, denialFailures, linesNeedingReview } = denialOutcome;
   const pendingBefore = denialsApplied + denialFailures.length;
 
+  // Reversal lines (CLP02 22) whose money is recorded: note the takeback on
+  // the claim and open its task. Posts nothing; a line already noted is a
+  // no-op, so one that failed on an earlier run is picked up here.
+  const { takebacksRecorded, takebackFailures } = await applyPendingTakebacks(practiceId, remittance as any, lineItems, {
+    postedBy,
+    remittanceDate: remittanceDenialDate(remittance as any),
+  });
+
   // Update remittance status. 'processed' means done: every line is matched
   // AND every line has its payment recorded AND no posted denial is still
   // waiting to reach its claim. Anything short of that stays 'pending' so
@@ -758,5 +774,7 @@ export async function autoMatchRemittance(
     denialsApplied,
     denialFailures,
     linesNeedingReview,
+    takebacksRecorded,
+    takebackFailures,
   };
 }

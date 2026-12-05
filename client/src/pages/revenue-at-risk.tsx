@@ -81,6 +81,7 @@ const FOLLOW_UP_LABEL: Record<string, string> = {
   aging_90: "Aging 90+ days",
   missing_info: "Missing info",
   underpayment: "Underpaid claim",
+  takeback_review: "Takeback — review",
   correction_resubmit: "Correction — resubmit",
 };
 

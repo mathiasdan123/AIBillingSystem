@@ -26,6 +26,7 @@ const H = vi.hoisted(() => ({
   postPayment: vi.fn(),
   applyDenial: vi.fn(),
   autoMatch: vi.fn(),
+  applyTakeback: vi.fn(),
 }));
 
 vi.mock('../services/logger', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
@@ -35,6 +36,10 @@ vi.mock('../services/eraDenialService', async (importOriginal) => ({
   applyRemittanceDenialToLine: H.applyDenial,
 }));
 vi.mock('../services/eraAutoMatchService', () => ({ autoMatchRemittance: H.autoMatch }));
+vi.mock('../services/eraTakebackService', async (importOriginal) => ({
+  ...(await importOriginal<any>()),
+  applyRemittanceTakeback: H.applyTakeback,
+}));
 vi.mock('../services/remittanceIngestionService', () => ({ ingestRemittance: vi.fn() }));
 vi.mock('../services/underpaymentPipelineService', () => ({ ensureUnderpaymentFollowUp: vi.fn() }));
 vi.mock('../services/underpaymentAnalyzer', () => ({ assessUnderpayment: vi.fn() }));
@@ -491,6 +496,7 @@ describe('POST /api/remittance/:id/auto-match reports denial retries even with n
       matched: 0, posted: 0, total: 0, needsReview: 0, results: [], postingFailures: [],
       denialsApplied: 1, denialFailures: [{ claimId: 74, lineItemId: 33, error: 'AI generator unavailable' }],
       linesNeedingReview: [{ claimId: 75, lineItemId: 34 }],
+      takebacksRecorded: 0, takebackFailures: [],
     });
 
     const res = await request(makeApp()).post('/api/remittance/500/auto-match').send({});
@@ -498,5 +504,106 @@ describe('POST /api/remittance/:id/auto-match reports denial retries even with n
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ total: 0, denialsApplied: 1, denialFailures: [{ claimId: 74, lineItemId: 33, error: 'AI generator unavailable' }], linesNeedingReview: [{ lineItemId: 34 }] });
     expect(res.body.message).toMatch(/No unmatched line items to process\. 1 payer denial\(s\) could not be applied .*Retry denial button.* 1 matched line\(s\) need manual review: their posting could not be confirmed by this flow/);
+  });
+});
+
+describe('reversal lines (835 claim status 22) on the manual match route', () => {
+  const REVERSAL_LINE = () => ({
+    ...PAID_LINE(), id: 35, claimStatusCode: '22', chargedAmount: '250.00', paidAmount: '-160.00', adjustmentAmount: '0.00', patientResponsibility: '0.00',
+    adjustmentReasonCodes: [{ code: 'CO-45', description: 'Contractual Obligations: Charge exceeds fee schedule' }], remarkCodes: [],
+  });
+  const RECORDED = { claimId: 73, amount: 160, noteRecorded: true, alreadyRecorded: false, followUpCreated: true };
+
+  beforeEach(() => {
+    H.state.lineItem = REVERSAL_LINE();
+    H.state.claim = { ...CLAIM(), status: 'paid', totalAmount: '250.00' };
+    H.applyTakeback.mockResolvedValue(RECORDED);
+  });
+
+  it('posts the negative amount, then notes the takeback and says where to find it', async () => {
+    const res = await match(35);
+
+    expect(res.status).toBe(200);
+    expect(H.postPayment).toHaveBeenCalledTimes(1);
+    expect(H.postPayment.mock.calls[0][1]).toMatchObject({ claimId: 73, paymentAmount: '-160.00' });
+    expect(H.applyTakeback).toHaveBeenCalledTimes(1);
+    expect(H.postPayment.mock.invocationCallOrder[0]).toBeLessThan(H.applyTakeback.mock.invocationCallOrder[0]);
+    const [practiceId, claimId, line, opts] = H.applyTakeback.mock.calls[0];
+    expect(practiceId).toBe(1);
+    expect(claimId).toBe(73);
+    expect(line.id).toBe(35);
+    expect(opts).toEqual({ remittanceId: 500, payerName: 'Aetna QA Synthetic', checkNumber: 'QA-SYN-1', postedBy: 'biller-1', remittanceDate: '2026-11-18' });
+
+    expect(res.body.takeback).toEqual({ amount: 160, recorded: true, followUpCreated: true, error: null });
+    expect(res.body.message).toMatch(/This line reverses an earlier payment \(\$160\.00 taken back\)\. It is noted on the claim and listed under Disputes\.$/);
+    // Not a denial: the denial step and its marker are not involved.
+    expect(H.applyDenial).not.toHaveBeenCalled();
+    expect(H.state.lineItem.denialError).toBe(POSTING_CONFIRMED_MARKER);
+    expect(res.body.denied).toBe(false);
+  });
+
+  it('says plainly when the takeback could not be recorded; the payment is still recorded', async () => {
+    H.applyTakeback.mockResolvedValue({ ...RECORDED, noteRecorded: false, followUpCreated: false, error: 'db down' });
+
+    const res = await match(35);
+
+    expect(res.status).toBe(200);
+    expect(H.postPayment).toHaveBeenCalledTimes(1);
+    expect(res.body.takeback).toEqual({ amount: 160, recorded: false, followUpCreated: false, error: 'db down' });
+    expect(res.body.message).toMatch(/The amount was recorded, but the takeback could not be added to the work queue; run Auto-Match on this remittance to try again\.$/);
+  });
+
+  it('does not run the takeback step when the posting fails', async () => {
+    H.postPayment.mockRejectedValue(new Error('posting failed'));
+    const res = await match(35);
+    expect(res.status).toBe(500);
+    expect(H.applyTakeback).not.toHaveBeenCalled();
+  });
+
+  it('does not run the takeback step when the posting could not be confirmed on the line', async () => {
+    H.state.failLineUpdateMatching = (values: any) => values.denialError === POSTING_CONFIRMED_MARKER;
+    const res = await match(35);
+    expect(res.status).toBe(200);
+    expect(res.body.needsReview).toBe(true);
+    expect(H.applyTakeback).not.toHaveBeenCalled();
+    expect(res.body.takeback).toBeNull();
+  });
+
+  it('an ordinary paid line and a denied line never reach the takeback step', async () => {
+    H.state.lineItem = PAID_LINE();
+    const paid = await match(32);
+    expect(paid.body.takeback).toBeNull();
+    expect(paid.body.message).not.toMatch(/reverses an earlier payment/);
+
+    H.state.lineItem = DENIED_LINE();
+    H.state.claim = CLAIM();
+    const denied = await match(31);
+    expect(denied.body.takeback).toBeNull();
+    expect(H.applyTakeback).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/remittance/:id/auto-match reports takebacks', () => {
+  const BASE = { matched: 1, posted: 1, total: 1, needsReview: 0, results: [], postingFailures: [], denialsApplied: 0, denialFailures: [], linesNeedingReview: [] };
+
+  it('says how many were noted', async () => {
+    H.autoMatch.mockResolvedValue({ ...BASE, takebacksRecorded: 2, takebackFailures: [] });
+    const res = await request(makeApp()).post('/api/remittance/500/auto-match').send({});
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ takebacksRecorded: 2, takebackFailures: [] });
+    expect(res.body.message).toMatch(/2 takeback\(s\) noted on their claim and added to Disputes\.$/);
+  });
+
+  it('says when one could not be recorded', async () => {
+    H.autoMatch.mockResolvedValue({ ...BASE, takebacksRecorded: 1, takebackFailures: [{ claimId: 7, lineItemId: 1, error: 'db down' }] });
+    const res = await request(makeApp()).post('/api/remittance/500/auto-match').send({});
+    expect(res.body.takebackFailures).toHaveLength(1);
+    expect(res.body.message).toMatch(/1 takeback\(s\) were posted but could not be added to the work queue; run Auto-Match again\.$/);
+  });
+
+  it('says nothing about takebacks when there were none', async () => {
+    H.autoMatch.mockResolvedValue({ ...BASE, takebacksRecorded: 0, takebackFailures: [] });
+    const res = await request(makeApp()).post('/api/remittance/500/auto-match').send({});
+    expect(res.body.message).not.toMatch(/takeback/i);
   });
 });

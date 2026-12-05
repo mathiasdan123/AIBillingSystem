@@ -28,6 +28,8 @@ type FollowUpType =
   | 'denial_review'
   | 'missing_info'
   | 'underpayment'
+  // A payer reversed an earlier payment on the claim (835 claim status 22).
+  | 'takeback_review'
   // A denied claim reopened to draft for correction: the biller fixes the
   // claim and resubmits (837P frequency 7). Replaces denial_appeal on reopen.
   | 'correction_resubmit';

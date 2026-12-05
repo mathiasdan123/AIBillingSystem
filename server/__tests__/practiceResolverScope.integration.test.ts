@@ -649,6 +649,68 @@ run('route files on the shared practice helper, against real Postgres', () => {
       }
       expect((await request(app).get('/api/disputes/queue')).status).toBe(401);
     });
+
+    it('a takeback is noted on its own claim, opens one task, and shows in that practice only', async () => {
+      const { applyRemittanceTakeback } = await import('../services/eraTakebackService');
+      const paidClaim = (await q("SELECT id FROM claims WHERE claim_number = 'TAG-AAA-underpaid'"))[0].id as number;
+      const line = {
+        id: 9001, claimStatusCode: '22', paidAmount: '-95.50', chargedAmount: '150.00', cptCode: '97530',
+        adjustmentReasonCodes: [{ code: 'CO-45', description: 'Charge exceeds fee schedule' }], remarkCodes: [],
+      } as any;
+      const opts = { remittanceId: 7001, payerName: 'Fake payer', checkNumber: 'EFT-1', remittanceDate: '2026-12-01' };
+      const countsFor = async (claimId: number) => ({
+        notes: Number((await q("SELECT count(*)::int AS n FROM claim_events WHERE claim_id = $1 AND metadata ? 'takeback'", [claimId]))[0].n),
+        tasks: Number((await q("SELECT count(*)::int AS n FROM claim_follow_ups WHERE claim_id = $1 AND follow_up_type = 'takeback_review'", [claimId]))[0].n),
+      });
+
+      try {
+        // Another practice's id with this claim writes nothing.
+        const wrong = await applyRemittanceTakeback(PRACTICE_B, paidClaim, line, opts);
+        expect(wrong).toMatchObject({ skippedReason: 'claim_not_found', noteRecorded: false, followUpCreated: false });
+        expect(await countsFor(paidClaim)).toEqual({ notes: 0, tasks: 0 });
+
+        const first = await applyRemittanceTakeback(PRACTICE_A, paidClaim, line, opts);
+        expect(first).toMatchObject({ amount: 95.5, noteRecorded: true, alreadyRecorded: false, followUpCreated: true });
+        expect(first.error).toBeUndefined();
+        // Running the same line again adds nothing.
+        const again = await applyRemittanceTakeback(PRACTICE_A, paidClaim, line, opts);
+        expect(again).toMatchObject({ noteRecorded: false, alreadyRecorded: true, followUpCreated: false });
+        expect(await countsFor(paidClaim)).toEqual({ notes: 1, tasks: 1 });
+
+        const stored = (await q("SELECT practice_id, event_type, summary, metadata FROM claim_events WHERE claim_id = $1 AND metadata ? 'takeback'", [paidClaim]))[0];
+        expect(stored).toMatchObject({ practice_id: PRACTICE_A, event_type: 'note_added' });
+        expect(stored.summary).toBe('Takeback: Fake payer on 2026-12-01 (check/EFT EFT-1) reversed $95.50 on line 97530. Reason: CO-45: Charge exceeds fee schedule');
+        expect(stored.metadata.takeback).toEqual({ amount: 95.5, remittanceId: 7001, remittanceLineItemId: 9001, date: '2026-12-01', codes: ['CO-45'] });
+        const task = (await q("SELECT practice_id, status, priority FROM claim_follow_ups WHERE claim_id = $1 AND follow_up_type = 'takeback_review'", [paidClaim]))[0];
+        expect(task).toEqual({ practice_id: PRACTICE_A, status: 'pending', priority: 'high' });
+        // The claim itself is left as it was: no status change, no money moved.
+        expect((await q('SELECT status, paid_amount FROM claims WHERE id = $1', [paidClaim]))[0]).toMatchObject({ status: 'paid', paid_amount: '95.50' });
+
+        const a = await asAdminA.get('/api/disputes/queue');
+        expectOnlyOwn(a, PRACTICE_A, 'queue with a takeback');
+        const row = (a.body.items as any[]).find((i) => i.kind === 'takeback');
+        expect(row).toMatchObject({
+          claimId: paidClaim,
+          claimNumber: 'TAG-AAA-underpaid',
+          amount: 95.5,
+          amountBasis: 'taken_back',
+          verdict: { verdict: 'takeback', label: 'Takeback', codes: ['CO-45'] },
+          deadline: null,
+          likelyNotDispute: false,
+        });
+        expect(row.nextStep).toMatch(/^The payer reversed \$95\.50 on 2026-12-01\./);
+        expect(a.body.summary.byKind.takeback).toEqual({ count: 1, amount: 95.5 });
+        // The underpayment row on the same claim is still there, with its own figure.
+        expect((a.body.items as any[]).find((i) => i.kind === 'underpayment')).toMatchObject({ claimId: paidClaim, amount: 24.5 });
+
+        const b = await asAdminB.get('/api/disputes/queue');
+        expect((b.body.items as any[]).some((i) => i.kind === 'takeback')).toBe(false);
+        expect(b.body.summary.byKind.takeback).toEqual({ count: 0, amount: 0 });
+      } finally {
+        await q('DELETE FROM claim_events WHERE claim_id = $1', [paidClaim]);
+        await q("DELETE FROM claim_follow_ups WHERE claim_id = $1 AND follow_up_type = 'takeback_review'", [paidClaim]);
+      }
+    });
   });
 
   describe('a platform admin account that belongs to no practice', () => {
