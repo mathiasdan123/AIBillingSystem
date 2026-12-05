@@ -754,5 +754,20 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       expect(await rows()).toEqual(before);
       expect(sendEmail).not.toHaveBeenCalled();
     });
+
+    it('an assignment to a patient of the own practice is stored with the practice, the patient and the signed-in user', async () => {
+      const adminB = (await q("SELECT id FROM users WHERE email = 'admin-b@synthetic.test'"))[0].id;
+      const res = await asAdminB.post('/api/surveys/assign').send({ surveyTemplateId: templateB, patientIds: [PATIENT_B, PATIENT_B] });
+      expect(res.status).toBe(201);
+      const stored = await q('SELECT * FROM survey_assignments WHERE survey_template_id = $1', [templateB]);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({
+        practice_id: PRACTICE_B,
+        patient_id: PATIENT_B,
+        assigned_by: adminB,
+        status: 'pending',
+      });
+      await q('DELETE FROM survey_assignments WHERE id = $1', [stored[0].id]);
+    });
   });
 });
