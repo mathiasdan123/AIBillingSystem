@@ -90,11 +90,11 @@ export interface RevenueAtRiskSummary {
  * draft DEMO-2-1005 listed as a denial).
  */
 export function presentFollowUpType(followUpType: string, claimStatus: string | null | undefined): string {
-  if (followUpType === 'denial_appeal' && claimStatus === 'draft') return 'correction_resubmit';
+  if ((followUpType === 'denial_appeal' || followUpType === 'denial_review') && claimStatus === 'draft') return 'correction_resubmit';
   return followUpType;
 }
 
-const DENIAL_TYPES = new Set(['denial_appeal', 'correction_resubmit']);
+const DENIAL_TYPES = new Set(['denial_appeal', 'denial_review', 'correction_resubmit']);
 
 /**
  * Headline figures derived from the OPEN queue, so the cards can never

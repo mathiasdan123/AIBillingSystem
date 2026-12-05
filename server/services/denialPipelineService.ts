@@ -3,10 +3,15 @@
  *
  * Closes the loop between claim-status polling and appeals. When a claim is
  * detected as denied, this orchestrator:
- *  1. Auto-drafts an appeal letter (AI generator) and stores it as an appeal
- *     in `ready` status — the letter is prepared but a human still submits it.
- *  2. Creates a `denial_appeal` follow-up task so the denial surfaces in the
- *     billing work queue.
+ *  1. Triages the denial with a fixed rule table (denialTriageService) and
+ *     records the verdict on the claim's timeline.
+ *  2. For an appeal candidate only, auto-drafts an appeal letter (AI
+ *     generator) and stores it as an appeal in `ready` status — the letter
+ *     is prepared but a human still submits it. A duplicate, a patient
+ *     balance, a correction or a coverage problem gets no draft.
+ *  3. Creates a follow-up task so the denial surfaces in the billing work
+ *     queue: `denial_appeal` for an appeal candidate, `denial_review` for
+ *     the rest, with the verdict and the suggested next step in its notes.
  *
  * Idempotent: re-running for the same claim will not duplicate appeals or
  * follow-ups. Safe to call from both the automated poller and manual status
@@ -19,9 +24,33 @@ import { eq, and, inArray } from 'drizzle-orm';
 import { storage } from '../storage';
 import { appealGenerator } from '../aiAppealGenerator';
 import { applyAutoFixableCorrections } from './claimAutoFixService';
+import { recordClaimEvent } from './claimEventService';
+import {
+  describeTriage,
+  normalizeReasonCodes,
+  reasonCodesFromText,
+  storedTriageFromEvents,
+  toStoredTriage,
+  triageDenial,
+  type DenialTriage,
+} from './denialTriageService';
 import logger from './logger';
 
 const APPEAL_FILING_WINDOW_DAYS = 14;
+
+/** Follow-up types this pipeline creates for a denied claim. At most one is open per claim. */
+export const DENIAL_FOLLOW_UP_TYPES = ['denial_appeal', 'denial_review'] as const;
+
+/** Claim status on a remittance that means the payer denied the claim (835 CLP02). */
+const CLAIM_STATUS_DENIED = '4';
+
+/** What the caller knows about the denial beyond the claim row. */
+export interface DenialContext {
+  /** Reason codes from the remittance line: `['CO-197']`, `['197']` or `[{ code }]`. */
+  adjustmentReasonCodes?: unknown;
+  /** Where the denial came from, e.g. 'era'. Kept with the verdict. */
+  source?: string | null;
+}
 
 export interface DenialPipelineResult {
   claimId: number;
@@ -29,15 +58,18 @@ export interface DenialPipelineResult {
   appealId?: number;
   followUpCreated: boolean;
   autoFixesApplied: number;
+  /** The triage verdict the steps below followed. Absent when the claim was skipped before triage. */
+  triage?: Pick<DenialTriage, 'verdict' | 'label' | 'nextStep' | 'draftAppeal'>;
   skippedReason?: string;
   error?: string;
 }
 
 /**
- * Processes a single denied claim: drafts an appeal and creates a follow-up.
- * Idempotent — skips work that already exists.
+ * Processes a single denied claim: triages it, drafts an appeal when the
+ * verdict calls for one, and creates a follow-up. Idempotent — skips work
+ * that already exists.
  */
-export async function processDeniedClaim(claimId: number): Promise<DenialPipelineResult> {
+export async function processDeniedClaim(claimId: number, context: DenialContext = {}): Promise<DenialPipelineResult> {
   const result: DenialPipelineResult = {
     claimId,
     appealCreated: false,
@@ -56,11 +88,17 @@ export async function processDeniedClaim(claimId: number): Promise<DenialPipelin
       return result;
     }
 
+    // --- Triage (rule table, no AI): decides whether an appeal is drafted ---
+    const triage = await triageClaim(claim, context);
+    result.triage = { verdict: triage.verdict, label: triage.label, nextStep: triage.nextStep, draftAppeal: triage.draftAppeal };
+
     // --- Appeal draft (idempotent: skip if an appeal already exists) ---
     const existingAppeals = await storage.getAppealsByClaimId(claimId);
     if (existingAppeals.length > 0) {
       result.skippedReason = 'appeal_exists';
       result.appealId = existingAppeals[0].id;
+    } else if (!triage.draftAppeal) {
+      result.skippedReason = `triage_${triage.verdict}`;
     } else {
       const appealId = await draftAppeal(claim);
       if (appealId) {
@@ -69,8 +107,8 @@ export async function processDeniedClaim(claimId: number): Promise<DenialPipelin
       }
     }
 
-    // --- Follow-up task (idempotent: dedup on claimId + denial_appeal) ---
-    result.followUpCreated = await ensureDenialFollowUp(claim);
+    // --- Follow-up task (idempotent: one open denial task per claim) ---
+    result.followUpCreated = await ensureDenialFollowUp(claim, triage, result.appealId != null);
 
     // --- Auto-fix: persist corrections and apply the unambiguous ones ---
     const autoFix = await applyAutoFixableCorrections(claimId, claim.practiceId);
@@ -108,6 +146,46 @@ export async function runDenialPipeline(claimIds: number[]): Promise<DenialPipel
   });
 
   return results;
+}
+
+/**
+ * The verdict for this denial. Reason codes come from the caller (a
+ * remittance line), from the verdict already recorded for this submission
+ * (a second denied line, or a later run that only has the claim id), and
+ * last from a denial reason the remittance path wrote on the claim. The
+ * verdict is recorded on the claim's timeline the first time and whenever
+ * it changes, never once per run.
+ */
+async function triageClaim(claim: any, context: DenialContext): Promise<DenialTriage> {
+  let stored = null;
+  try {
+    const getEvents = (storage as any).getClaimEvents;
+    if (typeof getEvents === 'function') {
+      stored = storedTriageFromEvents(await getEvents(claim.practiceId, claim.id));
+    }
+  } catch (error: any) {
+    logger.warn('Denial pipeline could not read the recorded triage', { claimId: claim.id, error: error.message });
+  }
+
+  const fromContext = normalizeReasonCodes(context.adjustmentReasonCodes).map((c) => c.code);
+  const known = [...(stored?.codes ?? []), ...fromContext];
+  const codes = known.length > 0 ? known : reasonCodesFromText(claim.denialReason);
+  const triage = triageDenial({ claimStatusCode: CLAIM_STATUS_DENIED, adjustmentReasonCodes: codes });
+
+  const next = toStoredTriage(triage, context.source ?? stored?.source ?? null);
+  const unchanged =
+    stored != null && stored.verdict === next.verdict && stored.codes.join(',') === next.codes.join(',');
+  if (!unchanged) {
+    await recordClaimEvent({
+      claimId: claim.id,
+      practiceId: claim.practiceId,
+      eventType: 'note_added',
+      summary: `Denial triage: ${describeTriage(triage)}. Suggested next step: ${triage.nextStep}`,
+      metadata: { triage: next },
+      createdBy: null,
+    });
+  }
+  return triage;
 }
 
 /**
@@ -174,23 +252,34 @@ async function draftAppeal(claim: any): Promise<number | null> {
   }
 }
 
+/** A verdict that is not money in dispute with the payer waits behind the ones that are. */
+const LOWER_PRIORITY_VERDICTS = new Set(['duplicate', 'patient_responsibility', 'contractual']);
+
 /**
- * Creates a `denial_appeal` follow-up for the claim unless an active one
- * already exists. Returns true if a new follow-up was inserted.
+ * Creates the denial follow-up for the claim unless an active one already
+ * exists: `denial_appeal` when the verdict is an appeal candidate,
+ * `denial_review` otherwise. Returns true if a new follow-up was inserted.
  */
-async function ensureDenialFollowUp(claim: any): Promise<boolean> {
+async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal: boolean): Promise<boolean> {
   const existing = await db
     .select({ id: claimFollowUps.id })
     .from(claimFollowUps)
     .where(
       and(
         eq(claimFollowUps.claimId, claim.id),
-        eq(claimFollowUps.followUpType, 'denial_appeal'),
+        inArray(claimFollowUps.followUpType, [...DENIAL_FOLLOW_UP_TYPES]),
         inArray(claimFollowUps.status, ['pending', 'in_progress']),
       ),
     );
 
   if (existing.length > 0) return false;
+
+  const denied = `Claim ${claim.claimNumber || claim.id} denied${claim.denialReason ? `: ${claim.denialReason}` : ''}.`;
+  const nextStep = triage.draftAppeal
+    ? hasAppeal
+      ? 'An appeal draft is prepared. Review it and decide whether to send it.'
+      : 'No appeal draft could be prepared. Create the appeal by hand if the denial should be disputed.'
+    : `${triage.nextStep} You can still create an appeal by hand.`;
 
   const dueDate = new Date();
   dueDate.setDate(dueDate.getDate() + APPEAL_FILING_WINDOW_DAYS);
@@ -198,10 +287,10 @@ async function ensureDenialFollowUp(claim: any): Promise<boolean> {
   await db.insert(claimFollowUps).values({
     claimId: claim.id,
     practiceId: claim.practiceId,
-    followUpType: 'denial_appeal',
+    followUpType: triage.draftAppeal ? 'denial_appeal' : 'denial_review',
     status: 'pending',
-    priority: 'high',
-    notes: `Claim ${claim.claimNumber || claim.id} denied${claim.denialReason ? `: ${claim.denialReason}` : ''}. Draft appeal prepared — review and submit.`,
+    priority: LOWER_PRIORITY_VERDICTS.has(triage.verdict) ? 'medium' : 'high',
+    notes: `${denied} Triage: ${describeTriage(triage)}. Suggested next step: ${nextStep}`,
     dueDate,
   });
 

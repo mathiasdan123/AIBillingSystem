@@ -394,6 +394,9 @@ function describeDenialOutcome(
     appealReused: denial.pipeline.appealReused,
     appealId: denial.pipeline.appealId ?? null,
     followUpCreated: denial.pipeline.followUpCreated,
+    triageVerdict: denial.pipeline.triage?.verdict ?? null,
+    triageLabel: denial.pipeline.triage?.label ?? null,
+    triageNextStep: denial.pipeline.triage?.nextStep ?? null,
     error: denial.pipeline.error ?? null,
     persistenceError: denial.persistenceError ?? null,
   };
@@ -431,14 +434,18 @@ function describeDenialOutcome(
     ? `an appeal was drafted${denial.pipeline.appealId ? ` (#${denial.pipeline.appealId})` : ''}`
     : denial.pipeline.appealReused
       ? `the existing appeal${denial.pipeline.appealId ? ` #${denial.pipeline.appealId}` : ''} was kept`
-      : 'no appeal was drafted';
+      : denial.pipeline.triage && !denial.pipeline.triage.draftAppeal
+        ? `no appeal was drafted because triage reads it as "${denial.pipeline.triage.label}"`
+        : 'no appeal was drafted';
   const followUpText = !denial.pipeline.ran
     ? 'the follow-up step was not run'
     : denial.pipeline.followUpCreated
       ? 'a denial follow-up was added to the work queue'
       : 'no new follow-up was created (one may already exist)';
   return {
-    message: `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); it ${statusText}, ${appealText}, and ${followUpText}.`,
+    message:
+      `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); it ${statusText}, ${appealText}, and ${followUpText}.` +
+      (denial.pipeline.triage && !denial.pipeline.triage.draftAppeal ? ` Suggested next step: ${denial.pipeline.triage.nextStep}` : ''),
     partial: false,
     denialBlock,
   };
