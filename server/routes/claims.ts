@@ -27,6 +27,7 @@ import { appealGenerator } from '../aiAppealGenerator';
 import { parsePagination, paginatedResponse } from '../utils/pagination';
 import { listLifecycleClaims, type LifecycleStatus } from '../services/claimLifecycleService';
 import { getStediApiKeyForPractice } from '../services/stediService';
+import { classifyIdSegment } from '../utils/routeIdSegment';
 import logger from '../services/logger';
 import type { ClaimSubmission } from '../services/stediService';
 import { checkClaimUnderpayment } from './payerContracts';
@@ -398,10 +399,16 @@ router.get('/summary', isAuthenticated, async (req: any, res) => {
  * 404 for not-found and cross-tenant alike. Loaded claim cached on req.claim.
  */
 router.use('/:id', isAuthenticated, async (req: any, res: Response, next: NextFunction) => {
-  const claimId = parseInt(req.params.id, 10);
-  if (!Number.isInteger(claimId) || claimId <= 0) {
+  const segment = classifyIdSegment(req.params.id);
+  if (segment.kind === 'name') {
     return next(); // not a claim id — let sibling routes handle it
   }
+  if (segment.kind === 'malformed') {
+    // Not the plain spelling of an id. Refused here, because a handler
+    // below may read it as a different number than this guard would.
+    return res.status(404).json({ message: 'Claim not found' });
+  }
+  const claimId = segment.id;
   try {
     const claim = await storage.getClaim(claimId);
     if (!claim) return res.status(404).json({ message: 'Claim not found' });
@@ -3094,10 +3101,28 @@ router.get('/:id/appeals', isAuthenticated, async (req: any, res) => {
   }
 });
 
+/**
+ * The stored appeal recommendation named in the path, if it is one of this
+ * claim's. The /:id guard has tied the claim to the caller (req.claim); the
+ * row is then looked up through that claim, never by its id alone. Answers
+ * 404 and returns null otherwise.
+ */
+async function claimAppealIdOrRefuse(req: any, res: Response): Promise<number | null> {
+  const claim = req.claim;
+  const segment = classifyIdSegment(req.params.appealId);
+  if (claim && segment.kind === 'id') {
+    const rows = await storage.getClaimAppeals(claim.id);
+    if (rows.some((row: any) => row.id === segment.id)) return segment.id;
+  }
+  res.status(404).json({ message: 'Appeal not found' });
+  return null;
+}
+
 // Mark appeal as sent
 router.post('/:id/appeals/:appealId/sent', isAuthenticated, async (req: any, res) => {
   try {
-    const appealId = parseInt(req.params.appealId);
+    const appealId = await claimAppealIdOrRefuse(req, res);
+    if (appealId === null) return;
     const updated = await storage.updateAppealStatus(appealId, 'sent', new Date());
 
     if (!updated) {
@@ -3117,7 +3142,8 @@ router.post('/:id/appeals/:appealId/sent', isAuthenticated, async (req: any, res
 // Mark appeal as completed (won/paid)
 router.post('/:id/appeals/:appealId/completed', isAuthenticated, async (req: any, res) => {
   try {
-    const appealId = parseInt(req.params.appealId);
+    const appealId = await claimAppealIdOrRefuse(req, res);
+    if (appealId === null) return;
     const updated = await storage.updateAppealStatus(appealId, 'completed', new Date());
 
     if (!updated) {
@@ -3137,7 +3163,8 @@ router.post('/:id/appeals/:appealId/completed', isAuthenticated, async (req: any
 // Mark appeal as failed
 router.post('/:id/appeals/:appealId/failed', isAuthenticated, async (req: any, res) => {
   try {
-    const appealId = parseInt(req.params.appealId);
+    const appealId = await claimAppealIdOrRefuse(req, res);
+    if (appealId === null) return;
     const updated = await storage.updateAppealStatus(appealId, 'failed', new Date());
 
     if (!updated) {
