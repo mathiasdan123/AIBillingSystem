@@ -223,6 +223,15 @@ describe('applyRemittanceDenial', () => {
     expect(eventMock.mock.calls[0][0]).toMatchObject({ eventType: 'note_added', summary: expect.stringMatching(/earlier submission denied line 97140.*draft being corrected/) });
   });
 
+  it('a voided claim keeps its voided status, gets a timeline note and no appeal draft', async () => {
+    storageStub.getClaim.mockResolvedValue({ id: 73, practiceId: 1, status: 'voided' });
+    const result = await applyRemittanceDenial(1, 73, DENIED_LINE, { remittanceId: 500 });
+    expect(result).toMatchObject({ denied: false, applied: true, skippedReason: 'claim_voided', claimStatus: 'voided' });
+    expect(storageStub.updateClaim).not.toHaveBeenCalled();
+    expect(pipelineMock).not.toHaveBeenCalled();
+    expect(eventMock.mock.calls[0][0]).toMatchObject({ eventType: 'note_added', summary: expect.stringMatching(/claim is voided; status unchanged/) });
+  });
+
   it('gives a denied line with no CARC a readable reason', () => {
     expect(denialReasonForLine({ claimStatusCode: '4', adjustmentReasonCodes: [] })).toMatch(/835 claim status 4, no adjustment reason code/);
   });

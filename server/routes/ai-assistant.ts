@@ -5607,7 +5607,7 @@ async function executeToolForPractice(
           .where(and(
             eq(claims.practiceId, practiceId),
             inArray(treatmentSessions.therapistId, providerIds),
-            sql`${claims.status} <> 'draft'`,
+            sql`${claims.status} NOT IN ('draft', 'voided')`,
             or(
               and(isNotNull(claims.submittedAt), gte(claims.submittedAt, startDate), lte(claims.submittedAt, endInclusive)),
               and(isNull(claims.submittedAt), gte(claims.createdAt, startDate), lte(claims.createdAt, endInclusive)),

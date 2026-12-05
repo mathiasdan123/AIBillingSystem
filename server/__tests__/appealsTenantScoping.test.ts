@@ -131,3 +131,34 @@ describe('appeals tenant scoping — cross-practice access returns 404', () => {
     expect(res.body.message).toBe('Appeal not found'); // identical to "no such id" wording
   });
 });
+
+describe('an appeal draft withdrawn because its claim was voided', () => {
+  const WITHDRAWN = { ...OWN_APPEAL, status: 'withdrawn' };
+  const changes: Array<[string, string, any]> = [
+    ['patch', '/api/appeals/42', { status: 'ready' }],
+    ['post', '/api/appeals/42/submit', {}],
+    ['post', '/api/appeals/42/resolve', { outcome: 'won' }],
+    ['post', '/api/appeals/42/escalate', {}],
+    ['post', '/api/appeals/42/regenerate-letter', { additionalContext: '' }],
+  ];
+
+  for (const [method, path, body] of changes) {
+    it(`${method.toUpperCase()} ${path} is refused and changes nothing`, async () => {
+      storageStub.getAppealById.mockResolvedValueOnce(WITHDRAWN as any);
+      const res = await (request(makeApp()) as any)[method](path).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('withdrawn');
+      expect(storageStub.updateAppealRecord).not.toHaveBeenCalled();
+      expect(storageStub.submitAppeal).not.toHaveBeenCalled();
+      expect(storageStub.createAppeal).not.toHaveBeenCalled();
+      expect(generateAppealMock).not.toHaveBeenCalled();
+    });
+  }
+
+  it('can still be read', async () => {
+    storageStub.getAppealById.mockResolvedValueOnce(WITHDRAWN as any);
+    const res = await request(makeApp()).get('/api/appeals/42');
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('withdrawn');
+  });
+});
