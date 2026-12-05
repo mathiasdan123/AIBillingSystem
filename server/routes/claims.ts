@@ -28,6 +28,8 @@ import { parsePagination, paginatedResponse } from '../utils/pagination';
 import { listLifecycleClaims, type LifecycleStatus } from '../services/claimLifecycleService';
 import { getStediApiKeyForPractice } from '../services/stediService';
 import logger from '../services/logger';
+import { processDeniedClaim, type DenialPipelineResult } from '../services/denialPipelineService';
+import { isValidDateOnly } from '../services/appealGroundingService';
 import type { ClaimSubmission } from '../services/stediService';
 import { checkClaimUnderpayment } from './payerContracts';
 import { recordClaimEvent, clip } from '../services/claimEventService';
@@ -117,6 +119,18 @@ const getAuthorizedPracticeId = (req: any): number => {
   }
 
   return requestedPracticeId || userPracticeId;
+};
+
+/**
+ * The optional denial date on a manual Deny: null when none was sent, the
+ * YYYY-MM-DD string when it is a real date no later than today anywhere on
+ * earth, false when it is neither.
+ */
+const denialDateFromBody = (raw: unknown): string | null | false => {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !isValidDateOnly(raw)) return false;
+  const latestToday = new Date(Date.now() + 14 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return raw.slice(0, 10) <= latestToday ? raw.slice(0, 10) : false;
 };
 
 // Middleware to check if user has admin or billing role
@@ -2887,6 +2901,13 @@ router.post('/:id/deny', isAuthenticated, isAdminOrBilling, async (req: any, res
   try {
     const claimId = parseInt(req.params.id);
     const { denialReason } = req.body;
+    // Optional: the date on the payer's denial. It anchors the appeal filing
+    // deadline, so a date that is not real, or is in the future, is refused
+    // before anything changes rather than quietly dropped.
+    const denialDate = denialDateFromBody(req.body?.denialDate);
+    if (denialDate === false) {
+      return res.status(400).json({ message: 'The denial date must be a real date that is not in the future.', code: 'invalid_denial_date' });
+    }
     const practiceId = getAuthorizedPracticeId(req);
 
     const claim = await storage.getClaim(claimId);
@@ -2931,55 +2952,19 @@ router.post('/:id/deny', isAuthenticated, isAdminOrBilling, async (req: any, res
       });
     }
 
-    // Auto-generate AI appeal
-    let appealResult = null;
+    // The same steps a payer's denial gets from a remittance: triage, an
+    // appeal draft when triage calls for one (through the shared drafting
+    // path, so it is grounded and checked for readiness), the follow-up task
+    // and the correction pass. The denial itself is recorded above; a
+    // failure here is reported in the response and does not undo it.
+    let denialSteps: DenialPipelineResult | null = null;
     try {
-      const lineItems = await storage.getClaimLineItems(claimId);
-      const patient = await storage.getPatient(claim.patientId);
-      const practice = await storage.getPractice(practiceId);
-
-      const cptCodes = await storage.getCptCodes();
-      const icd10Codes = await storage.getIcd10Codes();
-
-      const enrichedLineItems = lineItems.map((item: any) => ({
-        ...item,
-        cptCode: cptCodes.find((c: any) => c.id === item.cptCodeId),
-        icd10Code: icd10Codes.find((c: any) => c.id === item.icd10CodeId),
-      }));
-
-      if (patient && practice) {
-        appealResult = await appealGenerator.generateAppealWithClaude(
-          { ...updatedClaim, denialReason: denialReason || 'No reason provided' },
-          enrichedLineItems,
-          patient,
-          practice
-        );
-
-        await storage.createReimbursementOptimization({
-          practiceId,
-          claimId,
-          originalAmount: claim.totalAmount,
-          optimizedAmount: claim.totalAmount,
-          improvementAmount: "0",
-          ourShareAmount: "0",
-          optimizationType: 'appeal',
-          optimizationNotes: JSON.stringify({
-            appealLetter: appealResult.appealLetter,
-            denialCategory: appealResult.denialCategory,
-            successProbability: appealResult.successProbability,
-            suggestedActions: appealResult.suggestedActions,
-            keyArguments: appealResult.keyArguments,
-            generatedAt: appealResult.generatedAt,
-          }),
-          status: 'pending',
-        });
-
-        await storage.updateClaim(claimId, {
-          aiReviewNotes: `AI Appeal Generated (${appealResult.successProbability}% success probability). Category: ${appealResult.denialCategory}`,
-        });
+      denialSteps = await processDeniedClaim(claimId, { source: 'manual', denialDate });
+      if (denialSteps.error) {
+        logger.error('Deny: the denial steps did not finish', { claimId, error: denialSteps.error });
       }
-    } catch (aiError) {
-      logger.error('Error generating AI appeal', { error: aiError instanceof Error ? aiError.message : String(aiError) });
+    } catch (stepError) {
+      logger.error('Deny: the denial steps failed', { claimId, error: stepError instanceof Error ? stepError.message : String(stepError) });
     }
 
     // Send claim denied email to practice admins (non-blocking)
@@ -3017,12 +3002,19 @@ router.post('/:id/deny', isAuthenticated, isAdminOrBilling, async (req: any, res
     res.json({
       message: 'Claim marked as denied',
       claim: updatedClaim,
-      appealGenerated: !!appealResult,
-      appeal: appealResult ? {
-        denialCategory: appealResult.denialCategory,
-        successProbability: appealResult.successProbability,
-        suggestedActions: appealResult.suggestedActions,
+      // True only when this request drafted the appeal.
+      appealGenerated: denialSteps?.appealCreated === true,
+      // The claim's appeal in the appeals list: the draft made just now, or
+      // the one that already existed and was kept.
+      appeal: denialSteps?.appealId != null ? {
+        id: denialSteps.appealId,
+        ready: denialSteps.appealCreated ? denialSteps.appealReady === true : null,
+        readinessIssues: denialSteps.appealReadinessIssues ?? null,
+        deadline: denialSteps.appealDeadline ?? null,
       } : null,
+      triage: denialSteps?.triage ?? null,
+      followUpCreated: denialSteps?.followUpCreated === true,
+      denialStepsError: denialSteps ? denialSteps.error ?? null : 'The triage and follow-up steps did not run.',
     });
   } catch (error) {
     logger.error('Error denying claim', { error: error instanceof Error ? error.message : String(error) });

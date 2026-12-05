@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { apiErrorMessage } from "@/lib/apiError";
+import { describeDenyOutcome } from "@/lib/denyOutcome";
 import { isUnauthorizedError } from "@/lib/authUtils";
 import { apiRequest } from "@/lib/queryClient";
 import {
@@ -1226,6 +1227,8 @@ export default function Claims() {
   const [selectedInsuranceForSession, setSelectedInsuranceForSession] = useState("");
   const [claimAppeals, setClaimAppeals] = useState<any[]>([]);
   const [loadingAppeals, setLoadingAppeals] = useState(false);
+  // Deny dialog: the date on the payer's denial (optional).
+  const [denialDate, setDenialDate] = useState("");
   const [showAppealLetter, setShowAppealLetter] = useState(false);
   const [claimLineItems, setClaimLineItems] = useState<any[]>([]);
   const [loadingLineItems, setLoadingLineItems] = useState(false);
@@ -2105,31 +2108,22 @@ export default function Claims() {
   });
 
   const denyClaimMutation = useMutation({
-    mutationFn: async ({ claimId, denialReason }: { claimId: number; denialReason: string }) => {
-      const response = await apiRequest("POST", `/api/claims/${claimId}/deny`, { denialReason });
+    mutationFn: async ({ claimId, denialReason, denialDate }: { claimId: number; denialReason: string; denialDate?: string }) => {
+      const response = await apiRequest("POST", `/api/claims/${claimId}/deny`, { denialReason, denialDate: denialDate || undefined });
       return response.json();
     },
     onSuccess: (data) => {
       invalidateClaims();
-      if (data.appealGenerated) {
-        toast({
-          title: "Claim Denied - AI Appeal Generated",
-          description: `Success probability: ${data.appeal?.successProbability}%`,
-        });
-      } else {
-        toast({
-          title: "Success",
-          description: "Claim marked as denied",
-        });
-      }
+      toast(describeDenyOutcome(data));
       setShowDenyDialog(false);
       setDenialReason("");
+      setDenialDate("");
       setSelectedClaim(null);
     },
-    onError: () => {
+    onError: (error: unknown) => {
       toast({
         title: "Error",
-        description: "Failed to deny claim",
+        description: apiErrorMessage(error, "Failed to deny claim"),
         variant: "destructive",
       });
     },
@@ -3889,13 +3883,27 @@ export default function Claims() {
                 placeholder="Enter reason for denial"
               />
             </div>
+            <div>
+              <Label htmlFor="deny-denial-date">Date on the denial (optional)</Label>
+              <Input
+                id="deny-denial-date"
+                type="date"
+                value={denialDate}
+                max={new Date().toLocaleDateString("en-CA")}
+                onChange={(e) => setDenialDate(e.target.value)}
+                data-testid="input-deny-denial-date"
+              />
+              <p className="text-xs text-slate-500 mt-1">
+                Used for the appeal filing deadline. Leave it blank if you do not have it yet; you can add it on the appeal.
+              </p>
+            </div>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setShowDenyDialog(false)}>
                 Cancel
               </Button>
               <Button
                 variant="destructive"
-                onClick={() => selectedClaim && denyClaimMutation.mutate({ claimId: selectedClaim.id, denialReason })}
+                onClick={() => selectedClaim && denyClaimMutation.mutate({ claimId: selectedClaim.id, denialReason, denialDate })}
                 disabled={denyClaimMutation.isPending || !denialReason}
               >
                 {denyClaimMutation.isPending ? "Saving..." : "Deny Claim"}
