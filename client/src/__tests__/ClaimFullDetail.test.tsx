@@ -45,7 +45,7 @@ const LINE_ITEMS = [
   { id: 11, cptCodeId: 1, cptCode: { code: '97110', description: 'Therapeutic Exercise' }, units: 2, rate: '100.00', amount: '200.00', dateOfService: '2026-11-18' },
 ];
 
-function renderDetail(claimOverrides: any = {}) {
+function renderDetail(claimOverrides: any = {}, props: { appeals?: any[] } = {}) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -66,13 +66,12 @@ function renderDetail(claimOverrides: any = {}) {
         claim={{ ...SNAPSHOT, ...claimOverrides }}
         lineItems={LINE_ITEMS}
         loadingLineItems={false}
-        appeals={[]}
+        appeals={props.appeals ?? []}
         loadingAppeals={false}
         getPatientName={() => 'Riley Nodob'}
         getInsuranceName={() => 'Aetna'}
         getStatusBadge={() => ''}
         submitSecondaryMutation={noop}
-        regenerateAppealMutation={noop}
         cptCodes={[]}
         onLineItemAdded={vi.fn()}
       />
@@ -193,14 +192,18 @@ describe('ClaimFullDetail appeals tab', () => {
     expect(screen.queryByText('Appeals are available for denied claims')).toBeNull();
   });
 
-  it("status 'denied' with no appeals shows the generate-an-appeal empty state", async () => {
+  it("status 'denied' with no appeals points to Create Appeal and offers no letter generator of its own", async () => {
     route('denied', []);
     renderDetail({ status: 'denied' });
     clickTab('tab-appeals');
 
-    expect(await screen.findByText('No appeal generated yet')).toBeInTheDocument();
+    expect(await screen.findByText('No appeal on this claim yet')).toBeInTheDocument();
+    expect(screen.getByTestId('link-create-appeal')).toHaveAttribute('href', '/appeals');
     expect(screen.queryByTestId('filed-appeals')).toBeNull();
     expect(screen.queryByText('Appeals are available for denied claims')).toBeNull();
+    expect(screen.queryByRole('button', { name: /generate/i })).toBeNull();
+    // Nothing on this tab asks the server to write a letter.
+    expect(mockApiRequest.mock.calls.filter(([method]: [string]) => method !== 'GET')).toEqual([]);
   });
 
   it("a draft claim with no appeals keeps the 'available for denied claims' copy", async () => {
@@ -211,13 +214,37 @@ describe('ClaimFullDetail appeals tab', () => {
     expect(await screen.findByText('Appeals are available for denied claims')).toBeInTheDocument();
   });
 
-  it("status 'denied' WITH a filed appeal shows the appeal above the AI recommendations", async () => {
+  it("status 'denied' WITH a filed appeal shows that appeal and nothing else", async () => {
     route('denied', FILED);
     renderDetail({ status: 'denied' });
     clickTab('tab-appeals');
 
     expect(await screen.findByTestId('filed-appeal-31')).toBeInTheDocument();
-    expect(screen.getByText('AI Appeal Recommendations')).toBeInTheDocument();
+    expect(screen.queryByText('AI Appeal Recommendations')).toBeNull();
+    expect(screen.queryByTestId('no-appeal-yet')).toBeNull();
+    expect(screen.queryByTestId('earlier-appeal-drafts')).toBeNull();
+    expect(screen.queryByRole('button', { name: /generate/i })).toBeNull();
+  });
+
+  it('drafts stored by the earlier flow stay readable, as notes, with no success rate and no generator', async () => {
+    route('denied', FILED);
+    renderDetail({ status: 'denied' }, {
+      appeals: [{
+        id: 8, status: 'pending', createdAt: '2026-10-01T12:00:00Z',
+        parsedNotes: { successProbability: 70, keyArguments: ['Progress is documented'], appealLetter: 'Dear payer, earlier letter text.', generatedAt: '2026-10-01T12:00:00Z' },
+      }],
+    });
+    clickTab('tab-appeals');
+
+    const earlier = await screen.findByTestId('earlier-appeal-drafts');
+    expect(earlier).toHaveTextContent('Earlier appeal drafts');
+    expect(earlier).toHaveTextContent('Keep them as notes only');
+    expect(earlier).toHaveTextContent('Progress is documented');
+    expect(earlier).not.toHaveTextContent(/success rate/i);
+    expect(earlier).not.toHaveTextContent('70%');
+    expect(screen.queryByRole('button', { name: /generate/i })).toBeNull();
+    // The filed appeal is still listed above them.
+    expect(await screen.findByTestId('filed-appeal-31')).toBeInTheDocument();
   });
 });
 

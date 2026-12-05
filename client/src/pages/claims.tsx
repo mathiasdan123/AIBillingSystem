@@ -125,7 +125,7 @@ function formatClearinghouseResponse(value: unknown): string {
   }
 }
 
-export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems, appeals, loadingAppeals, getPatientName, getInsuranceName, getStatusBadge, submitSecondaryMutation, regenerateAppealMutation, onEditInsurance, cptCodes, onLineItemAdded }: {
+export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems, appeals, loadingAppeals, getPatientName, getInsuranceName, getStatusBadge, submitSecondaryMutation, onEditInsurance, cptCodes, onLineItemAdded }: {
   claim: any;
   lineItems: any[];
   loadingLineItems: boolean;
@@ -135,7 +135,6 @@ export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems,
   getInsuranceName: (id: number) => string;
   getStatusBadge: (status: string) => string;
   submitSecondaryMutation: any;
-  regenerateAppealMutation: any;
   /** Reviewer fix: opens the InsuranceEditDialog for this claim's patient
    *  so insurance can be updated without leaving the claim screen. */
   onEditInsurance?: (patientId: number) => void;
@@ -1087,28 +1086,26 @@ export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems,
         )}
         {claim.status === 'denied' ? (
           <>
-            <div className="flex items-center justify-between">
-              <Label className="text-slate-700 font-semibold flex items-center gap-2">
-                <Scale className="w-4 h-4 text-blue-600" />
-                AI Appeal Recommendations
-              </Label>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => regenerateAppealMutation.mutate(claim.id)}
-                disabled={regenerateAppealMutation.isPending}
-              >
-                {regenerateAppealMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                <span className="ml-1">Regenerate</span>
-              </Button>
-            </div>
-
+            {/* Appeal letters are drafted in one place, Create Appeal on the
+                Appeals page, where they are built from the records on file
+                and checked for readiness. Drafts stored here by the earlier
+                flow stay readable; nothing new is written to that store. */}
             {loadingAppeals ? (
               <div className="flex items-center justify-center py-8">
                 <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
               </div>
             ) : appeals.length > 0 ? (
-              <div className="space-y-4">
+              <div className="space-y-4" data-testid="earlier-appeal-drafts">
+                <div>
+                  <Label className="text-slate-700 font-semibold flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-blue-600" />
+                    Earlier appeal drafts
+                  </Label>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Written before appeal letters were checked against the patient's records. Keep them as notes only. To prepare an appeal, use Create Appeal on the{" "}
+                    <Link href="/appeals" className="text-blue-600 hover:underline">Appeals page</Link>.
+                  </p>
+                </div>
                 {appeals.map((appeal: any) => (
                   <div key={appeal.id} className="bg-blue-50 rounded-lg p-4 border border-blue-200">
                     <div className="flex items-center justify-between mb-3">
@@ -1120,9 +1117,6 @@ export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems,
                           'bg-red-100 text-red-800'
                         }>
                           {appeal.status === 'pending' ? 'Pending' : appeal.status === 'sent' ? 'Sent' : appeal.status === 'completed' ? 'Won' : 'Failed'}
-                        </Badge>
-                        <Badge variant="outline" className="bg-card">
-                          {appeal.parsedNotes?.successProbability || 0}% Success Rate
                         </Badge>
                       </div>
                     </div>
@@ -1160,15 +1154,15 @@ export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems,
                   </div>
                 ))}
               </div>
-            ) : (
-              <div className="text-center py-6 bg-slate-50 rounded-lg">
+            ) : filedAppeals.length === 0 ? (
+              <div className="text-center py-6 bg-slate-50 rounded-lg" data-testid="no-appeal-yet">
                 <AlertCircle className="w-8 h-8 text-slate-400 mx-auto mb-2" />
-                <p className="text-sm text-slate-500">No appeal generated yet</p>
-                <Button variant="outline" size="sm" className="mt-2" onClick={() => regenerateAppealMutation.mutate(claim.id)} disabled={regenerateAppealMutation.isPending}>
-                  Generate Appeal
-                </Button>
+                <p className="text-sm text-slate-500">No appeal on this claim yet</p>
+                <Link href="/appeals" className="inline-block mt-2 text-sm text-blue-600 hover:underline" data-testid="link-create-appeal">
+                  Create an appeal on the Appeals page
+                </Link>
               </div>
-            )}
+            ) : null}
           </>
         ) : claim.status === 'appeal' && filedAppeals.length === 0 ? (
           <div className="text-center py-8">
@@ -2187,67 +2181,6 @@ export default function Claims() {
       setPredictingDenial(false);
     }
   };
-
-  // Mark appeal as sent
-  const markAppealSentMutation = useMutation({
-    mutationFn: async ({ claimId, appealId }: { claimId: number; appealId: number }) => {
-      const response = await apiRequest("POST", `/api/claims/${claimId}/appeals/${appealId}/sent`);
-      return response.json();
-    },
-    onSuccess: () => {
-      toast({ title: "Success", description: "Appeal marked as sent" });
-      if (selectedClaim) fetchAppeals(selectedClaim.id);
-    },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to update appeal", variant: "destructive" });
-    },
-  });
-
-  // Mark appeal as completed
-  const markAppealCompletedMutation = useMutation({
-    mutationFn: async ({ claimId, appealId }: { claimId: number; appealId: number }) => {
-      const response = await apiRequest("POST", `/api/claims/${claimId}/appeals/${appealId}/completed`);
-      return response.json();
-    },
-    onSuccess: () => {
-      toast({ title: "Success", description: "Appeal marked as completed (won)" });
-      if (selectedClaim) fetchAppeals(selectedClaim.id);
-      invalidateClaims();
-    },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to update appeal", variant: "destructive" });
-    },
-  });
-
-  // Mark appeal as failed
-  const markAppealFailedMutation = useMutation({
-    mutationFn: async ({ claimId, appealId }: { claimId: number; appealId: number }) => {
-      const response = await apiRequest("POST", `/api/claims/${claimId}/appeals/${appealId}/failed`);
-      return response.json();
-    },
-    onSuccess: () => {
-      toast({ title: "Appeal Failed", description: "Appeal marked as unsuccessful", variant: "destructive" });
-      if (selectedClaim) fetchAppeals(selectedClaim.id);
-    },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to update appeal", variant: "destructive" });
-    },
-  });
-
-  // Regenerate appeal
-  const regenerateAppealMutation = useMutation({
-    mutationFn: async (claimId: number) => {
-      const response = await apiRequest("POST", `/api/claims/${claimId}/regenerate-appeal`);
-      return response.json();
-    },
-    onSuccess: () => {
-      toast({ title: "Success", description: "New appeal generated" });
-      if (selectedClaim) fetchAppeals(selectedClaim.id);
-    },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to regenerate appeal", variant: "destructive" });
-    },
-  });
 
   // Copy appeal letter to clipboard
   const copyAppealLetter = (letter: string) => {
@@ -3817,7 +3750,6 @@ export default function Claims() {
               getInsuranceName={getInsuranceName}
               getStatusBadge={getStatusBadge}
               submitSecondaryMutation={submitSecondaryMutation}
-              regenerateAppealMutation={regenerateAppealMutation}
               onEditInsurance={(patientId) => setInsuranceFixPatientId(patientId)}
               cptCodes={cptCodes}
               onLineItemAdded={() => {

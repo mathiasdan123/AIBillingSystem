@@ -187,3 +187,15 @@ describe('POST /api/claims/:id/deny', () => {
     expect(pipelineMock).not.toHaveBeenCalled();
   });
 });
+
+describe('the separate letter route', () => {
+  it('is gone: a letter for a claim is drafted only through the shared path', async () => {
+    storageStub.getClaim.mockResolvedValue({ id: 42, practiceId: 1, claimNumber: 'CLM-42', status: 'denied', totalAmount: '216.00', patientId: 9 });
+
+    const res = await request(app()).post('/api/claims/42/regenerate-appeal').send({});
+
+    expect(res.status).toBe(404);
+    expect(generateMock).not.toHaveBeenCalled();
+    expect(storageStub.createReimbursementOptimization).not.toHaveBeenCalled();
+  });
+});

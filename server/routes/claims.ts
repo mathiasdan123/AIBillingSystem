@@ -10,9 +10,8 @@
  * - /api/claims/:id/authorization - Enter authorization number / release hold
  * - /api/claims/:id/check-status - Status verification
  * - /api/claims/:id/paid - Mark claim as paid
- * - /api/claims/:id/deny - Deny claim (with AI appeal generation)
+ * - /api/claims/:id/deny - Deny claim (then triage, appeal draft and follow-up)
  * - /api/claims/:id/appeals - Appeal management
- * - /api/claims/:id/regenerate-appeal - Regenerate AI appeal
  * - /api/claims/:id/submit-secondary - Submit claim to secondary insurance
  * - /api/claims/analytics/* - Claims analytics
  */
@@ -23,7 +22,6 @@ import { isAuthenticated } from '../replitAuth';
 import { validate } from '../middleware/validate';
 import { createClaimSchema } from '../validation/schemas';
 import { AiClaimOptimizer } from '../aiClaimOptimizer';
-import { appealGenerator } from '../aiAppealGenerator';
 import { parsePagination, paginatedResponse } from '../utils/pagination';
 import { listLifecycleClaims, type LifecycleStatus } from '../services/claimLifecycleService';
 import { getStediApiKeyForPractice } from '../services/stediService';
@@ -3146,76 +3144,10 @@ router.post('/:id/appeals/:appealId/failed', isAuthenticated, async (req: any, r
   }
 });
 
-// Regenerate appeal for a denied claim
-router.post('/:id/regenerate-appeal', isAuthenticated, async (req: any, res) => {
-  try {
-    const claimId = parseInt(req.params.id);
-    const practiceId = getAuthorizedPracticeId(req);
-
-    const claim = await storage.getClaim(claimId);
-    if (!claim) {
-      return res.status(404).json({ message: 'Claim not found' });
-    }
-
-    if (claim.status !== 'denied') {
-      return res.status(400).json({ message: 'Can only regenerate appeals for denied claims' });
-    }
-
-    const lineItems = await storage.getClaimLineItems(claimId);
-    const patient = await storage.getPatient(claim.patientId);
-    const practice = await storage.getPractice(practiceId);
-
-    if (!patient || !practice) {
-      return res.status(400).json({ message: 'Missing patient or practice data' });
-    }
-
-    const cptCodes = await storage.getCptCodes();
-    const icd10Codes = await storage.getIcd10Codes();
-
-    const enrichedLineItems = lineItems.map((item: any) => ({
-      ...item,
-      cptCode: cptCodes.find((c: any) => c.id === item.cptCodeId),
-      icd10Code: icd10Codes.find((c: any) => c.id === item.icd10CodeId),
-    }));
-
-    const appealResult = await appealGenerator.generateAppeal(
-      claim,
-      enrichedLineItems,
-      patient,
-      practice
-    );
-
-    const newAppeal = await storage.createReimbursementOptimization({
-      practiceId,
-      claimId,
-      originalAmount: claim.totalAmount,
-      optimizedAmount: claim.totalAmount,
-      improvementAmount: "0",
-      ourShareAmount: "0",
-      optimizationType: 'appeal',
-      optimizationNotes: JSON.stringify({
-        appealLetter: appealResult.appealLetter,
-        denialCategory: appealResult.denialCategory,
-        successProbability: appealResult.successProbability,
-        suggestedActions: appealResult.suggestedActions,
-        keyArguments: appealResult.keyArguments,
-        generatedAt: appealResult.generatedAt,
-      }),
-      status: 'pending',
-    });
-
-    res.json({
-      message: 'Appeal regenerated successfully',
-      appeal: {
-        id: newAppeal.id,
-        ...appealResult,
-      },
-    });
-  } catch (error) {
-    logger.error('Error regenerating appeal', { error: error instanceof Error ? error.message : String(error) });
-    res.status(500).json({ message: 'Failed to regenerate appeal' });
-  }
-});
+// Appeal letters are drafted in one place: POST /api/appeals and the denial
+// pipeline, both through services/appealDraftService. The route that wrote
+// a separate letter into reimbursement_optimizations from here is gone;
+// rows it stored earlier are still served by GET /:id/appeals above.
 
 // ==================== ANALYTICS ====================
 
