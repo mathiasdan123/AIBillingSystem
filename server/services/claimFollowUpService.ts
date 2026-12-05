@@ -30,6 +30,8 @@ type FollowUpType =
   | 'underpayment'
   // A payer reversed an earlier payment on the claim (835 claim status 22).
   | 'takeback_review'
+  // An appeal was sent: check for the payer's answer 30 days later.
+  | 'appeal_response'
   // A denied claim reopened to draft for correction: the biller fixes the
   // claim and resubmits (837P frequency 7). Replaces denial_appeal on reopen.
   | 'correction_resubmit';

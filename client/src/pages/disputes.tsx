@@ -27,7 +27,13 @@ export interface DisputeItem {
   verdict: { verdict: string; label: string; codes: string[]; setByBiller: boolean } | null;
   likelyNotDispute: boolean;
   nextStep: string;
-  appeal: { id: number; status: string; level: string; readinessIssueCount: number } | null;
+  appeal: {
+    id: number;
+    status: string;
+    level: string;
+    readinessIssueCount: number;
+    sent?: { method: string | null; sentDate: string; confirmationNumber: string | null; followUpBy: string; followUpDue: boolean } | null;
+  } | null;
   deadline: string | null;
   deadlineBasis: string | null;
   deadlineEstimated: boolean;

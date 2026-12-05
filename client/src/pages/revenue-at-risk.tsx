@@ -82,6 +82,7 @@ const FOLLOW_UP_LABEL: Record<string, string> = {
   missing_info: "Missing info",
   underpayment: "Underpaid claim",
   takeback_review: "Takeback — review",
+  appeal_response: "Appeal — check for payer answer",
   correction_resubmit: "Correction — resubmit",
 };
 

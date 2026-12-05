@@ -18,6 +18,7 @@ import { describeDeadlineBasis } from './appealGroundingService';
 import { storedTriageFromEvents, triageFromStored, type DenialVerdict } from './denialTriageService';
 import { getBusinessTimeZone, zonedDateString } from '../utils/timezone';
 import { TAKEBACK_FOLLOW_UP_TYPE, latestTakebackFromEvents } from './takebackRecord';
+import { describeSubmission, latestSubmissionsByAppeal, responseDueDate, type AppealSubmissionMethod } from './appealSubmissionService';
 
 export type DisputeKind = 'denial' | 'underpayment' | 'takeback';
 
@@ -41,6 +42,15 @@ export interface DisputeAppeal {
   level: string;
   /** How many readiness items are open on a draft. 0 for a ready or sent appeal. */
   readinessIssueCount: number;
+  /** How and when it was sent, where the biller recorded that. Null before sending or when nothing was recorded. */
+  sent: {
+    method: AppealSubmissionMethod | null;
+    sentDate: string;
+    confirmationNumber: string | null;
+    /** The day to call the payer if nothing has come back: the sending day plus 30. */
+    followUpBy: string;
+    followUpDue: boolean;
+  } | null;
 }
 
 export interface DisputeQueueItem {
@@ -186,6 +196,12 @@ function denialNextStep(
         ? `Complete ${n} ${n === 1 ? 'item' : 'items'} on appeal #${appeal.id}, then send it${by}.`
         : `Finish appeal #${appeal.id} and send it${by}.`;
     }
+    if (appeal.sent) {
+      const sent = `Appeal #${appeal.id} was sent ${describeSubmission({ ...appeal.sent, sentTo: null, note: null })}.`;
+      return appeal.sent.followUpDue
+        ? `${sent} No answer is on record and ${appeal.sent.followUpBy} has passed: call the payer for status. Record the outcome when it arrives.`
+        : `${sent} If the payer has not answered by ${appeal.sent.followUpBy}, call for status. Record the outcome when it arrives.`;
+    }
     return `Appeal #${appeal.id} is with the payer (${appeal.status.replace(/_/g, ' ')}). Record the outcome when it arrives.`;
   }
   if (!verdict) return 'Read the denial reason and decide: correct and resend, or appeal.';
@@ -311,12 +327,25 @@ export function assembleDisputeQueue(input: {
 
     const appealRow = pickAppeal(appealsByClaim.get(row.claimId) ?? []);
     const issues = Array.isArray(appealRow?.readinessIssues) ? (appealRow!.readinessIssues as unknown[]).length : 0;
+    const sentRecord = appealRow && appealRow.status !== 'draft' && appealRow.status !== 'ready'
+      ? latestSubmissionsByAppeal(eventsByClaim.get(row.claimId) ?? []).get(appealRow.id) ?? null
+      : null;
+    const followUpBy = sentRecord ? responseDueDate(sentRecord.sentDate) : null;
     const appeal: DisputeAppeal | null = appealRow
       ? {
           id: appealRow.id,
           status: appealRow.status,
           level: appealRow.appealLevel ?? 'initial',
           readinessIssueCount: appealRow.status === 'draft' ? issues : 0,
+          sent: sentRecord && followUpBy
+            ? {
+                method: sentRecord.method,
+                sentDate: sentRecord.sentDate,
+                confirmationNumber: sentRecord.confirmationNumber,
+                followUpBy,
+                followUpDue: daysBetween(today, followUpBy) < 0,
+              }
+            : null,
         }
       : null;
     // A deadline matters until the appeal is sent; after that the row waits on the payer.
@@ -469,8 +498,8 @@ export async function getDisputeQueue(practiceId: number): Promise<DisputeQueue>
           notInArray(appeals.status, CLOSED_APPEAL_STATUSES),
         ),
       )) as DisputeAppealRow[];
-    // Only the events a verdict is read from: the verdict notes, and the two
-    // that start a new round.
+    // Only the events a row is read from: the verdict and takeback notes,
+    // the two that start a new round, and the record of an appeal being sent.
     eventRows = (await db
       .select({ claimId: claimEvents.claimId, eventType: claimEvents.eventType, metadata: claimEvents.metadata })
       .from(claimEvents)
@@ -478,7 +507,7 @@ export async function getDisputeQueue(practiceId: number): Promise<DisputeQueue>
         and(
           eq(claimEvents.practiceId, practiceId),
           inArray(claimEvents.claimId, denialClaimIds),
-          inArray(claimEvents.eventType, ['note_added', 'reopened', 'submitted']),
+          inArray(claimEvents.eventType, ['note_added', 'reopened', 'submitted', 'appeal_submitted']),
         ),
       )
       .orderBy(asc(claimEvents.createdAt), asc(claimEvents.id))) as DisputeEventRow[];

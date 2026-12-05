@@ -9,7 +9,8 @@
  * - GET /api/appeals/:id - Get single appeal
  * - POST /api/appeals - Create new appeal from denied claim
  * - PATCH /api/appeals/:id - Update appeal
- * - POST /api/appeals/:id/submit - Submit appeal to payer
+ * - GET /api/appeals/:id/packet.pdf - The appeal as one PDF to send
+ * - POST /api/appeals/:id/submit - Record that the appeal was sent, and how
  * - POST /api/appeals/:id/resolve - Resolve appeal (won/lost/partial)
  * - POST /api/appeals/:id/escalate - Escalate appeal to next level
  * - POST /api/appeals/:id/regenerate-letter - Regenerate AI appeal letter
@@ -35,6 +36,15 @@ import {
 import { appealReadinessFor, buildAppealLetterContext, prepareAppealDraft } from '../services/appealDraftService';
 import logger from '../services/logger';
 import { recordClaimEvent, clip } from '../services/claimEventService';
+import { appealPacketFileName, loadAppealPacket, renderAppealPacketPdf } from '../services/appealPacketService';
+import {
+  closeAppealResponseReminders,
+  describeSubmission,
+  ensureAppealResponseReminder,
+  loadSubmissionsForClaims,
+  parseAppealSubmission,
+} from '../services/appealSubmissionService';
+import { getBusinessTimeZone, zonedDateString } from '../utils/timezone';
 
 const router = Router();
 
@@ -171,6 +181,8 @@ router.get('/appeals', isAuthenticated, async (req: any, res) => {
       Array.from(appealsClaimsMap.values()).map(c => c.patientId).filter((id): id is number => id != null)
     ));
     const appealPatientsMap = await storage.getPatientsByIds(appealPatientIds);
+    // How and when each appeal was sent, where that was recorded.
+    const submissions = await loadSubmissionsForClaims(practiceId, appealClaimIds);
     const enrichedAppeals = appeals.map((appeal: any) => {
       const claim = appealsClaimsMap.get(appeal.claimId);
       const patient = claim?.patientId ? appealPatientsMap.get(claim.patientId) : undefined;
@@ -178,6 +190,7 @@ router.get('/appeals', isAuthenticated, async (req: any, res) => {
         ...appeal,
         deadlineBasis: describeDeadlineBasis(appeal),
         readinessIssues: Array.isArray(appeal.readinessIssues) ? appeal.readinessIssues : [],
+        submission: submissions.get(appeal.id) ?? null,
         claim: claim ? {
           id: claim.id,
           claimNumber: claim.claimNumber,
@@ -205,9 +218,11 @@ router.get('/appeals/:id', isAuthenticated, async (req: any, res) => {
     // Enrich with claim and patient info
     const claim = await storage.getClaim(appeal.claimId);
     const patient = claim?.patientId ? await storage.getPatient(claim.patientId) : null;
+    const submissions = await loadSubmissionsForClaims(appeal.practiceId, [appeal.claimId]);
 
     res.json({
       ...appeal,
+      submission: submissions.get(appeal.id) ?? null,
       // Where the filing deadline came from, for the drawer ("Denial date +
       // 180 days (payer plan appeal rights)" / "estimated — verify").
       deadlineBasis: describeDeadlineBasis(appeal as any),
@@ -425,7 +440,35 @@ router.patch('/appeals/:id', isAuthenticated, async (req: any, res) => {
   }
 });
 
-// Submit appeal to payer
+// The appeal as one PDF: the letter, a claim summary, the payer's remittance
+// lines for the claim, and the list of enclosures. Read-only.
+router.get('/appeals/:id/packet.pdf', isAuthenticated, async (req: any, res) => {
+  try {
+    const appealId = Number(req.params.id);
+    if (!Number.isInteger(appealId) || appealId <= 0) {
+      return res.status(404).json({ message: 'Appeal not found' });
+    }
+    const appeal = await loadAppealForCaller(req, res, appealId);
+    if (!appeal) return;
+
+    const content = await loadAppealPacket(appeal.practiceId, appeal, zonedDateString(new Date(), getBusinessTimeZone()));
+    if (!content) {
+      return res.status(404).json({ message: 'Appeal not found' });
+    }
+    const pdf = await renderAppealPacketPdf(content);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${appealPacketFileName(content)}"`);
+    // Patient details: never kept by a browser or a proxy.
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Appeal-Packet-Ready', content.notReady.length === 0 ? 'true' : 'false');
+    res.send(pdf);
+  } catch (error) {
+    logger.error('Error building appeal packet', { error: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ message: 'Failed to build the appeal packet' });
+  }
+});
+
+// Record that the appeal was sent to the payer, and how
 router.post('/appeals/:id/submit', isAuthenticated, async (req: any, res) => {
   try {
     const appealId = parseInt(req.params.id);
@@ -436,24 +479,67 @@ router.post('/appeals/:id/submit', isAuthenticated, async (req: any, res) => {
     if (!appeal.appealLetter) {
       return res.status(400).json({ message: 'Appeal letter is required before submission' });
     }
+    if (['won', 'lost', 'partial'].includes(appeal.status)) {
+      return res.status(409).json({ message: 'This appeal already has an outcome recorded.' });
+    }
+
+    // How it was sent, on what day, and the confirmation number. An empty
+    // body still works and records only that it was sent today.
+    const today = zonedDateString(new Date(), getBusinessTimeZone());
+    const parsed = parseAppealSubmission(req.body, today);
+    if (!parsed.ok) {
+      return res.status(400).json({ message: parsed.message });
+    }
+    const submission = parsed.value;
+    const detailed = submission.method != null || submission.confirmationNumber != null || submission.sentTo != null || submission.sentDate !== today;
+
+    // The timeline note is the only place the proof of sending is kept, so
+    // it is written first and directly: if it cannot be written the appeal
+    // is not marked sent, and the biller is told to try again.
+    const createEvent = (storage as any).createClaimEvent;
+    if (typeof createEvent === 'function') {
+      try {
+        await createEvent.call(storage, {
+          claimId: appeal.claimId,
+          practiceId: appeal.practiceId,
+          eventType: 'appeal_submitted',
+          summary: clip(
+            detailed
+              ? `Appeal #${appealId} (${appeal.appealLevel}) sent to payer ${describeSubmission(submission)}${submission.sentTo ? `, to ${submission.sentTo}` : ''}`
+              : `Appeal #${appealId} (${appeal.appealLevel}) submitted to payer`,
+          ),
+          metadata: { appealId, appealLevel: appeal.appealLevel, submission },
+          createdBy: req.user?.claims?.sub ?? null,
+        });
+      } catch (error) {
+        logger.error('Appeal sending could not be recorded', { appealId, error: error instanceof Error ? error.message : String(error) });
+        return res.status(500).json({ message: 'The sending could not be recorded. Nothing was changed; please try again.' });
+      }
+    }
 
     const updatedAppeal = await storage.updateAppealRecord(appealId, {
       status: 'submitted',
-      submittedDate: new Date(),
+      // A day earlier than today is stored at midday UTC so it reads as the
+      // same calendar day in every US time zone.
+      submittedDate: submission.sentDate === today ? new Date() : new Date(`${submission.sentDate}T12:00:00Z`),
     });
 
-    await recordClaimEvent({
-      claimId: appeal.claimId,
+    const claim = await storage.getClaim(appeal.claimId);
+    const reminder = await ensureAppealResponseReminder({
       practiceId: appeal.practiceId,
-      eventType: 'appeal_submitted',
-      summary: `Appeal #${appealId} (${appeal.appealLevel}) submitted to payer`,
-      metadata: { appealId, appealLevel: appeal.appealLevel },
-      createdBy: req.user?.claims?.sub,
+      claimId: appeal.claimId,
+      appealId,
+      claimLabel: claim?.claimNumber || String(appeal.claimId),
+      submission,
     });
 
     res.json({
-      message: 'Appeal marked as submitted',
+      message: reminder.error
+        ? 'Appeal marked as submitted. The follow-up task could not be created; add a reminder to check with the payer.'
+        : `Appeal marked as submitted. A task to check for the payer's answer is due ${reminder.dueDate}.`,
       appeal: updatedAppeal,
+      submission: { appealId, ...submission },
+      followUp: { dueDate: reminder.dueDate, created: reminder.created, updated: reminder.updated, error: reminder.error ?? null },
     });
   } catch (error) {
     logger.error('Error submitting appeal', { error: error instanceof Error ? error.message : String(error) });
@@ -500,6 +586,9 @@ router.post('/appeals/:id/resolve', isAuthenticated, async (req: any, res) => {
     // Idempotent — safe if the route fires twice. Non-blocking on its own
     // errors (logged inside the service).
     await recordAppealOutcome(appealId);
+
+    // The payer has answered: the "check for an answer" task is done.
+    await closeAppealResponseReminders(appeal.practiceId, appeal.claimId, req.user?.claims?.sub ?? null);
 
     await recordClaimEvent({
       claimId: appeal.claimId,

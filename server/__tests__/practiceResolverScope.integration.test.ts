@@ -650,6 +650,143 @@ run('route files on the shared practice helper, against real Postgres', () => {
       expect((await request(app).get('/api/disputes/queue')).status).toBe(401);
     });
 
+    describe('sending an appeal', () => {
+      let strayAppeal: number;
+      let remitA: number;
+      let remitB: number;
+      const binary = (res: any, cb: any) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => cb(null, Buffer.concat(chunks)));
+      };
+
+      beforeAll(async () => {
+        const { default: appealsRouter } = await import('../routes/appeals');
+        const { requireFinancialRole } = await import('../middleware/financial-access');
+        app.use('/api/appeals', requireFinancialRole);
+        app.use('/api', appealsRouter);
+
+        strayAppeal = (await q('SELECT id FROM appeals WHERE practice_id = $1 AND claim_id = $2', [PRACTICE_A, claimOf[PRACTICE_B][0]]))[0].id;
+        await q("UPDATE appeals SET appeal_letter = 'Letter TAG-' || practice_id WHERE claim_id = ANY($1)", [[claimOf[PRACTICE_A][0], claimOf[PRACTICE_B][0]]]);
+        const remit = async (practiceId: number, payer: string) =>
+          (await q(
+            "INSERT INTO remittance_advice (practice_id, received_date, payer_name, check_number, total_payment_amount) VALUES ($1, '2026-11-16', $2, $3, 0) RETURNING id",
+            [practiceId, payer, `EFT-${payer}`],
+          ))[0].id as number;
+        remitA = await remit(PRACTICE_A, 'PAYER-OWN');
+        remitB = await remit(PRACTICE_B, 'PAYER-OTHER');
+        // Practice A's claim on its own remittance, and (a row that should
+        // never exist) the same claim on practice B's remittance.
+        for (const [remittanceId, cpt] of [[remitA, 'OWN01'], [remitB, 'OTH01']] as const) {
+          await q(
+            `INSERT INTO remittance_line_items (remittance_id, claim_id, patient_name, cpt_code, charged_amount, paid_amount, claim_status_code, status, adjustment_reason_codes)
+             VALUES ($1, $2, 'Fake patient', $3, 100, 0, '4', 'matched', '[{"code":"CO-50","description":"Not medically necessary"}]'::jsonb)`,
+            [remittanceId, claimOf[PRACTICE_A][0], cpt],
+          );
+        }
+      }, 60_000);
+
+      afterAll(async () => {
+        await q('DELETE FROM remittance_line_items WHERE remittance_id = ANY($1)', [[remitA, remitB]]);
+        await q('DELETE FROM remittance_advice WHERE id = ANY($1)', [[remitA, remitB]]);
+        await q("DELETE FROM claim_follow_ups WHERE follow_up_type = 'appeal_response' AND practice_id = ANY($1)", [[PRACTICE_A, PRACTICE_B]]);
+        await q("DELETE FROM claim_events WHERE event_type = 'appeal_submitted' AND practice_id = ANY($1)", [[PRACTICE_A, PRACTICE_B]]);
+        await q("UPDATE appeals SET status = 'draft', submitted_date = NULL WHERE id = ANY($1)", [[appealOf[PRACTICE_A], appealOf[PRACTICE_B]]]);
+      });
+
+      it("the packet carries the practice's own remittance lines and no other practice's", async () => {
+        const { loadAppealPacket } = await import('../services/appealPacketService');
+        const own = (await q('SELECT * FROM appeals WHERE id = $1', [appealOf[PRACTICE_A]]))[0];
+        const appeal = { id: own.id, claimId: own.claim_id, practiceId: own.practice_id, appealLevel: own.appeal_level, appealLetter: own.appeal_letter, readinessIssues: own.readiness_issues, deadlineDate: own.deadline_date };
+        const content = await loadAppealPacket(PRACTICE_A, appeal, '2026-12-05');
+        expect(content).not.toBeNull();
+        expect(content!.remittanceLines.map((l) => [l.payerName, l.cptCode])).toEqual([['PAYER-OWN', 'OWN01']]);
+        expect(content!.remittanceLines[0]).toMatchObject({ claimStatus: '4 (Denied)', reasonCodes: ['CO-50: Not medically necessary'], checkNumber: 'EFT-PAYER-OWN' });
+        expect(content!.claim.patientName).toBe('Fake TAG-AAA patient');
+
+        // The same appeal read as another practice, and an appeal row that
+        // points at another practice's claim: nothing.
+        expect(await loadAppealPacket(PRACTICE_B, appeal, '2026-12-05')).toBeNull();
+        expect(await loadAppealPacket(PRACTICE_A, { ...appeal, id: strayAppeal, claimId: claimOf[PRACTICE_B][0] }, '2026-12-05')).toBeNull();
+      });
+
+      it("downloads the caller's own packet and refuses anyone else's", async () => {
+        const own = await asAdminA.get(`/api/appeals/${appealOf[PRACTICE_A]}/packet.pdf`).buffer(true).parse(binary);
+        expect(own.status).toBe(200);
+        expect(own.headers['content-type']).toBe('application/pdf');
+        expect(own.headers['cache-control']).toBe('no-store');
+        expect((own.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+        for (const [agent, id, who] of [
+          [asAdminA, appealOf[PRACTICE_B], "another practice's appeal"],
+          [asAdminA, strayAppeal, "an appeal on another practice's claim"],
+          [asAdminB, appealOf[PRACTICE_A], 'the other way round'],
+        ] as const) {
+          const res = await agent.get(`/api/appeals/${id}/packet.pdf`);
+          expect(res.status, who).toBe(404);
+          expect(res.headers['content-type'], who).toMatch(/json/);
+          expect(res.text, who).not.toContain('TAG-');
+        }
+        expect((await asTherapistB.get(`/api/appeals/${appealOf[PRACTICE_B]}/packet.pdf`)).status).toBe(403);
+        expect((await request(app).get(`/api/appeals/${appealOf[PRACTICE_A]}/packet.pdf`)).status).toBe(401);
+      });
+
+      it('records how it was sent for the caller only, opens one follow-up task, and shows it in the queue', async () => {
+        const sent = { method: 'fax', sentDate: '2026-12-03', confirmationNumber: 'FX-TAG-AAA', sentTo: '800-555-0100' };
+        const state = async () => ({
+          events: (await q("SELECT practice_id, claim_id FROM claim_events WHERE event_type = 'appeal_submitted' ORDER BY id")).map((r: any) => [r.practice_id, r.claim_id]),
+          tasks: (await q("SELECT practice_id, claim_id, status FROM claim_follow_ups WHERE follow_up_type = 'appeal_response' ORDER BY id")).map((r: any) => [r.practice_id, r.claim_id, r.status]),
+          statuses: (await q('SELECT id, status FROM appeals WHERE id = ANY($1) ORDER BY id', [[appealOf[PRACTICE_A], appealOf[PRACTICE_B]]])).map((r: any) => r.status),
+        });
+        const before = await state();
+        expect(before).toEqual({ events: [], tasks: [], statuses: ['draft', 'draft'] });
+
+        // Another practice cannot record a sending on this appeal.
+        const wrong = await asAdminB.post(`/api/appeals/${appealOf[PRACTICE_A]}/submit`).send(sent);
+        expect(wrong.status).toBe(404);
+        expect(await state()).toEqual(before);
+
+        const res = await asAdminA.post(`/api/appeals/${appealOf[PRACTICE_A]}/submit`).send(sent);
+        expect(res.status).toBe(200);
+        expect(res.body.followUp).toMatchObject({ dueDate: '2027-01-02', created: true, error: null });
+        expect(await state()).toEqual({
+          events: [[PRACTICE_A, claimOf[PRACTICE_A][0]]],
+          tasks: [[PRACTICE_A, claimOf[PRACTICE_A][0], 'pending']],
+          statuses: ['submitted', 'draft'],
+        });
+        const stored = (await q("SELECT metadata, summary FROM claim_events WHERE event_type = 'appeal_submitted'"))[0];
+        expect(stored.metadata.submission).toEqual({ method: 'fax', sentDate: '2026-12-03', confirmationNumber: 'FX-TAG-AAA', sentTo: '800-555-0100', note: null });
+        const task = (await q("SELECT due_date FROM claim_follow_ups WHERE follow_up_type = 'appeal_response'"))[0];
+        expect(new Date(task.due_date).toISOString().slice(0, 10)).toBe('2027-01-02');
+
+        // Sending again moves the same task; it does not open a second.
+        const again = await asAdminA.post(`/api/appeals/${appealOf[PRACTICE_A]}/submit`).send({ ...sent, sentDate: '2026-12-04' });
+        expect(again.body.followUp).toMatchObject({ dueDate: '2027-01-03', created: false, updated: true });
+        expect((await state()).tasks).toHaveLength(1);
+
+        // The appeal list and the dispute queue show it to its own practice only.
+        const listA = await asAdminA.get('/api/appeals');
+        expect((listA.body as any[]).find((a) => a.id === appealOf[PRACTICE_A]).submission).toMatchObject({ method: 'fax', sentDate: '2026-12-04', confirmationNumber: 'FX-TAG-AAA' });
+        const listB = await asAdminB.get('/api/appeals');
+        expect(listB.text).not.toContain('FX-TAG-AAA');
+        expect((listB.body as any[]).every((a) => a.submission == null)).toBe(true);
+
+        const queueA = await asAdminA.get('/api/disputes/queue');
+        const row = (queueA.body.items as any[]).find((i) => i.appeal?.id === appealOf[PRACTICE_A]);
+        expect(row.appeal.sent).toMatchObject({ method: 'fax', sentDate: '2026-12-04', confirmationNumber: 'FX-TAG-AAA', followUpBy: '2027-01-03' });
+        expect(row.nextStep).toMatch(/^Appeal #\d+ was sent by fax on 2026-12-04, confirmation FX-TAG-AAA\./);
+        const queueB = await asAdminB.get('/api/disputes/queue');
+        expect(queueB.text).not.toContain('FX-TAG-AAA');
+
+        // Closing the task is scoped the same way.
+        const { closeAppealResponseReminders } = await import('../services/appealSubmissionService');
+        expect(await closeAppealResponseReminders(PRACTICE_B, claimOf[PRACTICE_A][0])).toBe(0);
+        expect((await state()).tasks).toEqual([[PRACTICE_A, claimOf[PRACTICE_A][0], 'pending']]);
+        expect(await closeAppealResponseReminders(PRACTICE_A, claimOf[PRACTICE_A][0])).toBe(1);
+        expect((await state()).tasks).toEqual([[PRACTICE_A, claimOf[PRACTICE_A][0], 'completed']]);
+      });
+    });
+
     it('a takeback is noted on its own claim, opens one task, and shows in that practice only', async () => {
       const { applyRemittanceTakeback } = await import('../services/eraTakebackService');
       const paidClaim = (await q("SELECT id FROM claims WHERE claim_number = 'TAG-AAA-underpaid'"))[0].id as number;

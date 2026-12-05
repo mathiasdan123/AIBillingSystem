@@ -11,7 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
-import { daysUntilDateOnly, formatDateOnly } from "@/lib/dateOnly";
+import { daysUntilDateOnly, formatDateOnly, todayDateInput } from "@/lib/dateOnly";
 import {
   AlertCircle, CheckCircle, Clock, XCircle, DollarSign,
   FileText, TrendingUp, ArrowRight, RefreshCw, Loader2,
@@ -65,6 +65,8 @@ interface Appeal {
   } | null;
   // Why the letter is not ready to send. Empty = ready.
   readinessIssues?: string[];
+  // How and when it was sent, where the biller recorded that.
+  submission?: AppealSubmission | null;
   submittedDate: string | null;
   resolvedDate: string | null;
   appealedAmount: string | null;
@@ -83,6 +85,41 @@ interface Appeal {
   };
   patientName?: string;
 }
+
+export interface AppealSubmission {
+  method: string | null;
+  sentDate: string;
+  confirmationNumber: string | null;
+  sentTo: string | null;
+  note: string | null;
+}
+
+export const SUBMISSION_METHODS: Array<{ value: string; label: string; confirmationLabel: string }> = [
+  { value: "portal", label: "Payer portal", confirmationLabel: "Portal reference number" },
+  { value: "fax", label: "Fax", confirmationLabel: "Fax confirmation number" },
+  { value: "mail", label: "Mail", confirmationLabel: "Tracking number (certified mail)" },
+  { value: "email", label: "Email", confirmationLabel: "Confirmation or reference number" },
+  { value: "phone", label: "Phone", confirmationLabel: "Call reference number" },
+  { value: "other", label: "Other", confirmationLabel: "Confirmation or reference number" },
+];
+
+/** "Fax on Dec 3, 2026 · confirmation 12345" */
+export function describeAppealSubmission(submission: AppealSubmission): string {
+  const method = SUBMISSION_METHODS.find((m) => m.value === submission.method)?.label;
+  const parts = [`${method ? `${method} on ` : ""}${formatDateOnly(submission.sentDate)}`];
+  if (submission.confirmationNumber) parts.push(`confirmation ${submission.confirmationNumber}`);
+  if (submission.sentTo) parts.push(`to ${submission.sentTo}`);
+  return parts.join(" · ");
+}
+
+interface SendForm {
+  method: string;
+  sentDate: string;
+  confirmationNumber: string;
+  sentTo: string;
+  note: string;
+}
+const emptySendForm = (): SendForm => ({ method: "", sentDate: todayDateInput(), confirmationNumber: "", sentTo: "", note: "" });
 
 /** What the biller tells us at Create Appeal that no record can supply. */
 interface CreateAppealForm {
@@ -129,6 +166,9 @@ export default function Appeals() {
   const [showDetailSheet, setShowDetailSheet] = useState(false);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [showResolveDialog, setShowResolveDialog] = useState(false);
+  const [showSendDialog, setShowSendDialog] = useState(false);
+  const [sendForm, setSendForm] = useState<SendForm>(emptySendForm());
+  const [downloadingPacket, setDownloadingPacket] = useState(false);
   const [editedLetter, setEditedLetter] = useState("");
   const [editedNotes, setEditedNotes] = useState("");
   const [editedDeadline, setEditedDeadline] = useState("");
@@ -273,17 +313,25 @@ export default function Appeals() {
 
   // Submit appeal mutation
   const submitAppealMutation = useMutation({
-    mutationFn: async (id: number) => {
-      const response = await apiRequest("POST", `/api/appeals/${id}/submit`);
+    mutationFn: async ({ id, form }: { id: number; form: SendForm }) => {
+      const response = await apiRequest("POST", `/api/appeals/${id}/submit`, {
+        method: form.method || undefined,
+        sentDate: form.sentDate || undefined,
+        confirmationNumber: form.confirmationNumber.trim() || undefined,
+        sentTo: form.sentTo.trim() || undefined,
+        note: form.note.trim() || undefined,
+      });
       return response.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ['/api/appeals'] });
       queryClient.invalidateQueries({ queryKey: ['/api/appeals/dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/disputes/queue'] });
       toast({
         title: "Appeal Submitted",
-        description: "Appeal marked as submitted to payer",
+        description: data?.message || "Appeal marked as submitted to payer",
       });
+      setShowSendDialog(false);
       setShowDetailSheet(false);
     },
     onError: (error: any) => {
@@ -294,6 +342,35 @@ export default function Appeals() {
       });
     },
   });
+
+  // The appeal as one PDF: letter, claim summary, remittance lines, enclosures.
+  const downloadPacket = async (appeal: Appeal) => {
+    setDownloadingPacket(true);
+    try {
+      const res = await fetch(`/api/appeals/${appeal.id}/packet.pdf`, { credentials: "include" });
+      if (!res.ok) throw new Error("The packet could not be built");
+      const named = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = named?.[1] || `appeal-${appeal.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      if (res.headers.get("X-Appeal-Packet-Ready") === "false") {
+        toast({
+          title: "Draft packet downloaded",
+          description: "This appeal is not ready to send. Every page is marked DRAFT and the first page lists what is open.",
+        });
+      }
+    } catch (error: any) {
+      toast({ title: "Error", description: error?.message || "The packet could not be built", variant: "destructive" });
+    } finally {
+      setDownloadingPacket(false);
+    }
+  };
 
   // Resolve appeal mutation
   const resolveAppealMutation = useMutation({
@@ -899,6 +976,98 @@ export default function Appeals() {
           </DialogContent>
         </Dialog>
 
+        {/* How the appeal was sent */}
+        <Dialog open={showSendDialog} onOpenChange={setShowSendDialog}>
+          <DialogContent data-testid="dialog-send-appeal">
+            <DialogHeader>
+              <DialogTitle>Record that this appeal was sent</DialogTitle>
+              <DialogDescription>
+                This does not send anything. Send the packet to the payer yourself, then record how it went out.
+                If the payer later says it never arrived, this is your proof.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4">
+              {selectedAppeal && (selectedAppeal.readinessIssues?.length ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" data-testid="send-not-ready-warning">
+                  <p className="font-medium">This letter is not marked ready.</p>
+                  <p>
+                    {selectedAppeal.readinessIssues!.length} {selectedAppeal.readinessIssues!.length === 1 ? "item is" : "items are"} still open.
+                    Only record it as sent if it really went to the payer.
+                  </p>
+                </div>
+              )}
+              <div>
+                <Label id="send-method-label">How was it sent?</Label>
+                <div className="mt-1 flex flex-wrap gap-2" role="group" aria-labelledby="send-method-label">
+                  {SUBMISSION_METHODS.map((m) => (
+                    <Button
+                      key={m.value}
+                      type="button"
+                      size="sm"
+                      variant={sendForm.method === m.value ? "default" : "outline"}
+                      aria-pressed={sendForm.method === m.value}
+                      onClick={() => setSendForm((f) => ({ ...f, method: m.value }))}
+                      data-testid={`send-method-${m.value}`}
+                    >
+                      {m.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <Label htmlFor="send-date">Date sent</Label>
+                <Input
+                  id="send-date"
+                  type="date"
+                  max={todayDateInput()}
+                  value={sendForm.sentDate}
+                  onChange={(e) => setSendForm((f) => ({ ...f, sentDate: e.target.value }))}
+                  data-testid="input-send-date"
+                />
+              </div>
+              <div>
+                <Label htmlFor="send-confirmation">
+                  {SUBMISSION_METHODS.find((m) => m.value === sendForm.method)?.confirmationLabel || "Confirmation or reference number"} (optional)
+                </Label>
+                <Input
+                  id="send-confirmation"
+                  maxLength={100}
+                  value={sendForm.confirmationNumber}
+                  onChange={(e) => setSendForm((f) => ({ ...f, confirmationNumber: e.target.value }))}
+                  data-testid="input-send-confirmation"
+                />
+              </div>
+              <div>
+                <Label htmlFor="send-to">Where it was sent (optional)</Label>
+                <Input
+                  id="send-to"
+                  maxLength={200}
+                  placeholder="Fax number, address or portal"
+                  value={sendForm.sentTo}
+                  onChange={(e) => setSendForm((f) => ({ ...f, sentTo: e.target.value }))}
+                  data-testid="input-send-to"
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                A task to check for the payer's answer will be added to the work queue, due 30 days after the date sent.
+              </p>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setShowSendDialog(false)}>
+                Cancel
+              </Button>
+              <Button
+                onClick={() => selectedAppeal && submitAppealMutation.mutate({ id: selectedAppeal.id, form: sendForm })}
+                disabled={submitAppealMutation.isPending || !sendForm.method || !sendForm.sentDate || sendForm.sentDate > todayDateInput()}
+                data-testid="button-confirm-sent"
+              >
+                {submitAppealMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                Record as sent
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
         {/* Appeal Detail Sheet */}
         <Sheet open={showDetailSheet} onOpenChange={setShowDetailSheet}>
           <SheetContent className="w-full sm:max-w-2xl overflow-y-auto">
@@ -979,6 +1148,12 @@ export default function Appeals() {
                         )}
                       </div>
                     </div>
+                    {selectedAppeal.submission && (
+                      <div className="flex justify-between gap-3" data-testid="text-appeal-sent">
+                        <span className="text-slate-600">Sent</span>
+                        <span className="text-right">{describeAppealSubmission(selectedAppeal.submission)}</span>
+                      </div>
+                    )}
                     <div className="pt-2 border-t">
                       <p className="text-slate-600 mb-1">Denial Reason:</p>
                       <p>{selectedAppeal.claim?.denialReason || "Not specified"}</p>
@@ -1099,12 +1274,36 @@ export default function Appeals() {
                       </Button>
                     )}
 
+                    {selectedAppeal.appealLetter && (
+                      <div className="space-y-1">
+                        <Button
+                          variant="outline"
+                          className="w-full"
+                          onClick={() => downloadPacket(selectedAppeal)}
+                          disabled={downloadingPacket || editedLetter !== (selectedAppeal.appealLetter || "")}
+                          data-testid="button-download-packet"
+                        >
+                          {downloadingPacket ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Download className="w-4 h-4 mr-2" />}
+                          Download packet (PDF)
+                        </Button>
+                        <p className="text-xs text-muted-foreground" data-testid="text-packet-hint">
+                          {editedLetter !== (selectedAppeal.appealLetter || "")
+                            ? "Save your changes first so the packet carries them."
+                            : "The letter, a claim summary, the payer's remittance lines and the list of enclosures, in one file."}
+                        </p>
+                      </div>
+                    )}
+
                     {(selectedAppeal.status === 'ready' || selectedAppeal.status === 'draft') && (
                       <Button
                         variant="default"
                         className="w-full bg-purple-600 hover:bg-purple-700"
-                        onClick={() => submitAppealMutation.mutate(selectedAppeal.id)}
+                        onClick={() => {
+                          setSendForm(emptySendForm());
+                          setShowSendDialog(true);
+                        }}
                         disabled={submitAppealMutation.isPending || !selectedAppeal.appealLetter}
+                        data-testid="button-mark-submitted"
                       >
                         {submitAppealMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
                         <Send className="w-4 h-4 mr-2" />

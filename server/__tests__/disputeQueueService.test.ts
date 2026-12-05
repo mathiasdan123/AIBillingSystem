@@ -569,3 +569,89 @@ describe('takebacks', () => {
     expect(queue.items[0]).toMatchObject({ kind: 'denial', verdict: { verdict: 'coverage' } });
   });
 });
+
+describe('an appeal that has been sent', () => {
+  const sentEvent = (claimId: number, appealId: number, submission: Record<string, unknown>): DisputeEventRow => ({
+    claimId,
+    eventType: 'appeal_submitted',
+    metadata: { appealId, appealLevel: 'initial', submission: { method: 'fax', sentDate: '2026-12-03', confirmationNumber: 'FX-88213', sentTo: null, note: null, ...submission } },
+  });
+
+  it('says how and when it went out, and the day to call if nothing comes back', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({ followUps: [row], appeals: [sent], events: [sentEvent(row.claimId, sent.id, {})] });
+    expect(queue.items[0].appeal).toEqual({
+      id: sent.id,
+      status: 'submitted',
+      level: 'initial',
+      readinessIssueCount: 0,
+      sent: { method: 'fax', sentDate: '2026-12-03', confirmationNumber: 'FX-88213', followUpBy: '2027-01-02', followUpDue: false },
+    });
+    expect(queue.items[0].nextStep).toBe(
+      `Appeal #${sent.id} was sent by fax on 2026-12-03, confirmation FX-88213. If the payer has not answered by 2027-01-02, call for status. Record the outcome when it arrives.`,
+    );
+  });
+
+  it('says to call once 30 days have passed with no answer', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'in_review' });
+    const queue = assemble({ followUps: [row], appeals: [sent], events: [sentEvent(row.claimId, sent.id, { sentDate: '2026-11-01', method: 'mail', confirmationNumber: null })] });
+    expect(queue.items[0].appeal!.sent).toMatchObject({ followUpBy: '2026-12-01', followUpDue: true });
+    expect(queue.items[0].nextStep).toBe(
+      `Appeal #${sent.id} was sent by mail on 2026-11-01. No answer is on record and 2026-12-01 has passed: call the payer for status. Record the outcome when it arrives.`,
+    );
+  });
+
+  it('the follow-up day itself is not yet overdue', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({ followUps: [row], appeals: [sent], events: [sentEvent(row.claimId, sent.id, { sentDate: '2026-11-05' })] });
+    expect(queue.items[0].appeal!.sent).toMatchObject({ followUpBy: TODAY, followUpDue: false });
+  });
+
+  it('uses the latest record when it was sent more than once', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({
+      followUps: [row],
+      appeals: [sent],
+      events: [sentEvent(row.claimId, sent.id, { confirmationNumber: 'FIRST', sentDate: '2026-11-20' }), sentEvent(row.claimId, sent.id, { confirmationNumber: 'SECOND' })],
+    });
+    expect(queue.items[0].appeal!.sent).toMatchObject({ confirmationNumber: 'SECOND', sentDate: '2026-12-03' });
+  });
+
+  it('keeps the old wording when nothing about the sending was recorded', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({ followUps: [row], appeals: [sent] });
+    expect(queue.items[0].appeal!.sent).toBeNull();
+    expect(queue.items[0].nextStep).toBe(`Appeal #${sent.id} is with the payer (submitted). Record the outcome when it arrives.`);
+  });
+
+  it("does not read another appeal's record, or one on another claim", () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({
+      followUps: [row],
+      appeals: [sent],
+      events: [sentEvent(row.claimId, sent.id + 1000, {}), sentEvent(row.claimId + 1, sent.id, {})],
+    });
+    expect(queue.items[0].appeal!.sent).toBeNull();
+  });
+
+  it('shows nothing as sent on a draft, even if an old record exists', () => {
+    const row = followUp();
+    const draft = appeal(row.claimId, { status: 'draft' });
+    const queue = assemble({ followUps: [row], appeals: [draft], events: [sentEvent(row.claimId, draft.id, {})] });
+    expect(queue.items[0].appeal!.sent).toBeNull();
+    expect(queue.items[0].nextStep).toMatch(/^Finish appeal #/);
+  });
+
+  it('a record of sending does not disturb the verdict read from the same timeline', () => {
+    const row = followUp({ claimStatus: 'appeal' });
+    const sent = appeal(row.claimId, { status: 'submitted' });
+    const queue = assemble({ followUps: [row], appeals: [sent], events: [verdictEvent(row.claimId, 'appeal_candidate'), sentEvent(row.claimId, sent.id, {})] });
+    expect(queue.items[0].verdict).toMatchObject({ verdict: 'appeal_candidate' });
+  });
+});
