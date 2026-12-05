@@ -14,37 +14,11 @@
 
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import * as timeTrackingService from '../services/timeTrackingService';
 import logger from '../services/logger';
 
 const router = Router();
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
 
 /**
  * POST /api/time-tracking/start
