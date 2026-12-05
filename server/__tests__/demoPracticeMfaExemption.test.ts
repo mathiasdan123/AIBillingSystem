@@ -24,7 +24,9 @@ vi.mock('../services/platformAdmin', () => ({
 }));
 
 import { isMfaExemptDemoUser, clearDemoPracticeCache } from '../middleware/demoPracticeExemption';
-import { mfaRequired } from '../middleware/mfa-required';
+import express from 'express';
+import request from 'supertest';
+import { mfaRequired, conditionalMfaRequired, conditionalRequireMfaSetup, requireMfaSetup } from '../middleware/mfa-required';
 import { mfaSetupRequired } from '../middleware/mfa-setup-required';
 
 function req(overrides: any = {}): any {
@@ -146,5 +148,115 @@ describe('mfaRequired with the demo practice', () => {
 
     expect(next).not.toHaveBeenCalled();
     expect(r.status).toHaveBeenCalledWith(403);
+  });
+});
+
+describe('requireMfaSetup with the demo practice', () => {
+  it('lets an un-enrolled demo-practice user through', async () => {
+    mockStorage.getUser.mockResolvedValue({ id: 'user-1', practiceId: 42, email: 'demo@therapybill.com', role: 'admin', mfaEnabled: false });
+    mockStorage.getPractice.mockResolvedValue(DEMO_PRACTICE);
+    const next = vi.fn();
+    const r = res();
+    await requireMfaSetup(req(), r, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(r.status).not.toHaveBeenCalled();
+  });
+
+  it('still blocks an un-enrolled real-practice user', async () => {
+    mockStorage.getUser.mockResolvedValue({ id: 'user-1', practiceId: 7, email: 'x@example.com', role: 'admin', mfaEnabled: false });
+    mockStorage.getPractice.mockResolvedValue(REAL_PRACTICE);
+    const next = vi.fn();
+    const r = res();
+    await requireMfaSetup(req(), r, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(r.status).toHaveBeenCalledWith(403);
+  });
+
+  it('still blocks an un-enrolled platform admin attached to the demo practice', async () => {
+    mockStorage.getUser.mockResolvedValue({ id: 'user-1', practiceId: 42, email: 'platform@therapybill.com', role: 'admin', mfaEnabled: false });
+    mockStorage.getPractice.mockResolvedValue(DEMO_PRACTICE);
+    const next = vi.fn();
+    const r = res();
+    await requireMfaSetup(req(), r, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(r.status).toHaveBeenCalledWith(403);
+  });
+});
+
+/**
+ * The three gates together, in the order server/routes.ts mounts them. Each
+ * gate was tested alone before; the demo still broke because the middle one
+ * was never asked the question the other two answer.
+ */
+describe('the MFA gates as mounted, for a PHI route', () => {
+  const PHI_PATHS = ['/api/patients', '/api/claims', '/api/appeals', '/api/soap-notes'];
+
+  function makeApp(user: Record<string, unknown>) {
+    const app = express();
+    app.use((r: any, _res, next) => {
+      r.user = { claims: { sub: user.id, email: user.email } };
+      r.userRole = user.role;
+      r.session = {};
+      next();
+    });
+    app.use('/api', mfaSetupRequired);
+    app.use('/api', conditionalRequireMfaSetup);
+    app.use('/api', conditionalMfaRequired);
+    app.use('/api', (_req, r) => r.json({ reached: true }));
+    return app;
+  }
+
+  it('mounts the gates in this order in server/routes.ts', async () => {
+    const { readFileSync } = await import('fs');
+    const { resolve } = await import('path');
+    const source = readFileSync(resolve(__dirname, '..', 'routes.ts'), 'utf8');
+    const at = (gate: string) => source.indexOf(`app.use('/api', ${gate});`);
+    expect(at('mfaSetupRequired')).toBeGreaterThan(-1);
+    expect(at('conditionalRequireMfaSetup')).toBeGreaterThan(at('mfaSetupRequired'));
+    expect(at('conditionalMfaRequired')).toBeGreaterThan(at('conditionalRequireMfaSetup'));
+  });
+
+  it.each(['admin', 'billing', 'therapist'])('an un-enrolled demo-practice %s reaches every PHI route', async (role) => {
+    const user = { id: 'demo-1', practiceId: 42, email: 'demo@therapybill.com', role, mfaEnabled: false };
+    mockStorage.getUser.mockResolvedValue(user);
+    mockStorage.getPractice.mockResolvedValue(DEMO_PRACTICE);
+    for (const path of PHI_PATHS) {
+      const response = await request(makeApp(user)).get(path);
+      expect(response.status, path).toBe(200);
+      expect(response.body).toEqual({ reached: true });
+    }
+  });
+
+  it.each(['admin', 'billing', 'therapist'])('an un-enrolled real-practice %s reaches none of them', async (role) => {
+    const user = { id: 'real-1', practiceId: 7, email: 'x@example.com', role, mfaEnabled: false };
+    mockStorage.getUser.mockResolvedValue(user);
+    mockStorage.getPractice.mockResolvedValue(REAL_PRACTICE);
+    for (const path of PHI_PATHS) {
+      const response = await request(makeApp(user)).get(path);
+      expect(response.status, path).toBe(403);
+      expect(response.body.reached).toBeUndefined();
+    }
+  });
+
+  it('an enrolled real-practice user with no verified session is challenged, not let through', async () => {
+    const user = { id: 'real-2', practiceId: 7, email: 'y@example.com', role: 'billing', mfaEnabled: true };
+    mockStorage.getUser.mockResolvedValue(user);
+    mockStorage.getPractice.mockResolvedValue(REAL_PRACTICE);
+    for (const path of PHI_PATHS) {
+      const response = await request(makeApp(user)).get(path);
+      expect(response.status, path).toBe(403);
+      expect(response.body.reached).toBeUndefined();
+    }
+  });
+
+  it('an un-enrolled platform admin attached to the demo practice reaches none of them', async () => {
+    const user = { id: 'plat-1', practiceId: 42, email: 'platform@therapybill.com', role: 'admin', mfaEnabled: false };
+    mockStorage.getUser.mockResolvedValue(user);
+    mockStorage.getPractice.mockResolvedValue(DEMO_PRACTICE);
+    for (const path of PHI_PATHS) {
+      const response = await request(makeApp(user)).get(path);
+      expect(response.status, path).toBe(403);
+      expect(response.body.reached).toBeUndefined();
+    }
   });
 });
