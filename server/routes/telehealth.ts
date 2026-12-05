@@ -23,7 +23,7 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { telehealthJoinLimiter } from '../middleware/rate-limiter';
-import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
@@ -45,34 +45,6 @@ const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => 
     logger.error("Error checking user role", { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: "Failed to verify permissions" });
   }
-};
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
 };
 
 // ==================== AUTHENTICATED TELEHEALTH ROUTES ====================

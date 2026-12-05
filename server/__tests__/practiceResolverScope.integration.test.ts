@@ -212,6 +212,65 @@ const ACCOUNT_WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
   ['post', '/api/admin/breach-incidents', { discoveredAt: '2026-01-02', description: 'TAG-NEW incident', breachType: 'other' }],
 ];
 
+/** GET routes of the scheduling, booking, telehealth, waitlist, intake form, survey, referral, document and time tracking files. */
+const RANGE = 'start=2027-01-01&end=2027-01-31';
+const SCHEDULING_LIST_ROUTES = [
+  '/api/booking/appointment-types',
+  '/api/booking/availability',
+  '/api/booking/settings',
+  '/api/booking/bookings',
+  '/api/appointment-requests',
+  `/api/scheduling/utilization?${RANGE}`,
+  `/api/scheduling/insights?${RANGE}`,
+  '/api/telehealth/settings',
+  '/api/telehealth/sessions',
+  '/api/telehealth/sessions/today',
+  '/api/waitlist',
+  '/api/waitlist/stats',
+  '/api/intake-forms/templates',
+  '/api/intake-forms/submissions',
+  '/api/intake-forms/pending',
+  '/api/surveys/templates',
+  '/api/surveys/responses',
+  '/api/surveys/assignments',
+  '/api/referral-sources',
+  '/api/referrals',
+  '/api/referrals/stats',
+  '/api/referrals/pending',
+  '/api/referrals/needs-followup',
+  '/api/documents/stats',
+  '/api/time-tracking',
+  '/api/time-tracking/summary?startDate=2027-01-01&endDate=2027-01-31',
+];
+/** Of those, the ones whose answer carries the practice's marker row. */
+const SCHEDULING_MARKED_ROUTES = [
+  '/api/booking/appointment-types',
+  '/api/booking/settings',
+  '/api/telehealth/settings',
+  '/api/telehealth/sessions',
+  '/api/waitlist',
+  '/api/intake-forms/templates',
+  '/api/surveys/templates',
+  '/api/referral-sources',
+];
+/** Requests in those files that would write, as [method, url, body]. */
+const SCHEDULING_WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = [
+  ['post', '/api/booking/appointment-types', { name: 'TAG-NEW visit type', duration: 30 }],
+  ['post', '/api/booking/availability', { therapistId: 'tag-new-therapist', dayOfWeek: 2, startTime: '09:00', endTime: '12:00' }],
+  ['post', '/api/booking/time-off', { therapistId: 'tag-new-therapist', startDate: '2027-01-11', endDate: '2027-01-12' }],
+  ['post', '/api/booking/settings', { welcomeMessage: 'TAG-NEW welcome' }],
+  ['post', '/api/telehealth/settings', { welcomeMessage: 'TAG-NEW welcome' }],
+  ['post', '/api/waitlist/auto-fill', { date: '2027-01-11', startTime: '10:00', endTime: '11:00' }],
+  ['post', '/api/waitlist/expire', {}],
+  ['post', '/api/intake-forms/templates', { name: 'TAG-NEW form', fields: [{ id: 'f1', label: 'Field', type: 'text' }] }],
+  ['post', '/api/surveys/templates', { name: 'TAG-NEW survey', questions: [{ id: 'q1', text: 'Question' }] }],
+  ['post', '/api/documents/patient/1', { fileName: 'TAG-NEW.pdf', fileType: 'other', fileSize: 10, mimeType: 'application/pdf', storagePath: 'synthetic/TAG-NEW' }],
+  ['post', '/api/time-tracking/start', { activityType: 'documentation' }],
+  ['post', '/api/time-tracking/manual', { activityType: 'documentation', startTime: '2027-01-11T10:00:00Z', endTime: '2027-01-11T10:30:00Z' }],
+];
+/** `url` with a practice named in its query string. */
+const naming = (url: string, practiceId: number) => `${url}${url.includes('?') ? '&' : '?'}practiceId=${practiceId}`;
+
 run('route files on the shared practice helper, against real Postgres', () => {
   let pool: Pool;
   let app: Express;
@@ -256,6 +315,25 @@ run('route files on the shared practice helper, against real Postgres', () => {
       webhooks: await q('SELECT id, url FROM webhook_endpoints WHERE practice_id = $1 ORDER BY id', [practiceId]),
       incidents: await q('SELECT id, status FROM breach_incidents WHERE practice_id = $1 ORDER BY id', [practiceId]),
       payerCredentials: (await q('SELECT count(*)::int AS n FROM payer_credentials WHERE practice_id = $1', [practiceId]))[0].n,
+    };
+  }
+  const telehealthSessionOf: Record<number, number> = {};
+  /** Everything a refused or misdirected request to the scheduling-side files could have changed in a practice. */
+  async function schedulingStateOf(practiceId: number) {
+    const rows = (table: string, column: string) => q(`SELECT id, ${column} FROM ${table} WHERE practice_id = $1 ORDER BY id`, [practiceId]);
+    return {
+      appointmentTypes: await rows('appointment_types', 'name'),
+      availability: await rows('therapist_availability', 'therapist_id'),
+      timeOff: await rows('therapist_time_off', 'therapist_id'),
+      bookingSettings: await rows('booking_settings', 'welcome_message'),
+      telehealthSettings: await rows('telehealth_settings', 'welcome_message'),
+      telehealthSessions: await rows('telehealth_sessions', 'status'),
+      waitlist: await rows('waitlist', 'status'),
+      intakeTemplates: await rows('intake_form_templates', 'name'),
+      surveyTemplates: await rows('survey_templates', 'name'),
+      referralSources: await rows('referral_sources', 'name'),
+      documents: await rows('patient_documents', 'file_name'),
+      timeEntries: await rows('time_entries', 'notes'),
     };
   }
   const otherTags = (own: number) => Object.entries(TAG).filter(([id]) => Number(id) !== own).map(([, tag]) => tag);
@@ -321,6 +399,24 @@ run('route files on the shared practice helper, against real Postgres', () => {
         breachType: 'other', affectedIndividualsCount: 3, status: 'detected', notificationStatus: 'pending',
       });
     }
+    // Scheduling, booking, telehealth, waitlist, intake form, survey, referral, document and time rows, each with its practice's marker.
+    for (const [id, tag] of Object.entries(TAG).map(([k, v]) => [Number(k), v] as const)) {
+      const appointmentId = (await q('SELECT id FROM appointments WHERE practice_id = $1 ORDER BY id LIMIT 1', [id]))[0].id;
+      await q('INSERT INTO appointment_types (practice_id, name, duration) VALUES ($1, $2, 45)', [id, `${tag} visit type`]);
+      await q('INSERT INTO booking_settings (practice_id, welcome_message) VALUES ($1, $2)', [id, `${tag} booking welcome`]);
+      await q('INSERT INTO telehealth_settings (practice_id, welcome_message) VALUES ($1, $2)', [id, `${tag} telehealth welcome`]);
+      telehealthSessionOf[id] = (await q(
+        "INSERT INTO telehealth_sessions (practice_id, appointment_id, patient_id, room_name, scheduled_start, scheduled_end) VALUES ($1, $2, $3, $4, now() + interval '2 days', now() + interval '2 days 1 hour') RETURNING id",
+        [id, appointmentId, id, `${tag}-room`]))[0].id;
+      await q("INSERT INTO waitlist (practice_id, patient_id, status, reason) VALUES ($1, $2, 'waiting', $3)", [id, id, `${tag} waitlist reason`]);
+      await q("INSERT INTO intake_form_templates (practice_id, name, fields) VALUES ($1, $2, '[]'::jsonb)", [id, `${tag} intake form`]);
+      await q("INSERT INTO survey_templates (practice_id, name, type, questions) VALUES ($1, $2, 'custom', '[]'::jsonb)", [id, `${tag} survey`]);
+      await q("INSERT INTO referral_sources (practice_id, type, name) VALUES ($1, 'provider', $2)", [id, `${tag} referral source`]);
+      await q("INSERT INTO patient_documents (patient_id, practice_id, uploaded_by, file_name, file_type, file_size, mime_type, storage_path) VALUES ($1, $2, $3, $4, 'other', 10, 'application/pdf', $5)",
+        [id, id, adminOf[id], `${tag} document.pdf`, `synthetic/${tag}`]);
+      await q("INSERT INTO time_entries (user_id, practice_id, activity_type, start_time, end_time, duration_minutes, notes) VALUES ($1, $2, 'documentation', '2027-01-05T10:00:00Z', '2027-01-05T10:30:00Z', 30, $3)",
+        [adminOf[id], id, `${tag} time entry`]);
+    }
     await mkUser('therapist-b', PRACTICE_B, 'therapist');
     await mkUser('platform-admin', PRACTICE_B, 'admin');
     await mkUser('platform-orphan', undefined, 'admin');
@@ -351,6 +447,15 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const { default: webhooksRouter } = await import('../routes/webhooks');
     const { default: credentialingRouter } = await import('../routes/credentialing');
     const { registerBreachNotificationRoutes } = await import('../routes/breachNotificationRoutes');
+    const { default: bookingRouter } = await import('../routes/booking');
+    const { default: schedulingRouter } = await import('../routes/scheduling');
+    const { default: telehealthRouter } = await import('../routes/telehealth');
+    const { default: waitlistRouter } = await import('../routes/waitlist');
+    const { default: intakeFormsRouter } = await import('../routes/intake-forms');
+    const { default: surveysRouter } = await import('../routes/surveys');
+    const { default: referralsRouter } = await import('../routes/referrals');
+    const { default: documentsRouter } = await import('../routes/documents');
+    const { default: timeTrackingRouter } = await import('../routes/time-tracking');
 
     app = express();
     app.use(express.json());
@@ -393,6 +498,15 @@ run('route files on the shared practice helper, against real Postgres', () => {
     app.use('/api', adminRouter);
     app.use('/api', webhooksRouter);
     app.use('/api/credentialing', credentialingRouter);
+    app.use('/api', telehealthRouter);
+    app.use('/api/surveys', surveysRouter);
+    app.use('/api', waitlistRouter);
+    app.use('/api', bookingRouter);
+    app.use('/api', referralsRouter);
+    app.use('/api/documents', documentsRouter);
+    app.use('/api/scheduling', schedulingRouter);
+    app.use('/api/time-tracking', timeTrackingRouter);
+    app.use('/api/intake-forms', intakeFormsRouter);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -440,6 +554,15 @@ run('route files on the shared practice helper, against real Postgres', () => {
     expect(mounts('webhooksRouter')).toEqual(['/api']);
     expect(mounts('credentialingRouter')).toEqual(['/api/credentialing']);
     expect(routesTs).toMatch(/registerBreachNotificationRoutes\(app\)/);
+    expect(mounts('telehealthRouter')).toEqual(['/api']);
+    expect(mounts('surveysRouter')).toEqual(['/api/surveys', '/api']);
+    expect(mounts('waitlistRouter')).toEqual(['/api']);
+    expect(mounts('bookingRouter')).toEqual(['/api']);
+    expect(mounts('referralsRouter')).toEqual(['/api']);
+    expect(mounts('documentsRouter')).toEqual(['/api/documents']);
+    expect(mounts('schedulingRouter')).toEqual(['/api/scheduling']);
+    expect(mounts('timeTrackingRouter')).toEqual(['/api/time-tracking']);
+    expect(mounts('intakeFormsRouter')).toEqual(['/api/intake-forms']);
   });
 
   it('the fixtures are what the tests below assume', async () => {
@@ -900,5 +1023,119 @@ run('route files on the shared practice helper, against real Postgres', () => {
       }
       expect({ one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) }).toEqual(before);
     }, 120_000);
+  });
+  describe('scheduling, booking, telehealth, waitlist, intake form, survey, referral, document and time tracking files', () => {
+    const allStates = async () => ({ one: await schedulingStateOf(ONE), a: await schedulingStateOf(PRACTICE_A), b: await schedulingStateOf(PRACTICE_B) });
+
+    it('the fixtures are reachable: practice 1 sees its own marker rows', async () => {
+      const agent = request.agent(app);
+      expect((await agent.post('/api/auth/login').send({ email: 'admin-one@synthetic.test', password: PASSWORD })).status).toBe(200);
+      for (const url of [...SCHEDULING_MARKED_ROUTES, `/api/documents/patient/${ONE}`, '/api/time-tracking']) {
+        const res = await agent.get(url);
+        expect(res.status, url).toBe(200);
+        expect(res.text, url).toContain(TAG[ONE]);
+      }
+      for (const url of SCHEDULING_LIST_ROUTES) expect((await agent.get(url)).status, url).toBe(200);
+    });
+
+    it('an account that belongs to no practice is refused on every route, reads nothing and writes nothing', async () => {
+      const before = await allStates();
+      for (const agent of [orphans.admin, orphans.billing, orphans.therapist, asPlatformOrphan]) {
+        for (const url of [...SCHEDULING_LIST_ROUTES, `/api/documents/patient/${ONE}`, `/api/telehealth/sessions/${telehealthSessionOf[ONE]}`]) {
+          for (const target of [url, naming(url, ONE), naming(url, PRACTICE_A)]) {
+            const res = await agent.get(target);
+            expect(res.status, target).toBe(403);
+            expect(res.body, target).toEqual(NO_PRACTICE);
+            for (const tag of Object.values(TAG)) expect(res.text, target).not.toContain(tag);
+          }
+        }
+        for (const [method, url, body] of SCHEDULING_WRITE_ROUTES) {
+          for (const target of [url, naming(url, ONE)]) {
+            const res = await (agent as any)[method](target).send({ ...body, practiceId: ONE });
+            expect(res.status, `${method} ${target}`).toBe(403);
+            expect(res.body, `${method} ${target}`).toEqual(NO_PRACTICE);
+          }
+        }
+      }
+      // Nothing was written anywhere, the built-in survey templates included.
+      expect(await allStates()).toEqual(before);
+    });
+
+    it('a practice named in the request gets every caller only their own rows', async () => {
+      const callers: Array<[string, Agent, number]> = [
+        ['an admin', asAdminB, PRACTICE_B],
+        ['a non-admin', asTherapistB, PRACTICE_B],
+        ['an admin of the other practice', asAdminA, PRACTICE_A],
+        ['a platform admin', asPlatform, PRACTICE_B],
+      ];
+      for (const [who, agent, own] of callers) {
+        const others = [ONE, own === PRACTICE_A ? PRACTICE_B : PRACTICE_A];
+        for (const url of SCHEDULING_LIST_ROUTES) {
+          for (const practiceId of others) {
+            const res = await agent.get(naming(url, practiceId));
+            expect(res.status, `${who} ${naming(url, practiceId)}`).toBe(200);
+            expectOnlyOwn(res, own, `${who} ${naming(url, practiceId)}`);
+          }
+        }
+        // And the rows that do come back are the caller's own.
+        for (const url of SCHEDULING_MARKED_ROUTES) {
+          expect((await agent.get(naming(url, ONE))).text, `${who} ${url}`).toContain(TAG[own]);
+        }
+        // Documents are listed by patient: the caller's own patient, and nothing for a patient of the named practice.
+        expect((await agent.get(naming(`/api/documents/patient/${own}`, ONE))).text, who).toContain(TAG[own]);
+        for (const practiceId of others) {
+          const res = await agent.get(naming(`/api/documents/patient/${practiceId}`, practiceId));
+          expect(res.status, who).toBe(200);
+          expect(res.body, who).toEqual([]);
+        }
+        // A telehealth session of the named practice reads as not found; the caller's own is reached.
+        for (const practiceId of others) {
+          const res = await agent.get(naming(`/api/telehealth/sessions/${telehealthSessionOf[practiceId]}`, practiceId));
+          expect(res.status, who).toBe(404);
+          expectOnlyOwn(res, own, who);
+        }
+        expect((await agent.get(naming(`/api/telehealth/sessions/${telehealthSessionOf[own]}`, ONE))).status, who).toBe(200);
+      }
+      // Time entries are the caller's own, in their own practice.
+      expect((await asAdminB.get(naming('/api/time-tracking', ONE))).text).toContain(TAG[PRACTICE_B]);
+      expect((await asAdminA.get(naming('/api/time-tracking', ONE))).text).toContain(TAG[PRACTICE_A]);
+    });
+
+    it('writes land in the caller\'s own practice, and practice 1 and the named practice are untouched', async () => {
+      const before = { one: await schedulingStateOf(ONE), a: await schedulingStateOf(PRACTICE_A) };
+      const bBefore = await schedulingStateOf(PRACTICE_B);
+      for (const agent of [asAdminB, asPlatform]) {
+        const type = await agent.post(naming('/api/booking/appointment-types', ONE)).send({ name: 'TAG-BBB second visit type', duration: 30, practiceId: ONE });
+        expect(type.status).toBe(201);
+        const settings = await agent.post(naming('/api/telehealth/settings', PRACTICE_A)).send({ welcomeMessage: 'TAG-BBB second welcome', practiceId: PRACTICE_A });
+        expect(settings.status).toBeLessThan(300);
+        const form = await agent.post(naming('/api/intake-forms/templates', ONE)).send({
+          name: 'TAG-BBB second form', fields: [{ id: 'f1', label: 'Field', type: 'text' }], practiceId: ONE,
+        });
+        expect(form.status).toBe(201);
+        const survey = await agent.post(naming('/api/surveys/templates', PRACTICE_A)).send({
+          name: 'TAG-BBB second survey', questions: [{ id: 'q1', text: 'Question' }], practiceId: PRACTICE_A,
+        });
+        expect(survey.status).toBe(201);
+        const document = await agent.post(naming(`/api/documents/patient/${PRACTICE_B}`, ONE)).send({
+          fileName: 'TAG-BBB second document.pdf', fileType: 'other', fileSize: 10, mimeType: 'application/pdf', storagePath: 'synthetic/second', practiceId: ONE,
+        });
+        expect(document.status).toBe(201);
+        const time = await agent.post(naming('/api/time-tracking/manual', ONE)).send({
+          activityType: 'documentation', startTime: '2027-01-11T10:00:00Z', endTime: '2027-01-11T10:30:00Z', notes: 'TAG-BBB second time entry', practiceId: ONE,
+        });
+        expect(time.status).toBe(201);
+      }
+      expect({ one: await schedulingStateOf(ONE), a: await schedulingStateOf(PRACTICE_A) }).toEqual(before);
+      const b = await schedulingStateOf(PRACTICE_B);
+      const added = (rows: any[], column: string, value: string) => rows.filter((r) => r[column] === value).length;
+      expect(added(b.appointmentTypes, 'name', 'TAG-BBB second visit type')).toBe(2);
+      expect(b.telehealthSettings).toHaveLength(bBefore.telehealthSettings.length);
+      expect(b.telehealthSettings[0].welcome_message).toBe('TAG-BBB second welcome');
+      expect(added(b.intakeTemplates, 'name', 'TAG-BBB second form')).toBe(2);
+      expect(added(b.surveyTemplates, 'name', 'TAG-BBB second survey')).toBe(2);
+      expect(added(b.documents, 'file_name', 'TAG-BBB second document.pdf')).toBe(2);
+      expect(added(b.timeEntries, 'notes', 'TAG-BBB second time entry')).toBe(2);
+    });
   });
 });
