@@ -140,7 +140,7 @@ describe('applyRemittanceDenial', () => {
       createdBy: 'biller-1',
     });
     // Appeal draft + denial_appeal follow-up (Revenue at Risk / Appeals).
-    expect(pipelineMock).toHaveBeenCalledWith(73);
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
     expect(result.pipeline).toMatchObject({ ran: true, appealCreated: true, appealReused: false, appealId: 91, followUpCreated: true });
     expect(result.applied).toBe(true);
     expect(result.claimStatus).toBe('denied');
@@ -185,8 +185,33 @@ describe('applyRemittanceDenial', () => {
     expect(result.skippedReason).toBeUndefined();
     expect(storageStub.updateClaim).not.toHaveBeenCalled();
     expect(eventMock).not.toHaveBeenCalled(); // no second "denied" event
-    expect(pipelineMock).toHaveBeenCalledWith(73);
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
     expect(result.pipeline).toMatchObject({ ran: true, appealCreated: false, appealReused: true, appealId: 91, followUpCreated: true });
+  });
+
+  it('a verdict that calls for no appeal draft is a finished run: applied, no appeal, nothing to retry', async () => {
+    storageStub.getClaim.mockResolvedValue({ id: 73, practiceId: 1, status: 'submitted' });
+    const triage = { verdict: 'duplicate', label: 'Duplicate', nextStep: 'Confirm the original claim was processed.', draftAppeal: false };
+    pipelineMock.mockResolvedValueOnce({ claimId: 73, appealCreated: false, followUpCreated: true, autoFixesApplied: 0, skippedReason: 'triage_duplicate', triage });
+    const line = { ...DENIED_LINE, adjustmentReasonCodes: [{ code: 'CO-18', description: 'Contractual Obligations: Duplicate claim/service' }] };
+
+    const result = await applyRemittanceDenial(1, 73, line, { remittanceId: 500 });
+
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-18'], source: 'era' });
+    expect(result).toMatchObject({ denied: true, claimStatus: 'denied', applied: true });
+    expect(result.pipeline).toMatchObject({ ran: true, appealCreated: false, appealReused: false, followUpCreated: true, triage });
+    expect(result.pipeline.error).toBeUndefined();
+  });
+
+  it('an appeal candidate whose draft came back empty is still an error to retry', async () => {
+    storageStub.getClaim.mockResolvedValue({ id: 73, practiceId: 1, status: 'submitted' });
+    pipelineMock.mockResolvedValueOnce({
+      claimId: 73, appealCreated: false, followUpCreated: true, autoFixesApplied: 0,
+      triage: { verdict: 'appeal_candidate', label: 'Appeal candidate', nextStep: 'Review the appeal draft.', draftAppeal: true },
+    });
+    const result = await applyRemittanceDenial(1, 73, DENIED_LINE, { remittanceId: 500 });
+    expect(result.applied).toBe(false);
+    expect(result.pipeline.error).toMatch(/Appeal draft was not created/);
   });
 
   it('a claim already under appeal needs nothing: applied, appeal reused', async () => {
@@ -271,7 +296,7 @@ describe('applyRemittanceDenialToLine — the denial-pending marker', () => {
     const result = await applyRemittanceDenialToLine(1, LINE, { remittanceId: 500 });
     // The claim is denied and the pipeline ran…
     expect(storageStub.updateClaim).toHaveBeenCalledWith(73, expect.objectContaining({ status: 'denied' }));
-    expect(pipelineMock).toHaveBeenCalledWith(73);
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
     // …but the line does not say so, so the caller must retry (a no-op on the claim).
     expect(result.applied).toBe(false);
     expect(result.persistenceError).toMatch(/could not be recorded on the remittance line .*db down/);

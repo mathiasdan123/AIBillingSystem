@@ -22,6 +22,10 @@ type FollowUpType =
   | 'aging_60'
   | 'aging_90'
   | 'denial_appeal'
+  // A denial that triage did not read as an appeal candidate (a duplicate,
+  // a patient balance, a correction, a coverage problem). One open denial
+  // task per claim: either this or denial_appeal.
+  | 'denial_review'
   | 'missing_info'
   | 'underpayment'
   // A denied claim reopened to draft for correction: the biller fixes the
@@ -82,13 +86,13 @@ export async function generateFollowUps(practiceId: number): Promise<ClaimFollow
   for (const claim of practiceClaims) {
     if (claim.status === 'draft') {
       for (const fu of existingFollowUps) {
-        if (fu.claimId === claim.id && fu.followUpType === 'denial_appeal') staleDenialTaskIds.push(fu.id);
+        if (fu.claimId === claim.id && (fu.followUpType === 'denial_appeal' || fu.followUpType === 'denial_review')) staleDenialTaskIds.push(fu.id);
       }
     }
     // Check denied claims needing appeal
     if (claim.status === 'denied') {
       const key = `${claim.id}:denial_appeal`;
-      if (!existingKeys.has(key)) {
+      if (!existingKeys.has(key) && !existingKeys.has(`${claim.id}:denial_review`)) {
         const dueDate = new Date(now);
         dueDate.setDate(dueDate.getDate() + 14); // 14 days to file appeal
         newFollowUps.push({
@@ -392,7 +396,7 @@ export async function reclassifyDenialAppealFollowUps(
       and(
         eq(claimFollowUps.claimId, claimId),
         eq(claimFollowUps.practiceId, practiceId),
-        eq(claimFollowUps.followUpType, 'denial_appeal'),
+        inArray(claimFollowUps.followUpType, ['denial_appeal', 'denial_review']),
         inArray(claimFollowUps.status, ['pending', 'in_progress']),
       ),
     )

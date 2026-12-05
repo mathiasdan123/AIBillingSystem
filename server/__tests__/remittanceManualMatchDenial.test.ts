@@ -315,6 +315,19 @@ describe('manual match — posting, the in-flow markers and the denial step', ()
     expect(retry.body.partial).toBe(false);
   });
 
+  it('a verdict that calls for no appeal draft: says why none was drafted and what is suggested next', async () => {
+    const triage = { verdict: 'duplicate', label: 'Duplicate', nextStep: 'Confirm the original claim was processed. If it was, close this one.', draftAppeal: false };
+    H.applyDenial.mockImplementation(denialStep({ ...APPLIED, pipeline: { ran: true, appealCreated: false, appealReused: false, followUpCreated: true, triage } }));
+    const res = await match();
+    expect(res.status).toBe(200);
+    expect(res.body.partial).toBe(false);
+    expect(res.body.denial).toMatchObject({
+      applied: true, appealCreated: false, appealReused: false, followUpCreated: true, error: null,
+      triageVerdict: 'duplicate', triageLabel: 'Duplicate', triageNextStep: triage.nextStep,
+    });
+    expect(res.body.message).toMatch(/it is now Denied, no appeal was drafted because triage reads it as "Duplicate", and a denial follow-up was added to the work queue\. Suggested next step: Confirm the original claim was processed\./);
+  });
+
   it('reports an existing appeal as kept, the real claim status, and a follow-up that was not created', async () => {
     H.applyDenial.mockImplementation(denialStep(REUSED));
     const res = await match();
