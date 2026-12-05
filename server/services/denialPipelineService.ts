@@ -5,9 +5,10 @@
  * detected as denied, this orchestrator:
  *  1. Triages the denial with a fixed rule table (denialTriageService) and
  *     records the verdict on the claim's timeline.
- *  2. For an appeal candidate only, auto-drafts an appeal letter (AI
- *     generator) and stores it as an appeal in `ready` status — the letter
- *     is prepared but a human still submits it. A duplicate, a patient
+ *  2. For an appeal candidate only, auto-drafts an appeal letter through
+ *     the same drafting path as Create Appeal and stores it: `ready` when
+ *     the readiness check passes, `draft` otherwise. The letter is
+ *     prepared but a human still reviews and sends it. A duplicate, a patient
  *     balance, a correction or a coverage problem gets no draft.
  *  3. Creates a follow-up task so the denial surfaces in the billing work
  *     queue: `denial_appeal` for an appeal candidate, `denial_review` for
@@ -22,7 +23,8 @@ import { db } from '../db';
 import { claims, claimFollowUps } from '../../shared/schema';
 import { eq, and, inArray } from 'drizzle-orm';
 import { storage } from '../storage';
-import { appealGenerator } from '../aiAppealGenerator';
+import { prepareAppealDraft } from './appealDraftService';
+import { describeDeadlineBasis, isValidDateOnly } from './appealGroundingService';
 import { applyAutoFixableCorrections } from './claimAutoFixService';
 import { recordClaimEvent } from './claimEventService';
 import {
@@ -51,12 +53,22 @@ export interface DenialContext {
   adjustmentReasonCodes?: unknown;
   /** Where the denial came from, e.g. 'era'. Kept with the verdict. */
   source?: string | null;
+  /** The day the payer issued the denial (YYYY-MM-DD), from the remittance. Anchors the appeal deadline. */
+  denialDate?: string | null;
 }
 
 export interface DenialPipelineResult {
   claimId: number;
   appealCreated: boolean;
   appealId?: number;
+  /**
+   * Set when this run drafted the appeal: whether the draft passed the
+   * readiness check, and what is still missing when it did not.
+   */
+  appealReady?: boolean;
+  appealReadinessIssues?: string[];
+  /** The draft's filing deadline (YYYY-MM-DD) and how it was arrived at. */
+  appealDeadline?: { date: string | null; basis: string };
   followUpCreated: boolean;
   autoFixesApplied: number;
   /** The triage verdict the steps below followed. Absent when the claim was skipped before triage. */
@@ -101,15 +113,18 @@ export async function processDeniedClaim(claimId: number, context: DenialContext
     } else if (!triage.draftAppeal) {
       result.skippedReason = `triage_${triage.verdict}`;
     } else {
-      const appealId = await draftAppeal(claim);
-      if (appealId) {
+      const drafted = await draftAppeal(claim, context);
+      if (drafted) {
         result.appealCreated = true;
-        result.appealId = appealId;
+        result.appealId = drafted.id;
+        result.appealReady = drafted.ready;
+        result.appealReadinessIssues = drafted.issues;
+        result.appealDeadline = drafted.deadline;
       }
     }
 
     // --- Follow-up task (idempotent: one open denial task per claim) ---
-    result.followUpCreated = await ensureDenialFollowUp(claim, triage, result.appealId != null);
+    result.followUpCreated = await ensureDenialFollowUp(claim, triage, result.appealId != null, result);
 
     // --- Auto-fix: persist corrections and apply the unambiguous ones ---
     const autoFix = await applyAutoFixableCorrections(claimId, claim.practiceId);
@@ -193,60 +208,72 @@ async function triageClaim(claim: any, context: DenialContext): Promise<DenialTr
 }
 
 /**
- * Generates an AI appeal letter for a denied claim and persists it as an
- * appeal in `ready` status. Returns the new appeal id, or null if generation
- * failed (the follow-up task still gets created so the denial isn't lost).
+ * Drafts an appeal for a denied claim through the one drafting path
+ * (appealDraftService, shared with Create Appeal) and stores it. The appeal
+ * is `ready` only when the readiness check passes; otherwise it is a
+ * `draft` and carries the list of what is missing. Returns the new appeal
+ * id, or null if nothing could be stored (the follow-up task still gets
+ * created so the denial isn't lost).
  */
-async function draftAppeal(claim: any): Promise<number | null> {
+interface DraftedAppeal {
+  id: number;
+  ready: boolean;
+  issues: string[];
+  deadline: { date: string | null; basis: string };
+}
+
+/**
+ * Drafts the appeal through the same path as Create Appeal. An automatic
+ * draft has no biller behind it, so the only thing it knows beyond the
+ * records on file is the denial date from the remittance; the readiness
+ * check decides whether the result is `ready` or stays a `draft`.
+ */
+async function draftAppeal(claim: any, context: DenialContext): Promise<DraftedAppeal | null> {
   try {
-    const patient = claim.patientId ? await storage.getPatient(claim.patientId) : null;
-    const lineItems = await storage.getClaimLineItems(claim.id);
-    const formattedLineItems = lineItems.map((item: any) => ({
-      cptCode: item.cptCodeId ? { code: String(item.cptCodeId), description: '' } : undefined,
-      icd10Code: item.diagnosisCodeId ? { code: String(item.diagnosisCodeId), description: '' } : undefined,
-      units: item.units || 1,
-      amount: item.amount || '0',
-    }));
-    const practiceData = { name: 'Practice', npi: null, address: null, phone: null };
-    const patientData = patient
-      ? {
-          firstName: patient.firstName,
-          lastName: patient.lastName,
-          dateOfBirth: patient.dateOfBirth,
-          insuranceProvider: patient.insuranceProvider,
-          insuranceId: patient.insuranceId,
-        }
-      : { firstName: 'Unknown', lastName: 'Patient', dateOfBirth: null, insuranceProvider: null, insuranceId: null };
-
-    const appealResult = await appealGenerator.generateAppeal(
-      { ...claim, denialReason: claim.denialReason || 'No reason provided' },
-      formattedLineItems,
-      patientData,
-      practiceData,
-    );
-
-    // 60-day filing deadline is the conservative default used by the manual
-    // appeal flow; billing staff can adjust before submitting.
-    const deadlineDate = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .split('T')[0];
+    const denialDate = isValidDateOnly(context.denialDate) ? context.denialDate : null;
+    const draft = await prepareAppealDraft({
+      practiceId: claim.practiceId,
+      claim,
+      inputs: denialDate ? { denialDate } : {},
+      userId: null,
+    });
+    if (!draft.appealLetter) {
+      // Same as before this path was shared: no letter, no appeal row. The
+      // caller reports it and the denial task says no draft could be prepared.
+      logger.warn('Denial pipeline: no appeal letter was generated', { claimId: claim.id });
+      return null;
+    }
 
     const appeal = await storage.createAppeal({
+      ...draft.appealFields,
+      notes: draft.status === 'ready'
+        ? 'Auto-drafted by denial pipeline. Review before sending.'
+        : 'Auto-drafted by denial pipeline. Not ready to send: see the readiness list.',
+    } as any);
+
+    const deadline = {
+      date: draft.appealFields.deadlineDate ?? null,
+      basis: describeDeadlineBasis(draft.appealFields),
+    };
+    await recordClaimEvent({
       claimId: claim.id,
       practiceId: claim.practiceId,
-      appealLevel: 'initial',
-      status: 'ready',
-      denialCategory: appealResult.denialCategory || null,
-      deadlineDate,
-      appealedAmount: claim.totalAmount,
-      appealLetter: appealResult.appealLetter || null,
-      keyArguments: appealResult.keyArguments ?? null,
-      notes: 'Auto-drafted by denial pipeline. Review and submit.',
-      supportingDocs: [],
+      eventType: 'appeal_created',
+      summary: `Appeal drafted automatically (initial), status ${draft.status}; filing deadline ${deadline.date ?? 'not set'} (${deadline.basis})`,
+      metadata: {
+        appealId: appeal.id,
+        appealLevel: 'initial',
+        status: draft.status,
+        deadlineDate: deadline.date,
+        deadlineSource: draft.appealFields.deadlineSource,
+        readinessIssues: draft.readiness.issues,
+        automatic: true,
+      },
+      createdBy: null,
     });
 
-    logger.info('Denial pipeline drafted appeal', { claimId: claim.id, appealId: appeal.id });
-    return appeal.id;
+    logger.info('Denial pipeline drafted appeal', { claimId: claim.id, appealId: appeal.id, status: draft.status });
+    return { id: appeal.id, ready: draft.status === 'ready', issues: draft.readiness.issues, deadline };
   } catch (error: any) {
     logger.error('Denial pipeline could not draft appeal', {
       claimId: claim.id,
@@ -270,11 +297,34 @@ export function followUpPriorityForVerdict(verdict: string): 'medium' | 'high' {
 }
 
 /**
+ * What the task says about the draft. A draft that did not pass the
+ * readiness check is never described as ready to send.
+ */
+function describePreparedDraft(
+  drafted: Pick<DenialPipelineResult, 'appealCreated' | 'appealReady' | 'appealReadinessIssues' | 'appealDeadline'>,
+): string {
+  const deadline = drafted.appealDeadline?.date
+    ? ` Filing deadline ${drafted.appealDeadline.date} (${drafted.appealDeadline.basis}).`
+    : '';
+  if (drafted.appealCreated && drafted.appealReady === false) {
+    const count = drafted.appealReadinessIssues?.length ?? 0;
+    const missing = count > 0 ? ` ${count} ${count === 1 ? 'item' : 'items'} to complete first.` : '';
+    return `An appeal draft is prepared. It is not ready to send:${missing || ' see the readiness list on the appeal.'} Open the appeal, complete the list, then decide whether to send it.${deadline}`;
+  }
+  return `An appeal draft is prepared. Review it and decide whether to send it.${deadline}`;
+}
+
+/**
  * Creates the denial follow-up for the claim unless an active one already
  * exists: `denial_appeal` when the verdict is an appeal candidate,
  * `denial_review` otherwise. Returns true if a new follow-up was inserted.
  */
-async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal: boolean): Promise<boolean> {
+async function ensureDenialFollowUp(
+  claim: any,
+  triage: DenialTriage,
+  hasAppeal: boolean,
+  drafted: Pick<DenialPipelineResult, 'appealCreated' | 'appealReady' | 'appealReadinessIssues' | 'appealDeadline'> = { appealCreated: false },
+): Promise<boolean> {
   const existing = await db
     .select({ id: claimFollowUps.id })
     .from(claimFollowUps)
@@ -292,7 +342,7 @@ async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal:
   const nextStep = triage.verdict !== 'appeal_candidate'
     ? `${triage.nextStep} You can still create an appeal by hand.`
     : hasAppeal
-      ? 'An appeal draft is prepared. Review it and decide whether to send it.'
+      ? describePreparedDraft(drafted)
       : triage.draftAppeal
         ? 'No appeal draft could be prepared. Create the appeal by hand if the denial should be disputed.'
         : triage.nextStep;

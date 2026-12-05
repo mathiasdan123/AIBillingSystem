@@ -251,6 +251,8 @@ describe('manual match — posting, the in-flow markers and the denial step', ()
     expect(p2).toBe(1);
     expect(line).toMatchObject({ id: 31, claimId: 73, denialError: DENIAL_PENDING_MARKER });
     expect(opts).toMatchObject({ remittanceId: 500, payerName: 'Aetna QA Synthetic', checkNumber: 'QA-SYN-1', postedBy: 'biller-1' });
+    // The payer's check date goes along as the denial date for the appeal deadline.
+    expect(opts.denialDate).toBe('2026-11-18');
     expect(H.postPayment.mock.invocationCallOrder[0]).toBeLessThan(H.applyDenial.mock.invocationCallOrder[0]);
 
     expect(res.body).toMatchObject({
@@ -259,6 +261,18 @@ describe('manual match — posting, the in-flow markers and the denial step', ()
     });
     expect(res.body.message).toMatch(/Line matched to claim CLM-MWNVFA08-DIJSKH\. Payment recorded\. The payer denied claim CLM-MWNVFA08-DIJSKH \(CO-197.*it is now Denied, an appeal was drafted \(#91\), and a denial follow-up was added/);
     expect(H.state.remitUpdates.at(-1)).toMatchObject({ status: 'processed' });
+  });
+
+  it('a draft that did not pass the readiness check is not described as ready', async () => {
+    H.applyDenial.mockResolvedValueOnce({
+      ...APPLIED,
+      pipeline: { ...APPLIED.pipeline, appealReady: false, appealReadinessIssues: ['Denial date not recorded', 'Practice NPI not on file'] },
+    });
+
+    const res = await match();
+
+    expect(res.body.denial).toMatchObject({ appealCreated: true, appealId: 91, appealReady: false, appealReadinessIssues: ['Denial date not recorded', 'Practice NPI not on file'] });
+    expect(res.body.message).toContain('an appeal was drafted (#91), not yet ready to send (2 to complete)');
   });
 
   it('posting fails: the request fails, no marker is written, no denial, nothing processed', async () => {

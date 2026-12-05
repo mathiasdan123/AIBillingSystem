@@ -28,6 +28,7 @@ import {
   isPostingConfirmed,
   NEEDS_REVIEW_TEXT,
   postingReasonFields,
+  remittanceDenialDate,
   type ApplyDenialResult,
 } from '../services/eraDenialService';
 import { needsTransmissionEvidence, transmissionEvidence } from '../services/claimTransmissionEvidence';
@@ -393,6 +394,8 @@ function describeDenialOutcome(
     appealCreated: denial.pipeline.appealCreated,
     appealReused: denial.pipeline.appealReused,
     appealId: denial.pipeline.appealId ?? null,
+    appealReady: denial.pipeline.appealReady ?? null,
+    appealReadinessIssues: denial.pipeline.appealReadinessIssues ?? null,
     followUpCreated: denial.pipeline.followUpCreated,
     triageVerdict: denial.pipeline.triage?.verdict ?? null,
     triageLabel: denial.pipeline.triage?.label ?? null,
@@ -431,7 +434,11 @@ function describeDenialOutcome(
     ? 'is now Denied'
     : `was already ${denial.claimStatus === 'denied' ? 'Denied' : denial.claimStatus}`;
   const appealText = denial.pipeline.appealCreated
-    ? `an appeal was drafted${denial.pipeline.appealId ? ` (#${denial.pipeline.appealId})` : ''}`
+    ? `an appeal was drafted${denial.pipeline.appealId ? ` (#${denial.pipeline.appealId})` : ''}${
+        denial.pipeline.appealReady === false
+          ? `, not yet ready to send (${denial.pipeline.appealReadinessIssues?.length ?? 0} to complete)`
+          : ''
+      }`
     : denial.pipeline.appealReused
       ? `the existing appeal${denial.pipeline.appealId ? ` #${denial.pipeline.appealId}` : ''} was kept`
       : denial.pipeline.triage && !denial.pipeline.triage.draftAppeal
@@ -522,6 +529,7 @@ router.post('/:id/line-items/:lineItemId/retry-denial', isAuthenticated, async (
       remittanceId,
       payerName: remittance.payerName,
       checkNumber: remittance.checkNumber ?? null,
+      denialDate: remittanceDenialDate(remittance),
       postedBy: req.user?.claims?.sub ?? null,
     });
 
@@ -748,6 +756,7 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
         remittanceId,
         payerName: remittance.payerName,
         checkNumber: remittance.checkNumber ?? null,
+        denialDate: remittanceDenialDate(remittance),
         postedBy: req.user?.claims?.sub ?? null,
       });
     }

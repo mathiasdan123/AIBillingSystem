@@ -54,6 +54,7 @@ import {
   isPostingConfirmed,
   POSTING_CONFIRMED_MARKER,
   postingReasonFields,
+  remittanceDenialDate,
 } from './eraDenialService';
 import { ensureUnderpaymentFollowUp } from './underpaymentPipelineService';
 import { scoreClaimAgainstRemittanceLine, isAutoMatch } from './eraMatchScoring';
@@ -143,7 +144,7 @@ export interface PendingDenialResult {
  */
 export async function retryPendingDenials(
   practiceId: number,
-  remittance: { id: number; payerName: string | null; checkNumber: string | null },
+  remittance: { id: number; payerName: string | null; checkNumber: string | null; checkDate?: unknown; receivedDate?: unknown },
   lineItems: any[],
   postedBy: string | null,
 ): Promise<PendingDenialResult> {
@@ -158,6 +159,7 @@ export async function retryPendingDenials(
       remittanceId: remittance.id,
       payerName: remittance.payerName,
       checkNumber: remittance.checkNumber ?? null,
+      denialDate: remittanceDenialDate(remittance),
       postedBy,
     });
     if (outcome.applied) {

@@ -50,6 +50,11 @@ const { mockStorage, mockGenerateAppeal, mockApplyAutoFix } = vi.hoisted(() => (
     createAppeal: vi.fn(),
     getClaimEvents: vi.fn(),
     createClaimEvent: vi.fn(),
+    getPractice: vi.fn(),
+    getCptCodes: vi.fn(),
+    getIcd10Codes: vi.fn(),
+    getRecentSoapNotesForPatient: vi.fn(),
+    getPatientPlanBenefits: vi.fn(),
   },
   mockGenerateAppeal: vi.fn(),
   mockApplyAutoFix: vi.fn(),
@@ -59,6 +64,12 @@ vi.mock('../storage', () => ({ storage: mockStorage }));
 
 vi.mock('../aiAppealGenerator', () => ({
   appealGenerator: { generateAppeal: mockGenerateAppeal },
+}));
+
+// Grounding looks authorizations up through this service, which reads the
+// db directly; stubbed so it does not eat the follow-up select queue.
+vi.mock('../services/authorizationService', () => ({
+  getAuthorizations: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('../services/claimAutoFixService', () => ({
@@ -93,8 +104,19 @@ function primeHappyPath() {
     insuranceId: '123',
   });
   mockStorage.getClaimLineItems.mockResolvedValue([]);
+  mockStorage.getPractice.mockResolvedValue({
+    id: 7,
+    name: 'Riverside Therapy',
+    npi: '1234567893',
+    address: '12 Main St, Newark, NJ 07102',
+    phone: '555-0100',
+  });
+  mockStorage.getCptCodes.mockResolvedValue([]);
+  mockStorage.getIcd10Codes.mockResolvedValue([]);
+  mockStorage.getRecentSoapNotesForPatient.mockResolvedValue([{ id: 1 }]);
+  mockStorage.getPatientPlanBenefits.mockResolvedValue(null);
   mockGenerateAppeal.mockResolvedValue({
-    appealLetter: 'Dear payer...',
+    appealLetter: 'Dear payer, we ask that this claim be reconsidered.',
     denialCategory: 'medical_necessity',
     keyArguments: ['arg1'],
     successProbability: 60,
@@ -118,6 +140,9 @@ beforeEach(() => {
   mockStorage.createClaimEvent.mockResolvedValue({});
 });
 
+/** The appeal-drafted events written in this test. */
+const appealEvents = () =>
+  mockStorage.createClaimEvent.mock.calls.map((c: any[]) => c[0]).filter((e: any) => e.eventType === 'appeal_created');
 /** The triage events written in this test, as their metadata. */
 const triageEvents = () =>
   mockStorage.createClaimEvent.mock.calls.map((c: any[]) => c[0]).filter((e: any) => e.metadata?.triage);
@@ -144,16 +169,18 @@ describe('denialPipelineService.processDeniedClaim', () => {
     primeHappyPath();
     mockDbState.selects = [[]]; // ensureDenialFollowUp: no existing follow-up
 
-    const result = await processDeniedClaim(1);
+    const result = await processDeniedClaim(1, { denialDate: '2026-11-20' });
 
     expect(result.appealCreated).toBe(true);
     expect(result.appealId).toBe(42);
     expect(result.followUpCreated).toBe(true);
     expect(result.autoFixesApplied).toBe(0);
-    // Appeal is persisted as `ready` — drafted but not yet submitted.
+    // Everything the readiness check asks for is on file, so the draft is
+    // `ready`: drafted, not yet submitted.
     expect(mockStorage.createAppeal).toHaveBeenCalledWith(
-      expect.objectContaining({ claimId: 1, status: 'ready', practiceId: 7 }),
+      expect.objectContaining({ claimId: 1, status: 'ready', practiceId: 7, readinessIssues: [] }),
     );
+    expect(result.appealReady).toBe(true);
     // One follow-up insert captured.
     expect(mockDbState.inserts).toHaveLength(1);
     expect(mockApplyAutoFix).toHaveBeenCalledWith(1, 7);
@@ -382,5 +409,177 @@ describe('denialPipelineService: triage decides whether an appeal is drafted', (
 
     expect(result).toMatchObject({ skippedReason: 'triage_duplicate', followUpCreated: true });
     expect(result.error).toBeUndefined();
+  });
+});
+
+describe('denialPipelineService: the automatic draft uses the shared drafting path', () => {
+  const draftCodes = { adjustmentReasonCodes: ['CO-197'], source: 'era' as const };
+  const stored = () => mockStorage.createAppeal.mock.calls[0][0];
+
+  it('with no denial date the draft is stored as a draft, the list says why, and the deadline is an estimate', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, draftCodes);
+
+    expect(result).toMatchObject({ appealCreated: true, appealId: 42, appealReady: false });
+    expect(stored()).toMatchObject({ status: 'draft', denialDate: null, deadlineSource: 'estimated', deadlinePolicyDays: 60 });
+    expect(stored().readinessIssues).toEqual(['Denial date not recorded (needed for the filing deadline)']);
+    expect(stored().notes).toContain('Not ready to send');
+    expect(result.appealReadinessIssues).toEqual(stored().readinessIssues);
+    // The task never says a draft that failed the check is ready to send.
+    expect(followUp().notes).toContain('It is not ready to send: 1 item to complete first.');
+    expect(followUp().notes).not.toContain('Review it and decide whether to send it.');
+  });
+
+  it('the remittance date anchors the deadline and its basis is recorded', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(stored()).toMatchObject({
+      status: 'ready',
+      denialDate: '2026-11-20',
+      deadlineDate: '2027-01-19', // 60 days: no plan document, no practice window
+      deadlineSource: 'estimated',
+      deadlinePolicyDays: 60,
+      groundingInputs: { denialDate: '2026-11-20' },
+    });
+    expect(result.appealDeadline).toEqual({ date: '2027-01-19', basis: expect.stringContaining('60 days') });
+    expect(followUp().notes).toContain('Review it and decide whether to send it. Filing deadline 2027-01-19');
+  });
+
+  it('a window stated in the member\'s plan document is used and labeled as the payer\'s', async () => {
+    primeHappyPath();
+    mockStorage.getPatientPlanBenefits.mockResolvedValue({ rawExtractedData: { appeal_rights: { first_level_days: 180 } } });
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(stored()).toMatchObject({ deadlineDate: '2027-05-19', deadlineSource: 'payer_policy', deadlinePolicyDays: 180 });
+  });
+
+  it('a date that is not a real calendar date is ignored, not stored', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-02-31' });
+
+    expect(stored()).toMatchObject({ status: 'draft', denialDate: null, deadlineSource: 'estimated' });
+  });
+
+  it('the letter is given the practice letterhead, never a placeholder name', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, draftCodes);
+
+    expect(mockStorage.getPractice).toHaveBeenCalledWith(7);
+    const practiceArg = mockGenerateAppeal.mock.calls[0][3];
+    expect(practiceArg).toMatchObject({ name: 'Riverside Therapy', npi: '1234567893', address: '12 Main St, Newark, NJ 07102' });
+  });
+
+  it('a practice with no NPI or address on file gets a draft, with both named', async () => {
+    primeHappyPath();
+    mockStorage.getPractice.mockResolvedValue({ id: 7, name: 'Riverside Therapy', npi: null, address: null });
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(stored().status).toBe('draft');
+    expect(stored().readinessIssues).toEqual(expect.arrayContaining([
+      'Practice address not on file (Settings → Practice)',
+      'Practice NPI not on file (Settings → Practice)',
+    ]));
+  });
+
+  it('with no clinical record on file the draft is not ready', async () => {
+    primeHappyPath();
+    mockStorage.getRecentSoapNotesForPatient.mockResolvedValue([]);
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(stored().status).toBe('draft');
+    expect(stored().readinessIssues.join(' ')).toContain('No clinical documentation on file');
+  });
+
+  it('the generator gets the codes as billed, never the row ids', async () => {
+    primeHappyPath();
+    mockStorage.getClaimLineItems.mockResolvedValue([
+      { id: 1, cptCodeId: 311, icd10CodeId: 902, units: 2, amount: '150.00' },
+      { id: 2, cptCodeId: 999, icd10CodeId: null, units: 1, amount: '50.00' }, // code row no longer exists
+    ]);
+    mockStorage.getCptCodes.mockResolvedValue([{ id: 311, code: '97530', description: 'Therapeutic activities' }]);
+    mockStorage.getIcd10Codes.mockResolvedValue([{ id: 902, code: 'F84.0', description: 'Autistic disorder' }]);
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, draftCodes);
+
+    const lines = mockGenerateAppeal.mock.calls[0][1];
+    expect(lines).toEqual([
+      { cptCode: { code: '97530', description: 'Therapeutic activities' }, icd10Code: { code: 'F84.0', description: 'Autistic disorder' }, units: 2, amount: '150.00' },
+      { cptCode: undefined, icd10Code: undefined, units: 1, amount: '50.00' },
+    ]);
+    expect(JSON.stringify(lines)).not.toMatch(/311|902|999/);
+  });
+
+  it('a sentence the records do not support is removed before the letter is stored', async () => {
+    primeHappyPath();
+    mockGenerateAppeal.mockResolvedValue({
+      appealLetter: 'We ask that this claim be reconsidered. The service was urgent and could not wait. Thank you.',
+      denialCategory: 'medical_necessity',
+      keyArguments: ['The service was urgent', 'The claim was filed on time'],
+      successProbability: 60,
+      suggestedActions: [],
+    });
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(stored().appealLetter).not.toMatch(/urgent/i);
+    expect(stored().appealLetter).toContain('We ask that this claim be reconsidered.');
+    expect(JSON.stringify(stored().keyArguments)).not.toMatch(/urgent/i);
+  });
+
+  it('the draft is put on the claim timeline as an automatic one, with its status and deadline', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    await processDeniedClaim(1, { ...draftCodes, denialDate: '2026-11-20' });
+
+    expect(appealEvents()).toHaveLength(1);
+    expect(appealEvents()[0]).toMatchObject({
+      claimId: 1,
+      practiceId: 7,
+      createdBy: null,
+      metadata: { appealId: 42, status: 'ready', deadlineDate: '2027-01-19', deadlineSource: 'estimated', automatic: true, readinessIssues: [] },
+    });
+    expect(appealEvents()[0].summary).toContain('Appeal drafted automatically');
+  });
+
+  it('no draft, no timeline entry: a failed letter leaves neither an appeal nor an event', async () => {
+    primeHappyPath();
+    mockGenerateAppeal.mockRejectedValue(new Error('generator unavailable'));
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, draftCodes);
+
+    expect(result.appealCreated).toBe(false);
+    expect(mockStorage.createAppeal).not.toHaveBeenCalled();
+    expect(appealEvents()).toHaveLength(0);
+  });
+
+  it('a practice row that cannot be read stops the draft, and the task says none was prepared', async () => {
+    primeHappyPath();
+    mockStorage.getPractice.mockRejectedValue(new Error('db down'));
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, draftCodes);
+
+    expect(result).toMatchObject({ appealCreated: false, followUpCreated: true });
+    expect(mockGenerateAppeal).not.toHaveBeenCalled();
+    expect(followUp().notes).toContain('No appeal draft could be prepared.');
   });
 });

@@ -52,6 +52,7 @@ import {
   isPostingConfirmed,
   isDeniedRemittanceLine,
   postingReasonFields,
+  remittanceDenialDate,
 } from '../services/eraDenialService';
 
 // The synthetic denial from the demo test, as the 835 parser stores it.
@@ -140,7 +141,7 @@ describe('applyRemittanceDenial', () => {
       createdBy: 'biller-1',
     });
     // Appeal draft + denial_appeal follow-up (Revenue at Risk / Appeals).
-    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era', denialDate: null });
     expect(result.pipeline).toMatchObject({ ran: true, appealCreated: true, appealReused: false, appealId: 91, followUpCreated: true });
     expect(result.applied).toBe(true);
     expect(result.claimStatus).toBe('denied');
@@ -185,7 +186,7 @@ describe('applyRemittanceDenial', () => {
     expect(result.skippedReason).toBeUndefined();
     expect(storageStub.updateClaim).not.toHaveBeenCalled();
     expect(eventMock).not.toHaveBeenCalled(); // no second "denied" event
-    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era', denialDate: null });
     expect(result.pipeline).toMatchObject({ ran: true, appealCreated: false, appealReused: true, appealId: 91, followUpCreated: true });
   });
 
@@ -197,7 +198,7 @@ describe('applyRemittanceDenial', () => {
 
     const result = await applyRemittanceDenial(1, 73, line, { remittanceId: 500 });
 
-    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-18'], source: 'era' });
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-18'], source: 'era', denialDate: null });
     expect(result).toMatchObject({ denied: true, claimStatus: 'denied', applied: true });
     expect(result.pipeline).toMatchObject({ ran: true, appealCreated: false, appealReused: false, followUpCreated: true, triage });
     expect(result.pipeline.error).toBeUndefined();
@@ -253,6 +254,29 @@ describe('applyRemittanceDenial', () => {
   });
 });
 
+describe('the denial date handed to the appeal draft', () => {
+  it('is the payer\'s check date when the remittance has one', () => {
+    expect(remittanceDenialDate({ checkDate: '2026-11-20', receivedDate: '2026-11-24' })).toBe('2026-11-20');
+  });
+
+  it('falls back to the day the remittance was received', () => {
+    expect(remittanceDenialDate({ checkDate: null, receivedDate: '2026-11-24' })).toBe('2026-11-24');
+    expect(remittanceDenialDate({ receivedDate: new Date('2026-11-24T15:00:00Z') })).toBe('2026-11-24');
+  });
+
+  it('is nothing when the remittance carries no usable date, so no deadline is anchored on a guess', () => {
+    expect(remittanceDenialDate({ checkDate: 'n/a', receivedDate: '' })).toBeNull();
+    expect(remittanceDenialDate({})).toBeNull();
+    expect(remittanceDenialDate(null)).toBeNull();
+  });
+
+  it('reaches the pipeline with the reason codes', async () => {
+    storageStub.getClaim.mockResolvedValue({ id: 73, practiceId: 1, status: 'submitted', claimNumber: 'CLM-73' });
+    await applyRemittanceDenial(1, 73, DENIED_LINE, { remittanceId: 500, denialDate: '2026-11-20' });
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era', denialDate: '2026-11-20' });
+  });
+});
+
 describe('applyRemittanceDenialToLine — the denial-pending marker', () => {
   const LINE = { ...DENIED_LINE, claimId: 73, status: 'matched', denialAppliedAt: null };
 
@@ -296,7 +320,7 @@ describe('applyRemittanceDenialToLine — the denial-pending marker', () => {
     const result = await applyRemittanceDenialToLine(1, LINE, { remittanceId: 500 });
     // The claim is denied and the pipeline ran…
     expect(storageStub.updateClaim).toHaveBeenCalledWith(73, expect.objectContaining({ status: 'denied' }));
-    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era' });
+    expect(pipelineMock).toHaveBeenCalledWith(73, { adjustmentReasonCodes: ['CO-197'], source: 'era', denialDate: null });
     // …but the line does not say so, so the caller must retry (a no-op on the claim).
     expect(result.applied).toBe(false);
     expect(result.persistenceError).toMatch(/could not be recorded on the remittance line .*db down/);

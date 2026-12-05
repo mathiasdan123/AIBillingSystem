@@ -130,6 +130,21 @@ export interface ApplyDenialOptions {
   payerName?: string | null;
   checkNumber?: string | null;
   postedBy?: string | null;
+  /** The remittance's date (YYYY-MM-DD): the day the payer issued the denial. Anchors the appeal deadline. */
+  denialDate?: string | null;
+}
+
+/**
+ * The date a remittance's denials are dated from: its check/EFT date, or
+ * the day it was received when the payer sent none.
+ */
+export function remittanceDenialDate(remittance: { checkDate?: unknown; receivedDate?: unknown } | null | undefined): string | null {
+  for (const value of [remittance?.checkDate, remittance?.receivedDate]) {
+    if (!value) continue;
+    const text = value instanceof Date ? value.toISOString() : String(value);
+    if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 10);
+  }
+  return null;
 }
 
 /** What the appeal-draft / follow-up pipeline actually did. Always reported, never assumed. */
@@ -140,6 +155,9 @@ export interface DenialPipelineState {
   /** An appeal already existed for the claim and was kept. */
   appealReused: boolean;
   appealId?: number;
+  /** Set when this run drafted the appeal: false means the draft did not pass the readiness check. */
+  appealReady?: boolean;
+  appealReadinessIssues?: string[];
   followUpCreated: boolean;
   /** The triage verdict the pipeline followed. When draftAppeal is false, no appeal draft is the intended outcome. */
   triage?: { verdict: string; label: string; nextStep: string; draftAppeal: boolean };
@@ -178,9 +196,9 @@ const NO_PIPELINE: DenialPipelineState = { ran: false, appealCreated: false, app
  * it succeeds. A draft that silently produced no appeal (the generator
  * returned nothing) is reported as an error so the step is retried.
  */
-async function runDenialPipeline(claimId: number, adjustmentReasonCodes: string[]): Promise<DenialPipelineState> {
+async function runDenialPipeline(claimId: number, adjustmentReasonCodes: string[], denialDate: string | null): Promise<DenialPipelineState> {
   try {
-    const r = await processDeniedClaim(claimId, { adjustmentReasonCodes, source: 'era' });
+    const r = await processDeniedClaim(claimId, { adjustmentReasonCodes, source: 'era', denialDate });
     if (r.skippedReason === 'claim_status_appeal') {
       // The claim is already under appeal; the pipeline did not run and no
       // appeal was looked up, so nothing is claimed about one.
@@ -196,6 +214,8 @@ async function runDenialPipeline(claimId: number, adjustmentReasonCodes: string[
       appealCreated: r.appealCreated,
       appealReused: r.skippedReason === 'appeal_exists',
       appealId: r.appealId,
+      appealReady: r.appealReady,
+      appealReadinessIssues: r.appealReadinessIssues,
       followUpCreated: r.followUpCreated,
       triage: r.triage,
       error: r.error,
@@ -325,7 +345,7 @@ export async function applyRemittanceDenial(
   // Appeal draft + denial_appeal follow-up, same as the Deny button and the
   // 277 poller. Runs even when the claim was already denied, so a pipeline
   // failure after the status change is retried next time.
-  result.pipeline = await runDenialPipeline(claimId, codes);
+  result.pipeline = await runDenialPipeline(claimId, codes, opts.denialDate ?? null);
   result.applied = !result.pipeline.error;
   return result;
 }

@@ -25,17 +25,14 @@ import { recordAppealOutcome } from '../services/appealOutcomeLearningService';
 import {
   type AppealGrounding,
   type AppealGroundingInputs,
-  assessAppealReadiness,
-  buildAppealGrounding,
   computeAppealDeadline,
-  defaultAppealGroundingLookups,
   describeDeadlineBasis,
-  emptyAppealGrounding,
   filterUnsupportedKeyArguments,
   isValidDateOnly,
   normalizeGroundingInputs,
   stripUnsupportedAppealAssertions,
 } from '../services/appealGroundingService';
+import { appealReadinessFor, buildAppealLetterContext, prepareAppealDraft } from '../services/appealDraftService';
 import logger from '../services/logger';
 import { recordClaimEvent, clip } from '../services/claimEventService';
 
@@ -51,72 +48,12 @@ export const MAX_LETTER_CHARS = 200_000;
  * by create and regenerate so the two can never drift (QA 2026-11-18).
  */
 async function buildLetterContext(req: any, practiceId: number, claim: any, inputs: AppealGroundingInputs) {
-  const patient = claim.patientId ? await storage.getPatient(claim.patientId) : null;
-  const lineItems = await storage.getClaimLineItems(claim.id);
-  const formattedLineItems = (lineItems || []).map((item: any) => ({
-    cptCode: item.cptCodeId ? { code: String(item.cptCodeId), description: '' } : undefined,
-    icd10Code: item.diagnosisCodeId ? { code: String(item.diagnosisCodeId), description: '' } : undefined,
-    units: item.units || 1,
-    amount: item.amount || '0',
-  }));
-  // Fetch the practice so the rendered letter uses the real practice name,
-  // NPI, address, phone — appeals letters are sent to payers and must
-  // identify the billing provider. Placeholders only if the row is missing,
-  // and the readiness check then refuses to call the letter ready.
-  const practiceRecord = await storage.getPractice(practiceId);
   // The signer is whoever is preparing the appeal; the biller can change the
-  // name in the editable letter. Older storage stubs have no getUser.
-  let providerName: string | null = null;
-  const userId = req.user?.claims?.sub;
-  if (userId && typeof (storage as any).getUser === 'function') {
-    try {
-      const user = await (storage as any).getUser(userId);
-      const full = [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim();
-      providerName = full || null;
-    } catch {
-      providerName = null;
-    }
-  }
-  const practice = {
-    name: practiceRecord?.name ?? 'Practice',
-    npi: practiceRecord?.npi ?? null,
-    address: practiceRecord?.address ?? null,
-    phone: practiceRecord?.phone ?? null,
-    providerName,
-  };
-  const patientData = patient ? {
-    firstName: patient.firstName,
-    lastName: patient.lastName,
-    dateOfBirth: patient.dateOfBirth,
-    insuranceProvider: patient.insuranceProvider,
-    insuranceId: patient.insuranceId,
-  } : { firstName: 'Unknown', lastName: 'Patient', dateOfBirth: null, insuranceProvider: null, insuranceId: null };
-
-  const grounding: AppealGrounding = await buildAppealGrounding(
-    { practiceId, patientId: claim.patientId, claim, inputs },
-    defaultAppealGroundingLookups(storage),
-  );
-  let planBenefits: any = null;
-  if (claim.patientId && typeof (storage as any).getPatientPlanBenefits === 'function') {
-    try {
-      planBenefits = await (storage as any).getPatientPlanBenefits(claim.patientId);
-    } catch {
-      planBenefits = null;
-    }
-  }
-  return { patient, practiceRecord, practice, patientData, formattedLineItems, grounding, planBenefits };
+  // name in the editable letter.
+  return buildAppealLetterContext({ practiceId, claim, inputs, userId: req.user?.claims?.sub ?? null });
 }
 
-function readinessFor(ctx: Awaited<ReturnType<typeof buildLetterContext>>, claim: any, letter: string | null | undefined, denialDate: string | null | undefined) {
-  return assessAppealReadiness({
-    letter,
-    practice: ctx.practice,
-    patient: ctx.patient,
-    claim,
-    grounding: ctx.grounding,
-    denialDate,
-  });
-}
+const readinessFor = appealReadinessFor;
 
 // Helper to get authorized practiceId from request
 const getAuthorizedPracticeId = (req: any): number => {
@@ -329,66 +266,21 @@ router.post('/appeals', isAuthenticated, async (req: any, res) => {
     // letter may assert these ONLY because they are here.
     const groundingInputs = normalizeGroundingInputs(req.body);
 
-    // Letterhead, identifiers, line items, and the grounding (what records
-    // actually exist for this patient). One failure here must not produce a
-    // letter that claims records exist: the context falls back to "nothing
-    // on file", and the readiness check reports it.
-    let ctx: Awaited<ReturnType<typeof buildLetterContext>> | null = null;
-    let appealResult = null;
-    try {
-      ctx = await buildLetterContext(req, practiceId, claim, groundingInputs);
-      appealResult = await appealGenerator.generateAppeal(
-        { ...claim, denialReason: claim.denialReason || 'No reason provided' },
-        ctx.formattedLineItems,
-        ctx.patientData,
-        ctx.practice,
-        ctx.grounding,
-      );
-    } catch (aiError) {
-      logger.error('Error generating AI appeal', { error: aiError instanceof Error ? aiError.message : String(aiError) });
-    }
-    const grounding = ctx?.grounding ?? emptyAppealGrounding(groundingInputs);
-
-    // Belt and braces: whatever generated the letter, nothing unsupported
-    // reaches the stored text or the structured arguments.
-    const appealLetter = appealResult ? stripUnsupportedAppealAssertions(appealResult.appealLetter, grounding) : null;
-    const keyArguments = appealResult ? filterUnsupportedKeyArguments(appealResult.keyArguments, grounding) : null;
-
-    // Deadline: denial date + a window with a recorded source. A deadline the
-    // biller typed in the form wins and is recorded as manual.
-    const basis = computeAppealDeadline({
-      denialDate: groundingInputs.denialDate,
-      planBenefits: ctx?.planBenefits,
-      practice: ctx?.practiceRecord as any,
-    });
-    const manualDeadline = deadlineDate ? String(deadlineDate).slice(0, 10) : null;
-
-    // "Ready" is earned, not assumed: no placeholders, identifiers present,
-    // clinical records on file, denial date known, no unsupported assertion.
-    const readiness = ctx
-      ? readinessFor(ctx, claim, appealLetter, groundingInputs.denialDate)
-      : { ready: false, issues: ['Letter context could not be loaded'] };
-
-    const appeal = await storage.createAppeal({
-      claimId,
+    // Letterhead, identifiers, line items, the grounding (what records
+    // actually exist for this patient), the letter, the deadline and the
+    // readiness check: the one drafting path, shared with the automatic
+    // draft. One failure there must not produce a letter that claims
+    // records exist: the draft then has no letter and is not ready.
+    const draft = await prepareAppealDraft({
       practiceId,
-      appealLevel: 'initial',
-      status: appealLetter && readiness.ready ? 'ready' : 'draft',
-      denialCategory: appealResult?.denialCategory || null,
-      deadlineDate: manualDeadline ?? basis.deadlineDate,
-      denialDate: groundingInputs.denialDate ?? null,
-      deadlineSource: manualDeadline ? 'manual' : basis.source,
-      deadlinePolicyDays: manualDeadline ? null : basis.policyDays,
-      groundingInputs: groundingInputs as any,
-      readinessIssues: readiness.issues as any,
-      appealedAmount: claim.totalAmount,
-      appealLetter,
-      // Tier A #2 — persist the AI's structured arguments so future appeals
-      // for the same payer + denial category can learn from outcomes.
-      keyArguments: keyArguments as any,
-      notes,
-      supportingDocs: [],
-    } as any);
+      claim,
+      inputs: groundingInputs,
+      userId: req.user?.claims?.sub ?? null,
+      manualDeadline: deadlineDate || null,
+    });
+    const { appealResult, appealLetter, basis, manualDeadline, readiness } = draft;
+
+    const appeal = await storage.createAppeal({ ...draft.appealFields, notes } as any);
 
     // Update claim status to appeal
     await storage.updateClaim(claimId, { status: 'appeal' });
