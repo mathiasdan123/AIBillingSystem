@@ -28,8 +28,17 @@ export type DenialVerdict =
   | 'appeal_candidate'
   | 'takeback';
 
-/** How the verdict was reached. */
-export type TriageBasis = 'claim_status' | 'reason_code' | 'unlisted_code' | 'no_code';
+/** How the verdict was reached. 'manual' is a verdict the biller set in place of the table's. */
+export type TriageBasis = 'claim_status' | 'reason_code' | 'unlisted_code' | 'no_code' | 'manual';
+
+/** The verdicts a biller can set on a denied claim. A takeback and a contractual adjustment are not denials. */
+export const OVERRIDE_VERDICTS = [
+  'appeal_candidate',
+  'correct_and_resend',
+  'coverage',
+  'duplicate',
+  'patient_responsibility',
+] as const satisfies readonly DenialVerdict[];
 
 export interface TriageCode {
   /** As received: 'CO-197', or a bare '197' when the source carries no group. */
@@ -246,6 +255,41 @@ export interface StoredTriage {
   mixed: boolean;
   rulesVersion: number;
   source: string | null;
+  /** Set when a biller chose the verdict: who, and why in their words. */
+  overriddenBy?: string | null;
+  note?: string | null;
+}
+
+/** The label and the suggested next step for a verdict. */
+export function verdictText(verdict: DenialVerdict): { label: string; nextStep: string } {
+  return VERDICT_TEXT[verdict];
+}
+
+/** The next step shown for a verdict the biller set, where the table's wording would not fit. */
+const MANUAL_NEXT_STEP: Partial<Record<DenialVerdict, string>> = {
+  appeal_candidate: 'Create the appeal from the claim, review the letter and decide whether to send it.',
+};
+
+/**
+ * A verdict the biller set, as the pipeline and the claim page read it. The
+ * reason codes are kept for reference; they no longer decide anything.
+ */
+export function triageFromStored(stored: StoredTriage): DenialTriage {
+  const manual = stored.basis === 'manual';
+  const text = VERDICT_TEXT[stored.verdict];
+  const codes: TriageCode[] = normalizeReasonCodes(stored.codes).map((c) => ({ ...c, ...verdictForCode(c, true) }));
+  return {
+    verdict: stored.verdict,
+    label: text.label,
+    nextStep: (manual && MANUAL_NEXT_STEP[stored.verdict]) || text.nextStep,
+    // A biller who calls a denial an appeal candidate writes the appeal through
+    // the Create Appeal flow; nothing is drafted for them unasked.
+    draftAppeal: manual ? false : stored.draftAppeal,
+    codes,
+    mixed: stored.mixed,
+    basis: stored.basis,
+    rulesVersion: stored.rulesVersion,
+  };
 }
 
 export function toStoredTriage(triage: DenialTriage, source?: string | null): StoredTriage {
@@ -284,6 +328,9 @@ export function storedTriageFromEvents(
         mixed: triage.mixed === true,
         rulesVersion: Number(triage.rulesVersion) || 0,
         source: triage.source ?? null,
+        ...(triage.basis === 'manual'
+          ? { overriddenBy: triage.overriddenBy ?? null, note: triage.note ?? null }
+          : {}),
       };
     }
   }

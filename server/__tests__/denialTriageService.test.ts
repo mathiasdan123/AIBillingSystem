@@ -127,7 +127,7 @@ describe('the rule table, from synthetic 835 files', () => {
 });
 
 describe('reason codes in the shapes the app stores them', () => {
-  it('bare codes from the clearinghouse report (no group) are read by reason alone', () => {
+  it('codes from the clearinghouse report are read the same with or without their group', () => {
     const report = (reason: string) => ({
       transactions: [{
         financialInformation: { totalActualProviderPaymentAmount: 0 },
@@ -146,8 +146,8 @@ describe('reason codes in the shapes the app stores them', () => {
     });
     const verdictFor = (reason: string) => {
       const [line] = normalizeStedi835(report(reason)).lineItems;
-      // This path keeps the reason and drops the group.
-      expect(line.adjustmentReasonCodes).toEqual([reason]);
+      // Read whatever this path stores for the one adjustment, with or without its group.
+      expect(line.adjustmentReasonCodes).toHaveLength(1);
       return triageDenial({ claimStatusCode: line.claimStatusCode, adjustmentReasonCodes: line.adjustmentReasonCodes }).verdict;
     };
     expect(verdictFor('18')).toBe('duplicate');

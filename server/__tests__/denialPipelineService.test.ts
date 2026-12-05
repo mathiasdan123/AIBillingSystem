@@ -341,6 +341,38 @@ describe('denialPipelineService: triage decides whether an appeal is drafted', (
     expect(followUp().notes).not.toContain('An appeal draft is prepared.');
   });
 
+  it('a verdict the biller set stands: later codes do not replace it and it is not recorded again', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[{ id: 99 }]];
+    mockStorage.getClaimEvents.mockResolvedValue([
+      { eventType: 'note_added', metadata: { triage: { verdict: 'appeal_candidate', codes: ['CO-197'], draftAppeal: true, basis: 'reason_code', mixed: false, rulesVersion: 1, source: 'era' } } },
+      { eventType: 'note_added', metadata: { triage: { verdict: 'coverage', codes: ['CO-197'], draftAppeal: false, basis: 'manual', mixed: false, rulesVersion: 1, source: 'biller', overriddenBy: 'biller-1', note: 'Coverage ended.' } } },
+    ]);
+
+    const result = await processDeniedClaim(1, { adjustmentReasonCodes: ['CO-18'], source: 'era' });
+
+    expect(result.triage).toMatchObject({ verdict: 'coverage', draftAppeal: false });
+    expect(result.skippedReason).toBe('triage_coverage');
+    expect(mockGenerateAppeal).not.toHaveBeenCalled();
+    expect(triageEvents()).toHaveLength(0);
+  });
+
+  it('a biller who calls it an appeal candidate gets the appeal task and no unasked draft', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+    mockStorage.getClaimEvents.mockResolvedValue([
+      { eventType: 'note_added', metadata: { triage: { verdict: 'appeal_candidate', codes: ['CO-18'], draftAppeal: false, basis: 'manual', mixed: false, rulesVersion: 1, source: 'biller', overriddenBy: 'biller-1', note: 'Original never processed.' } } },
+    ]);
+
+    const result = await processDeniedClaim(1);
+
+    expect(result).toMatchObject({ appealCreated: false, skippedReason: 'triage_appeal_candidate', followUpCreated: true });
+    expect(mockGenerateAppeal).not.toHaveBeenCalled();
+    expect(followUp()).toMatchObject({ followUpType: 'denial_appeal', priority: 'high' });
+    expect(followUp().notes).toContain('Create the appeal from the claim');
+    expect(followUp().notes).not.toContain('No appeal draft could be prepared');
+  });
+
   it('a timeline that cannot be read does not stop the pipeline', async () => {
     primeHappyPath();
     mockStorage.getClaimEvents.mockRejectedValue(new Error('db down'));

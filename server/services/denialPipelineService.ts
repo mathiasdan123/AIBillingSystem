@@ -32,6 +32,7 @@ import {
   storedTriageFromEvents,
   toStoredTriage,
   triageDenial,
+  triageFromStored,
   type DenialTriage,
 } from './denialTriageService';
 import logger from './logger';
@@ -154,7 +155,7 @@ export async function runDenialPipeline(claimIds: number[]): Promise<DenialPipel
  * (a second denied line, or a later run that only has the claim id), and
  * last from a denial reason the remittance path wrote on the claim. The
  * verdict is recorded on the claim's timeline the first time and whenever
- * it changes, never once per run.
+ * it changes, never once per run. A verdict the biller set is not replaced.
  */
 async function triageClaim(claim: any, context: DenialContext): Promise<DenialTriage> {
   let stored = null;
@@ -166,6 +167,9 @@ async function triageClaim(claim: any, context: DenialContext): Promise<DenialTr
   } catch (error: any) {
     logger.warn('Denial pipeline could not read the recorded triage', { claimId: claim.id, error: error.message });
   }
+
+  // A verdict the biller set stands until the claim is reopened or resent.
+  if (stored?.basis === 'manual') return triageFromStored(stored);
 
   const fromContext = normalizeReasonCodes(context.adjustmentReasonCodes).map((c) => c.code);
   const known = [...(stored?.codes ?? []), ...fromContext];
@@ -255,6 +259,16 @@ async function draftAppeal(claim: any): Promise<number | null> {
 /** A verdict that is not money in dispute with the payer waits behind the ones that are. */
 const LOWER_PRIORITY_VERDICTS = new Set(['duplicate', 'patient_responsibility', 'contractual']);
 
+/** The work-queue task for a verdict: an appeal task for an appeal candidate, a review task for the rest. */
+export function followUpTypeForVerdict(verdict: string): (typeof DENIAL_FOLLOW_UP_TYPES)[number] {
+  return verdict === 'appeal_candidate' ? 'denial_appeal' : 'denial_review';
+}
+
+/** The task priority for a verdict. */
+export function followUpPriorityForVerdict(verdict: string): 'medium' | 'high' {
+  return LOWER_PRIORITY_VERDICTS.has(verdict) ? 'medium' : 'high';
+}
+
 /**
  * Creates the denial follow-up for the claim unless an active one already
  * exists: `denial_appeal` when the verdict is an appeal candidate,
@@ -275,11 +289,13 @@ async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal:
   if (existing.length > 0) return false;
 
   const denied = `Claim ${claim.claimNumber || claim.id} denied${claim.denialReason ? `: ${claim.denialReason}` : ''}.`;
-  const nextStep = triage.draftAppeal
-    ? hasAppeal
+  const nextStep = triage.verdict !== 'appeal_candidate'
+    ? `${triage.nextStep} You can still create an appeal by hand.`
+    : hasAppeal
       ? 'An appeal draft is prepared. Review it and decide whether to send it.'
-      : 'No appeal draft could be prepared. Create the appeal by hand if the denial should be disputed.'
-    : `${triage.nextStep} You can still create an appeal by hand.`;
+      : triage.draftAppeal
+        ? 'No appeal draft could be prepared. Create the appeal by hand if the denial should be disputed.'
+        : triage.nextStep;
 
   const dueDate = new Date();
   dueDate.setDate(dueDate.getDate() + APPEAL_FILING_WINDOW_DAYS);
@@ -287,9 +303,9 @@ async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal:
   await db.insert(claimFollowUps).values({
     claimId: claim.id,
     practiceId: claim.practiceId,
-    followUpType: triage.draftAppeal ? 'denial_appeal' : 'denial_review',
+    followUpType: followUpTypeForVerdict(triage.verdict),
     status: 'pending',
-    priority: LOWER_PRIORITY_VERDICTS.has(triage.verdict) ? 'medium' : 'high',
+    priority: followUpPriorityForVerdict(triage.verdict),
     notes: `${denied} Triage: ${describeTriage(triage)}. Suggested next step: ${nextStep}`,
     dueDate,
   });
