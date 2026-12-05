@@ -448,6 +448,14 @@ export const requireMfaSetup = async (req: Request, res: Response, next: NextFun
       return next();
     }
 
+    // Demo practice: fictional data only. The gates on either side of this
+    // one (mfaSetupRequired, mfaRequired) already let these users through;
+    // without the same check here the demo worked only while the shared
+    // demo account happened to be enrolled.
+    if (await isMfaExemptDemoUser(dbUser)) {
+      return next();
+    }
+
     // MFA is not set up — block access to PHI
     logger.warn('MFA setup required: user has not enabled MFA', {
       userId,
