@@ -234,6 +234,11 @@ export default function Disputes() {
     <PageLayout
       title="Disputes"
       description="What is open with payers: denials, underpayments and takebacks. Soonest filing deadline first."
+      actions={
+        <Button asChild variant="outline" size="sm">
+          <Link href="/disputes/outcomes" data-testid="link-dispute-outcomes">Outcomes report</Link>
+        </Button>
+      }
       isLoading={isLoading || (!isError && !data)}
       isError={isError}
       errorMessage="Failed to load the dispute queue"

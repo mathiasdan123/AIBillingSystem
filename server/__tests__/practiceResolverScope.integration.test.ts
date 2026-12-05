@@ -650,6 +650,56 @@ run('route files on the shared practice helper, against real Postgres', () => {
       expect((await request(app).get('/api/disputes/queue')).status).toBe(401);
     });
 
+    it("reports outcomes from the caller's own appeals on its own claims only", async () => {
+      for (const period of ['12m', 'all', '90d']) {
+        const a = await asAdminA.get(`/api/disputes/outcomes?period=${period}`);
+        expect(a.status, period).toBe(200);
+        // One appealed claim, a draft for $87.50. The appeal row practice A
+        // holds against practice B's claim is not counted, here or there.
+        expect(a.body.totals, period).toMatchObject({
+          disputed: { count: 1, amount: 87.5 },
+          notSent: { count: 1, amount: 87.5 },
+          withPayer: { count: 0, amount: 0 },
+          resolved: { count: 0, amount: 0 },
+          recovered: 0,
+          winRate: null,
+        });
+        expect(a.body.appealsFiled, period).toBe(1);
+        expect(a.body.byPayer, period).toHaveLength(1);
+        expect(a.text, period).not.toContain('TAG-BBB');
+
+        const b = await asAdminB.get(`/api/disputes/outcomes?period=${period}&practiceId=${PRACTICE_A}`);
+        expect(b.status, period).toBe(200);
+        expect(b.body.totals.disputed, period).toEqual({ count: 1, amount: 87.5 });
+        expect(b.body.appealsFiled, period).toBe(1);
+        expect(b.text, period).not.toContain('TAG-AAA');
+      }
+
+      // A recorded outcome shows up for its own practice and nowhere else.
+      await q("UPDATE appeals SET status = 'partial', recovered_amount = 50.00, submitted_date = now() - interval '12 days', resolved_date = now() - interval '2 days', denial_category = 'authorization' WHERE id = $1", [appealOf[PRACTICE_A]]);
+      try {
+        const a = await asAdminA.get('/api/disputes/outcomes');
+        expect(a.body.totals).toMatchObject({
+          partial: { count: 1, amount: 87.5 },
+          resolved: { count: 1, amount: 87.5 },
+          recovered: 50,
+          notRecovered: 37.5,
+          winRate: 100,
+          recoveryRate: 57.1,
+          avgDaysToAnswer: 10,
+        });
+        expect(a.body.byReason.map((r: any) => [r.key, r.recovered])).toEqual([['authorization', 50]]);
+        const b = await asAdminB.get('/api/disputes/outcomes');
+        expect(b.body.totals).toMatchObject({ resolved: { count: 0, amount: 0 }, recovered: 0 });
+      } finally {
+        await q("UPDATE appeals SET status = 'draft', recovered_amount = NULL, submitted_date = NULL, resolved_date = NULL, denial_category = NULL WHERE id = $1", [appealOf[PRACTICE_A]]);
+      }
+
+      expect((await asTherapistB.get('/api/disputes/outcomes')).status).toBe(403);
+      for (const role of ['admin', 'billing']) expect((await orphans[role].get('/api/disputes/outcomes')).status, role).toBe(403);
+      expect((await request(app).get('/api/disputes/outcomes')).status).toBe(401);
+    });
+
     describe('sending an appeal', () => {
       let strayAppeal: number;
       let remitA: number;
