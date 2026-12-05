@@ -100,7 +100,13 @@ describe('normalizeStedi835', () => {
     expect(line.serviceDate).toBe('2026-08-12');
     expect(line.patientName).toBe('Eliyahu Stein');
     expect(line.memberId).toBe('M12345');
-    expect(line.adjustmentReasonCodes).toEqual(['45', '2']);
+    // Group and reason together, with the description and the amount under each code:
+    // the shape the 835 file parser stores and the remittance page, the denial step and
+    // the underpayment review all read.
+    expect(line.adjustmentReasonCodes).toEqual([
+      { code: 'CO-45', description: 'Contractual Obligations: Charge exceeds fee schedule/maximum allowable/contracted/legislated amount', amount: 50 },
+      { code: 'PR-2', description: 'Patient Responsibility: Coinsurance amount', amount: 40 },
+    ]);
   });
 
   it('sums the numbered CAS pairs rather than reading only the first', () => {
@@ -213,5 +219,87 @@ describe('normalizeStedi835 — polled report shape (reports/v2, verified live 2
     const r = normalizeStedi835(POLLED_REPORT as any);
     expect(r.totalPaymentAmount).toBe(6.29);
     expect(r.lineItems).toEqual([]);
+  });
+});
+
+/**
+ * The reason codes are stored once and read in four places: the remittance
+ * page, the denial step, the payment posting and the underpayment review.
+ * All four read the 835 file parser's shape. A list of bare reasons ('45')
+ * loses the group, so a contractual adjustment and a patient balance could
+ * no longer be told apart downstream.
+ */
+describe('adjustment reason codes: the shape every reader expects', () => {
+  it('matches what the 835 file parser stores for the same adjustments', async () => {
+    const { parse835, flattenToLineItems } = await import('../services/edi835Parser');
+    const edi = [
+      'ISA*00*          *00*          *ZZ*SYNPAYER       *ZZ*PRACTICE       *260820*1200*^*00501*000000001*0*T*:~',
+      'GS*HP*SYNPAYER*PRACTICE*20260820*1200*1*X*005010X221A1~',
+      'ST*835*0001~',
+      'BPR*I*160.00*C*ACH*CCP*01*999999992*DA*123456*1234567890**01*999999993*DA*654321*20260820~',
+      'TRN*1*CHK-9001*1234567890~',
+      'N1*PR*SYNTHETIC PAYER~',
+      'N1*PE*DEMO PRACTICE*XX*1234567890~',
+      'CLP*CLM-1001*1*250.00*160.00*40.00*12*PAYER-A~',
+      'NM1*QC*1*EXAMPLE*ROWAN****MI*M12345~',
+      'SVC*HC:97153*250.00*160.00**1~',
+      'DTM*472*20260812~',
+      'CAS*CO*45*50.00~',
+      'CAS*PR*2*40.00~',
+      'SE*12*0001~',
+      'GE*1*1~',
+      'IEA*1*000000001~',
+    ].join('\n');
+    const [fromFile] = flattenToLineItems(parse835(edi));
+    const [fromReport] = normalizeStedi835(REPORT).lineItems;
+    expect(fromReport.adjustmentReasonCodes.map(({ code, description }) => ({ code, description }))).toEqual(fromFile.adjustmentReasonCodes);
+  });
+
+  it('carries the amount adjusted under each code, including the numbered repeats of one group', () => {
+    const report = JSON.parse(JSON.stringify(REPORT));
+    report.transactions[0].detailInfo[0].paymentInfo[0].serviceLines[0].serviceAdjustments = [
+      { claimAdjustmentGroupCode: 'co', adjustmentReasonCode1: '45', adjustmentAmount1: 30, adjustmentReasonCode2: '253', adjustmentAmount2: '5.50' },
+      { claimAdjustmentGroupCode: 'PR', adjustmentReasonCode1: '1', adjustmentAmount1: 25, adjustmentReasonCode2: '2' },
+    ];
+    const [line] = normalizeStedi835(report).lineItems;
+    expect(line.adjustmentReasonCodes.map(({ code, amount }) => [code, amount])).toEqual([
+      ['CO-45', 30],
+      ['CO-253', 5.5],
+      ['PR-1', 25],
+      ['PR-2', 0],
+    ]);
+    // The money columns are unchanged by this: CO and PR are still kept apart.
+    expect(line.contractualAdjustment).toBe(35.5);
+    expect(line.patientResponsibility).toBe(25);
+    expect(line.adjustmentAmount).toBe(60.5);
+  });
+
+  it('an adjustment with no group keeps a bare reason and never invents a group', () => {
+    const report = JSON.parse(JSON.stringify(REPORT));
+    report.transactions[0].detailInfo[0].paymentInfo[0].serviceLines[0].serviceAdjustments = [
+      { adjustmentReasonCode1: '45', adjustmentAmount1: 50 },
+    ];
+    const [line] = normalizeStedi835(report).lineItems;
+    expect(line.adjustmentReasonCodes).toEqual([
+      { code: '45', description: 'Charge exceeds fee schedule/maximum allowable/contracted/legislated amount', amount: 50 },
+    ]);
+  });
+
+  it('the underpayment review tells the write-off from the patient share', async () => {
+    const { assessUnderpayment, parseStoredAdjustmentCodes } = await import('../services/underpaymentAnalyzer');
+    const [line] = normalizeStedi835(REPORT).lineItems;
+    expect(parseStoredAdjustmentCodes(line.adjustmentReasonCodes)).toEqual([
+      { code: 'CO-45', groupCode: 'CO', reasonCode: '45', amount: 50 },
+      { code: 'PR-2', groupCode: 'PR', reasonCode: '2', amount: 40 },
+    ]);
+    const assessment = assessUnderpayment({
+      adjustments: line.adjustmentReasonCodes.map(({ code, amount }) => ({ code, amount })),
+      billedAmount: line.chargedAmount,
+      paidAmount: line.paidAmount,
+      expectedReimbursement: null,
+    });
+    expect(assessment.contractualAdjustmentTotal).toBe(50);
+    expect(assessment.patientResponsibilityTotal).toBe(40);
+    expect(assessment.otherAdjustmentTotal).toBe(0);
   });
 });
