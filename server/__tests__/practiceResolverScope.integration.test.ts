@@ -812,6 +812,61 @@ run('route files on the shared practice helper, against real Postgres', () => {
     });
   });
 
+  describe('a record id in the path is accepted in one spelling only', () => {
+    const SPELLINGS: Array<(n: number) => string> = [
+      (n) => `0x${n.toString(16)}`,
+      (n) => `0X${n.toString(16).toUpperCase()}`,
+      (n) => `0x0000${n.toString(16)}`,
+      (n) => `0${n}`,
+      (n) => `${n}.0`,
+      (n) => `+${n}`,
+    ];
+    const watched = async () => ({
+      appointments: await q('SELECT id, status, checked_in_at, cancelled_at FROM appointments WHERE practice_id = $1 ORDER BY id', [PRACTICE_B]),
+      portal: (await q('SELECT count(*)::int AS n FROM patient_portal_access WHERE patient_id = $1', [PRACTICE_B]))[0].n,
+      state: await stateOf(PRACTICE_B),
+    });
+
+    it("no spelling of another practice's patient or appointment id reaches the record", async () => {
+      const [apptB] = await q('SELECT id FROM appointments WHERE practice_id = $1 ORDER BY id LIMIT 1', [PRACTICE_B]);
+      expect(apptB?.id).toBeGreaterThan(0);
+      const before = await watched();
+
+      for (const spell of SPELLINGS) {
+        const patient = encodeURIComponent(spell(PRACTICE_B)); // the fixture patient's id is its practice's id
+        const appointment = encodeURIComponent(spell(apptB.id));
+        const calls: Array<['get' | 'post', string]> = [
+          ['get', `/api/patients/${patient}/eligibility`],
+          ['get', `/api/patients/${patient}/eligibility/history`],
+          ['get', `/api/patients/${patient}/treatment-plans`],
+          ['get', `/api/patients/${patient}/statements`],
+          ['get', `/api/patients/${patient}/payments`],
+          ['post', `/api/patients/${patient}/portal-access`],
+          ['get', `/api/appointments/${appointment}`],
+          ['get', `/api/appointments/${appointment}/eligibility-alerts`],
+          ['post', `/api/appointments/${appointment}/check-in`],
+          ['post', `/api/appointments/${appointment}/cancel`],
+        ];
+        for (const [method, url] of calls) {
+          const res = method === 'get' ? await asAdminA.get(url) : await asAdminA.post(url).send({});
+          expect(res.status, `${method} ${url}`).toBe(404);
+          expectOnlyOwn(res, PRACTICE_A, url);
+        }
+      }
+      expect(await watched()).toEqual(before);
+    }, 60_000);
+
+    it("the plain id of the caller's own record is served as before", async () => {
+      const [apptA] = await q('SELECT id FROM appointments WHERE practice_id = $1 ORDER BY id LIMIT 1', [PRACTICE_A]);
+      const eligibility = await asAdminA.get(`/api/patients/${PRACTICE_A}/eligibility`);
+      expect(eligibility.status).toBe(200);
+      expect(eligibility.body).toMatchObject({ patientId: PRACTICE_A });
+      const appointment = await asAdminA.get(`/api/appointments/${apptA.id}`);
+      expect(appointment.status).toBe(200);
+      expect(appointment.text).toContain(TAG[PRACTICE_A]);
+    });
+  });
+
   describe('a demo account', () => {
     it('walks the onboarding routes in its own demo practice, and practice 1 is not touched', async () => {
       const before = { one: await stateOf(ONE), a: await stateOf(PRACTICE_A), b: await stateOf(PRACTICE_B) };

@@ -27,6 +27,7 @@ import { requirePatientConsent } from '../middleware/consentCheck';
 import { createPatientSchema } from '../validation/schemas';
 import { parsePagination, paginatedResponse } from '../utils/pagination';
 import { parseDateOnly } from '../utils/dateOnly';
+import { classifyIdSegment } from '../utils/routeIdSegment';
 import logger from '../services/logger';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { sendEmail } from '../services/emailService';
@@ -426,10 +427,16 @@ const INSURANCE_FIELDS = new Set([
  * the loaded patient is cached on req.patient for handlers to reuse.
  */
 router.use('/:id', isAuthenticated, async (req: any, res: Response, next: NextFunction) => {
-  const patientId = parseInt(req.params.id, 10);
-  if (!Number.isFinite(patientId) || patientId <= 0) {
+  const segment = classifyIdSegment(req.params.id);
+  if (segment.kind === 'name') {
     return next(); // not a patient id — let sibling routes (e.g. /bulk-eligibility) handle it
   }
+  if (segment.kind === 'malformed') {
+    // Not the plain spelling of an id. Refused here, because a handler
+    // below may read it as a different number than this guard would.
+    return res.status(404).json({ error: 'Patient not found' });
+  }
+  const patientId = segment.id;
   try {
     const { patient, authorized } = await verifyPatientAccess(req, patientId);
     if (!authorized || !patient) {
