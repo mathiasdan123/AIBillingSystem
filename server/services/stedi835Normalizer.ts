@@ -19,6 +19,8 @@
  * one with wrong money in it.
  */
 
+import { getAdjustmentGroupDescription, getReasonCodeDescription } from './edi835Parser';
+
 export interface NormalizedLineItem {
   patientName: string;
   memberId: string | null;
@@ -40,8 +42,20 @@ export interface NormalizedLineItem {
   adjustmentAmount: number;
   patientResponsibility: number | null;
   contractualAdjustment: number | null;
-  adjustmentReasonCodes: string[];
+  /**
+   * The same shape the 835 file parser stores and every reader expects:
+   * the group and reason together as the code ('CO-45'), its description,
+   * and the amount adjusted under that code. A bare reason ('45') only
+   * when the report carries no group for the adjustment.
+   */
+  adjustmentReasonCodes: NormalizedAdjustmentCode[];
   remarkCodes: string[];
+}
+
+export interface NormalizedAdjustmentCode {
+  code: string;
+  description: string;
+  amount: number;
 }
 
 export interface NormalizedRemittance {
@@ -80,14 +94,22 @@ function toIsoDate(value: unknown): string | null {
  * Sum a CAS adjustment group. Stedi flattens the X12 repeat into numbered
  * pairs (adjustmentReasonCode1..6 / adjustmentAmount1..6) rather than an array.
  */
-function readAdjustments(adjustment: any): { total: number; codes: string[] } {
+function readAdjustments(adjustment: any, group: string): { total: number; codes: NormalizedAdjustmentCode[] } {
   let total = 0;
-  const codes: string[] = [];
+  const codes: NormalizedAdjustmentCode[] = [];
   for (let i = 1; i <= 6; i++) {
     const code = adjustment?.[`adjustmentReasonCode${i}`];
     const amount = adjustment?.[`adjustmentAmount${i}`];
-    if (code) codes.push(String(code));
-    if (amount != null && amount !== '') total += num(amount);
+    const value = amount != null && amount !== '' ? num(amount) : 0;
+    if (code) {
+      const reason = String(code).trim();
+      codes.push(
+        group
+          ? { code: `${group}-${reason}`, description: `${getAdjustmentGroupDescription(group)}: ${getReasonCodeDescription(reason)}`, amount: value }
+          : { code: reason, description: getReasonCodeDescription(reason), amount: value },
+      );
+    }
+    total += value;
   }
   return { total, codes };
 }
@@ -103,11 +125,11 @@ function normalizeServiceLine(
   let adjustmentTotal = 0;
   let contractual: number | null = null;
   let patientResp: number | null = null;
-  const reasonCodes: string[] = [];
+  const reasonCodes: NormalizedAdjustmentCode[] = [];
 
   for (const adjustment of arr(line?.serviceAdjustments)) {
-    const group = String(adjustment?.claimAdjustmentGroupCode ?? '').toUpperCase();
-    const { total, codes } = readAdjustments(adjustment);
+    const group = String(adjustment?.claimAdjustmentGroupCode ?? '').trim().toUpperCase();
+    const { total, codes } = readAdjustments(adjustment, group);
     adjustmentTotal += total;
     reasonCodes.push(...codes);
 

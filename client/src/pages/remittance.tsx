@@ -863,7 +863,7 @@ export default function Remittance() {
                           <ul className="mt-1 ml-4 list-disc">
                             {(li.adjustmentReasonCodes || []).map((adj, idx) => (
                               <li key={idx} className="text-xs text-slate-600 dark:text-slate-300">
-                                {adj.code}: {adj.description}
+                                {typeof adj === "string" ? adj : `${adj.code}: ${adj.description}`}
                               </li>
                             ))}
                           </ul>

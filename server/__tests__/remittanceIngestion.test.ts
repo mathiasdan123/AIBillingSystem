@@ -69,7 +69,10 @@ const REMITTANCE = {
       adjustmentAmount: 90,
       patientResponsibility: 40,
       contractualAdjustment: 50,
-      adjustmentReasonCodes: ['45', '2'],
+      adjustmentReasonCodes: [
+        { code: 'CO-45', description: 'Contractual Obligations: Charge exceeds fee schedule', amount: 50 },
+        { code: 'PR-2', description: 'Patient Responsibility: Coinsurance amount', amount: 40 },
+      ],
       remarkCodes: [],
     },
   ],
