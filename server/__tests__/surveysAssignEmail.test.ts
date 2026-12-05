@@ -160,6 +160,7 @@ describe('POST /api/surveys/assign — email notification', () => {
   it('sends a notification email when the patient has an email on file', async () => {
     mockGetPatient.mockResolvedValue({
       id: 7,
+      practiceId: 1,
       firstName: 'Jane',
       lastName: 'Doe',
       email: 'jane@example.com',
@@ -186,6 +187,7 @@ describe('POST /api/surveys/assign — email notification', () => {
   it('skips email and reports no_email when the patient has no email', async () => {
     mockGetPatient.mockResolvedValue({
       id: 7,
+      practiceId: 1,
       firstName: 'Jane',
       lastName: 'Doe',
       email: null,
@@ -207,6 +209,7 @@ describe('POST /api/surveys/assign — email notification', () => {
   it('does not fail the assign when email delivery fails', async () => {
     mockGetPatient.mockResolvedValue({
       id: 7,
+      practiceId: 1,
       firstName: 'Jane',
       lastName: 'Doe',
       email: 'jane@example.com',

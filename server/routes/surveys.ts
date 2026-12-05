@@ -23,6 +23,8 @@ import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
 import logger from '../services/logger';
 import { sendEmail } from '../services/emailService';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
 
@@ -206,11 +208,12 @@ router.post('/templates', isAuthenticated, async (req: any, res) => {
 // POST /api/surveys/assign - assign survey to patient(s)
 router.post('/assign', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const userId = req.user?.id || req.userId;
-    const { surveyTemplateId, patientIds, dueDate } = req.body;
+    const { surveyTemplateId, patientIds: rawPatientIds, dueDate } = req.body ?? {};
 
-    if (!surveyTemplateId || !patientIds || !Array.isArray(patientIds) || patientIds.length === 0) {
+    if (!surveyTemplateId || !rawPatientIds || !Array.isArray(rawPatientIds) || rawPatientIds.length === 0) {
       return res.status(400).json({ message: 'Template ID and at least one patient ID are required' });
     }
 
@@ -222,6 +225,19 @@ router.post('/assign', isAuthenticated, async (req: any, res) => {
 
     if (!template) {
       return res.status(404).json({ message: 'Survey template not found' });
+    }
+
+    // Every patient named must be a patient of the caller's practice. If any
+    // is not, nothing is assigned and nobody is contacted; the answer is the
+    // same as for a patient that does not exist.
+    const patientIds: number[] = [];
+    for (const raw of rawPatientIds) {
+      const id = parseRefId(raw);
+      const patient = id === null ? undefined : await storage.getPatient(id);
+      if (!patient || id === null || patient.practiceId !== practiceId) {
+        return res.status(404).json({ message: 'Patient not found' });
+      }
+      if (!patientIds.includes(id)) patientIds.push(id);
     }
 
     const assignments = await database.insert(surveyAssignments).values(
