@@ -16,6 +16,7 @@ import { isAuthenticated } from '../replitAuth';
 import { validate } from '../middleware/validate';
 import { createAppointmentSchema } from '../validation/schemas';
 import { parsePagination, paginatedResponse } from '../utils/pagination';
+import { classifyIdSegment } from '../utils/routeIdSegment';
 import logger from '../services/logger';
 import { chargeCopay, isStripeConfigured, createPatientPaymentLink, practiceMayCollectPatientPayments, neutralAppointmentPaymentDescription } from '../services/stripeService';
 import { getBusinessTimeZone, zonedDateString } from '../utils/timezone';
@@ -296,10 +297,16 @@ router.get('/', isAuthenticated, async (req: any, res) => {
  * not-found and cross-tenant alike. Loaded appt cached on req.appointment.
  */
 router.use('/:id', isAuthenticated, async (req: any, res: Response, next: NextFunction) => {
-  const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id) || id <= 0) {
+  const segment = classifyIdSegment(req.params.id);
+  if (segment.kind === 'name') {
     return next(); // not an appointment id — let sibling routes handle it
   }
+  if (segment.kind === 'malformed') {
+    // Not the plain spelling of an id. Refused here, because a handler
+    // below may read it as a different number than this guard would.
+    return res.status(404).json({ message: 'Appointment not found' });
+  }
+  const id = segment.id;
   try {
     const appt = await storage.getAppointment(id);
     if (!appt) return res.status(404).json({ message: 'Appointment not found' });
