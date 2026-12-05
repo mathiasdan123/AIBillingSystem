@@ -210,7 +210,7 @@ router.post('/assign', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    const userId = req.user?.id || req.userId;
+    const userId = req.user?.claims?.sub;
     const { surveyTemplateId, patientIds: rawPatientIds, dueDate } = req.body ?? {};
 
     if (!surveyTemplateId || !rawPatientIds || !Array.isArray(rawPatientIds) || rawPatientIds.length === 0) {
