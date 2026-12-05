@@ -17,7 +17,7 @@ import {
   aiRouter, insuranceRouter, bookingRouter, clinicalRouter, pdms2Router, progressNotesRouter, referralsRouter,
   paymentsRouter, notificationsRouter, sessionsRouter, webhooksRouter, sesNotificationsRouter,
   reconciliationRouter, plaidWebhookRouter, supportRouter,
-  documentsRouter, followUpsRouter, revenueAtRiskRouter, schedulingRouter, eligibilityRouter, payerIntelRouter,
+  documentsRouter, followUpsRouter, revenueAtRiskRouter, disputesRouter, schedulingRouter, eligibilityRouter, payerIntelRouter,
   practiceAnalyticsRouter, auditReportsRouter, timeTrackingRouter,
   superbillsRouter,
   intakeFormsRouter,
@@ -206,6 +206,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/remittance', requireFinancialRole);
   app.use('/api/reconciliation', requireFinancialRole);
   app.use('/api/revenue-at-risk', requireFinancialRole);
+  app.use('/api/disputes', requireFinancialRole);
   app.use('/api/payment-postings', requireFinancialRole);
   app.use('/api/payer-intel', requireFinancialRole);
   app.use('/api/superbills', requireFinancialRole);
@@ -360,6 +361,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/follow-ups', followUpsRouter);
   // Revenue at Risk dashboard routes: /api/revenue-at-risk/*
   app.use('/api/revenue-at-risk', revenueAtRiskRouter);
+  // Dispute queue routes: /api/disputes/*
+  app.use('/api/disputes', disputesRouter);
   // Scheduling insights routes: /api/scheduling/*
   app.use('/api/scheduling', schedulingRouter);
   // Time Tracking routes: /api/time-tracking/*

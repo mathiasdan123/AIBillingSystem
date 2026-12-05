@@ -27,6 +27,7 @@ const FINANCIAL_GATED_PREFIXES = [
   '/api/remittance',
   '/api/reconciliation',
   '/api/revenue-at-risk',
+  '/api/disputes',
   '/api/payment-postings',
   '/api/payer-intel',
   '/api/superbills',

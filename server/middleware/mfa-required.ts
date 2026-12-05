@@ -77,6 +77,8 @@ const PHI_ROUTE_PATTERNS = [
   /^\/api\/ai\/(generate-soap|transcribe)/,
   /^\/api\/voice/,
   /^\/api\/appeals/,
+  // Dispute queue: patient names beside claim, denial and appeal detail.
+  /^\/api\/disputes/,
   /^\/api\/treatment-plans/,
   /^\/api\/assessments/,
   // Initial evaluations: health history, caregiver concerns, clinical

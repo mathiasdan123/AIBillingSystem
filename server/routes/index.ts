@@ -70,6 +70,7 @@ export { default as sesNotificationsRouter } from './sesNotifications';
 export { default as documentsRouter } from './documents';
 export { default as followUpsRouter } from './follow-ups';
 export { default as revenueAtRiskRouter } from './revenue-at-risk';
+export { default as disputesRouter } from './disputes';
 export { default as schedulingRouter } from './scheduling';
 export { default as eligibilityRouter } from './eligibility';
 export { default as payerIntelRouter } from './payer-intel';

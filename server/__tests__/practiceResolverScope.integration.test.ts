@@ -518,6 +518,139 @@ run('route files on the shared practice helper, against real Postgres', () => {
     });
   });
 
+  describe('the dispute queue', () => {
+    const claimOf: Record<number, number[]> = {};
+    const appealOf: Record<number, number> = {};
+    const taskOf: Record<number, number> = {};
+    let strayTask: number;
+    const verdict = (name: string, codes: string[]) =>
+      JSON.stringify({ triage: { verdict: name, codes, draftAppeal: name === 'appeal_candidate', basis: 'reason_code', mixed: false, rulesVersion: 1 } });
+
+    beforeAll(async () => {
+      const { default: disputesRouter } = await import('../routes/disputes');
+      const { requireFinancialRole } = await import('../middleware/financial-access');
+      // Gate, then router: the order server/routes.ts mounts them in.
+      app.use('/api/disputes', requireFinancialRole);
+      app.use('/api/disputes', disputesRouter);
+
+      for (const id of [PRACTICE_A, PRACTICE_B]) {
+        claimOf[id] = (await q('SELECT id FROM claims WHERE practice_id = $1 ORDER BY id', [id])).map((r: any) => r.id);
+        const first = claimOf[id][0];
+        taskOf[id] = (await q(
+          "INSERT INTO claim_follow_ups (claim_id, practice_id, follow_up_type, priority, due_date) VALUES ($1, $2, 'denial_appeal', 'high', '2026-12-01') RETURNING id",
+          [first, id],
+        ))[0].id;
+        appealOf[id] = (await q(
+          `INSERT INTO appeals (claim_id, practice_id, status, deadline_date, denial_date, deadline_source, deadline_policy_days, readiness_issues, appealed_amount)
+           VALUES ($1, $2, 'draft', '2027-01-15', '2026-11-16', 'payer_policy', 60, '[{"code":"x"},{"code":"y"}]'::jsonb, 87.50) RETURNING id`,
+          [first, id],
+        ))[0].id;
+        await q("INSERT INTO claim_events (claim_id, practice_id, event_type, summary, metadata) VALUES ($1, $2, 'note_added', 'verdict', $3::jsonb)",
+          [first, id, verdict('appeal_candidate', ['CO-50'])]);
+      }
+      // Practice A's second denied claim: a task and a duplicate verdict, no appeal.
+      await q("INSERT INTO claim_follow_ups (claim_id, practice_id, follow_up_type, priority) VALUES ($1, $2, 'denial_review', 'medium')", [claimOf[PRACTICE_A][1], PRACTICE_A]);
+      await q("INSERT INTO claim_events (claim_id, practice_id, event_type, summary, metadata) VALUES ($1, $2, 'note_added', 'verdict', $3::jsonb)",
+        [claimOf[PRACTICE_A][1], PRACTICE_A, verdict('duplicate', ['CO-18'])]);
+      // An underpaid claim in practice A, and one whose task is already done.
+      const underpaid = (await q(
+        "INSERT INTO claims (practice_id, patient_id, claim_number, total_amount, paid_amount, expected_amount, status) VALUES ($1, $1, 'TAG-AAA-underpaid', 150.00, 95.50, 120.00, 'paid') RETURNING id",
+        [PRACTICE_A],
+      ))[0].id;
+      await q("INSERT INTO claim_follow_ups (claim_id, practice_id, follow_up_type, priority) VALUES ($1, $2, 'underpayment', 'medium')", [underpaid, PRACTICE_A]);
+      await q("INSERT INTO claim_follow_ups (claim_id, practice_id, follow_up_type, priority, status) VALUES ($1, $2, 'underpayment', 'medium', 'completed')", [underpaid, PRACTICE_A]);
+      // Rows that should never exist, to show each query checks the practice
+      // for itself: a practice A task, appeal and verdict on practice B's claim.
+      strayTask = (await q("INSERT INTO claim_follow_ups (claim_id, practice_id, follow_up_type, priority) VALUES ($1, $2, 'denial_appeal', 'urgent') RETURNING id", [claimOf[PRACTICE_B][0], PRACTICE_A]))[0].id;
+      await q("INSERT INTO appeals (claim_id, practice_id, status, deadline_date, deadline_source) VALUES ($1, $2, 'ready', '2026-12-06', 'manual')", [claimOf[PRACTICE_B][0], PRACTICE_A]);
+      await q("INSERT INTO claim_events (claim_id, practice_id, event_type, summary, metadata) VALUES ($1, $2, 'note_added', 'verdict', $3::jsonb)",
+        [claimOf[PRACTICE_B][0], PRACTICE_A, verdict('takeback', [])]);
+    }, 60_000);
+
+    afterAll(async () => {
+      const claimIds = [...claimOf[PRACTICE_A], ...claimOf[PRACTICE_B]];
+      await q('DELETE FROM claim_events WHERE claim_id = ANY($1)', [claimIds]);
+      await q('DELETE FROM appeals WHERE claim_id = ANY($1)', [claimIds]);
+      await q("DELETE FROM claim_follow_ups WHERE practice_id = ANY($1)", [[PRACTICE_A, PRACTICE_B]]);
+      await q("DELETE FROM claims WHERE claim_number = 'TAG-AAA-underpaid'");
+    });
+
+    it("lists the caller's own disputes with verdict, amount, deadline and next step", async () => {
+      const res = await asAdminA.get('/api/disputes/queue');
+      expect(res.status).toBe(200);
+      expectOnlyOwn(res, PRACTICE_A, 'queue');
+      const items = res.body.items as any[];
+      expect(items.map((i) => i.claimId)).toEqual([claimOf[PRACTICE_A][0], expect.any(Number), claimOf[PRACTICE_A][1]]);
+
+      const [appealed, underpaid, duplicate] = items;
+      expect(appealed).toMatchObject({
+        kind: 'denial',
+        followUpId: taskOf[PRACTICE_A],
+        patientName: 'Fake TAG-AAA patient',
+        amount: 87.5,
+        amountBasis: 'appealed',
+        verdict: { verdict: 'appeal_candidate', label: 'Appeal candidate', codes: ['CO-50'], setByBiller: false },
+        appeal: { id: appealOf[PRACTICE_A], status: 'draft', readinessIssueCount: 2 },
+        deadline: '2027-01-15',
+        deadlineBasis: 'Denial date + 60 days (payer plan appeal rights)',
+        deadlineEstimated: false,
+        taskDueDate: '2026-12-01',
+        likelyNotDispute: false,
+      });
+      expect(appealed.nextStep).toBe(`Complete 2 items on appeal #${appealOf[PRACTICE_A]}, then send it by 2027-01-15.`);
+      expect(underpaid).toMatchObject({ kind: 'underpayment', amount: 24.5, amountBasis: 'underpaid', claimNumber: 'TAG-AAA-underpaid', deadline: null });
+      expect(duplicate).toMatchObject({ kind: 'denial', likelyNotDispute: true, verdict: { verdict: 'duplicate', codes: ['CO-18'] }, amount: 100, amountBasis: 'billed' });
+
+      expect(res.body.summary).toMatchObject({
+        total: 2,
+        totalAmount: 112,
+        byKind: { denial: { count: 1, amount: 87.5 }, underpayment: { count: 1, amount: 24.5 }, takeback: { count: 0, amount: 0 } },
+        likelyNotDispute: { count: 1, amount: 100 },
+        draftsNotReady: 1,
+      });
+    });
+
+    it("leaves out a task that points at another practice's claim, and that claim's appeal and verdict", async () => {
+      const a = await asAdminA.get('/api/disputes/queue');
+      expect((a.body.items as any[]).map((i) => i.followUpId)).not.toContain(strayTask);
+      expect((a.body.items as any[]).map((i) => i.claimId)).not.toContain(claimOf[PRACTICE_B][0]);
+
+      const b = await asAdminB.get('/api/disputes/queue');
+      expect(b.status).toBe(200);
+      expectOnlyOwn(b, PRACTICE_B, 'queue');
+      expect(b.body.items).toHaveLength(1);
+      // Practice B sees its own appeal and verdict, not the ones practice A wrote on its claim.
+      expect(b.body.items[0]).toMatchObject({
+        claimId: claimOf[PRACTICE_B][0],
+        followUpId: taskOf[PRACTICE_B],
+        kind: 'denial',
+        appeal: { id: appealOf[PRACTICE_B], status: 'draft' },
+        verdict: { verdict: 'appeal_candidate' },
+        deadline: '2027-01-15',
+      });
+    });
+
+    it('answers for the caller whatever practice the request names', async () => {
+      const own = await asAdminB.get('/api/disputes/queue');
+      for (const named of [PRACTICE_A, ONE]) {
+        const res = await asAdminB.get(`/api/disputes/queue?practiceId=${named}`);
+        expect(res.status).toBe(200);
+        expect(res.body.items).toEqual(own.body.items);
+        expectOnlyOwn(res, PRACTICE_B, `named ${named}`);
+      }
+    });
+
+    it('refuses a therapist, an account with no practice, and a request with no session', async () => {
+      expect((await asTherapistB.get('/api/disputes/queue')).status).toBe(403);
+      for (const role of ['admin', 'billing']) {
+        const res = await orphans[role].get('/api/disputes/queue');
+        expect(res.status, role).toBe(403);
+        expect(res.text).not.toContain('TAG-');
+      }
+      expect((await request(app).get('/api/disputes/queue')).status).toBe(401);
+    });
+  });
+
   describe('a platform admin account that belongs to no practice', () => {
     it("is refused on every practice-scoped route and sees no practice's rows", async () => {
       const scoped = [...LIST_ROUTES.filter((u) => u !== '/api/baa'), ...REFUSAL_ONLY_ROUTES, ...ACCOUNT_LIST_ROUTES];

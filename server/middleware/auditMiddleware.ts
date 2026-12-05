@@ -93,6 +93,10 @@ function classifyRoute(method: string, path: string): RouteClassification {
   if (path.match(/\/api\/appeals/)) {
     return { resourceType: 'appeal', eventCategory: 'phi_access' };
   }
+  if (path.match(/\/api\/disputes/)) {
+    // The dispute queue lists patients by name beside their claims.
+    return { resourceType: 'dispute', eventCategory: 'phi_access' };
+  }
 
   // Export routes - HIPAA requires logging data exports
   if (path.match(/\/export/)) {
