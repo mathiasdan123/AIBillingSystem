@@ -439,6 +439,7 @@ export async function getDisputeQueue(practiceId: number): Promise<DisputeQueue>
       patientFirstName: patients.firstName,
       patientLastName: patients.lastName,
       payerName: insurances.name,
+      patientInsuranceProvider: patients.insuranceProvider,
     })
     .from(claimFollowUps)
     .innerJoin(claims, and(eq(claimFollowUps.claimId, claims.id), eq(claims.practiceId, practiceId)))
@@ -468,7 +469,8 @@ export async function getDisputeQueue(practiceId: number): Promise<DisputeQueue>
       r.patientFirstName || r.patientLastName
         ? `${decryptField(r.patientFirstName) ?? ''} ${decryptField(r.patientLastName) ?? ''}`.trim()
         : null,
-    payerName: r.payerName ?? null,
+    // The claim's insurance record first; failing that, the payer on the patient's file.
+    payerName: r.payerName ?? (r.patientInsuranceProvider ? decryptField(r.patientInsuranceProvider) : null) ?? null,
   }));
 
   const denialClaimIds = Array.from(
