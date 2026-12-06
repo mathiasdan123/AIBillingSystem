@@ -1,10 +1,10 @@
 /**
- * What an update to a waitlist entry, a referral source or a referral may
- * change (routes/waitlist.ts, routes/referrals.ts): a named list of fields,
- * and nothing else the request body carries.
+ * What a new waitlist entry, referral source or referral may carry, and what
+ * an update to one may change (routes/waitlist.ts, routes/referrals.ts): a
+ * named list of fields, and nothing else the request body carries.
  *
  * Storage is mocked; each case looks at exactly what the route hands to the
- * storage update. The same routes run against a real database in
+ * storage create or update. The same routes run against a real database in
  * consentAndRightsRoutesScope.integration.test.ts.
  *
  * Synthetic values only.
@@ -24,10 +24,13 @@ const { mockStorage, authCtx } = vi.hoisted(() => ({
     getPatient: vi.fn(),
     getAppointment: vi.fn(),
     getWaitlistEntry: vi.fn(),
+    createWaitlistEntry: vi.fn(),
     updateWaitlistEntry: vi.fn(),
     getReferralSource: vi.fn(),
+    createReferralSource: vi.fn(),
     updateReferralSource: vi.fn(),
     getReferral: vi.fn(),
+    createReferral: vi.fn(),
     updateReferral: vi.fn(),
   },
 }));
@@ -64,6 +67,17 @@ const NEVER = {
   createdAt: '2001-01-01T00:00:00Z', updatedAt: '2001-01-01T00:00:00Z', notAColumn: 'x',
 };
 const handedTo = (fn: any) => fn.mock.calls[fn.mock.calls.length - 1][1];
+const created = (fn: any) => fn.mock.calls[fn.mock.calls.length - 1][0];
+/** Every field of a referral that staff may set. */
+const REFERRAL_FIELDS = {
+  direction: 'outgoing', referralSourceId: 3, externalProviderName: 'Syn Provider', externalProviderOrg: 'Syn Org',
+  externalProviderPhone: '555-0102', externalProviderFax: '555-0103', externalProviderEmail: 'provider@synthetic.test',
+  referralDate: '2027-01-04', receivedDate: '2027-01-05', reason: 'synthetic reason', diagnosisCodes: [{ code: 'F84.0', description: 'synthetic' }],
+  urgency: 'urgent', status: 'contacted', referredToSpecialty: 'OT', referralLetterSent: true, firstContactDate: '2027-01-06',
+  firstAppointmentDate: '2027-01-07', appointmentId: 60, authorizationRequired: true, authorizationNumber: 'SYN-1',
+  authorizationStatus: 'pending', followUpRequired: true, followUpDate: '2027-02-01', followUpCompleted: false,
+  followUpNotes: 'synthetic follow up', notes: 'synthetic', internalNotes: 'synthetic internal',
+};
 
 let app: Express;
 
@@ -82,6 +96,10 @@ beforeEach(() => {
   mockStorage.getAppointment.mockImplementation(async (id: number) => (id === 60 ? { id: 60, practiceId: OWN } : id === 61 ? { id: 61, practiceId: OTHER } : undefined));
   mockStorage.getUser.mockImplementation(async (id: string) =>
     id === 'own-therapist' ? { id, practiceId: OWN, role: 'therapist' } : id === 'their-therapist' ? { id, practiceId: OTHER, role: 'therapist' } : undefined);
+  mockStorage.getPatient.mockImplementation(async (id: number) => (id === 5 ? { id: 5, practiceId: OWN } : id === 80 ? { id: 80, practiceId: OTHER } : undefined));
+  mockStorage.createWaitlistEntry.mockImplementation(async (data: any) => ({ id: 70, ...data }));
+  mockStorage.createReferralSource.mockImplementation(async (data: any) => ({ id: 30, ...data }));
+  mockStorage.createReferral.mockImplementation(async (data: any) => ({ id: 60, ...data }));
   app = buildApp();
 });
 
@@ -219,15 +237,7 @@ describe('PATCH /api/referral-sources/:id', () => {
 // ---------------------------------------------------------------- referrals
 
 describe('PATCH /api/referrals/:id', () => {
-  const CHANGEABLE = {
-    direction: 'outgoing', referralSourceId: 3, externalProviderName: 'Syn Provider', externalProviderOrg: 'Syn Org',
-    externalProviderPhone: '555-0102', externalProviderFax: '555-0103', externalProviderEmail: 'provider@synthetic.test',
-    referralDate: '2027-01-04', receivedDate: '2027-01-05', reason: 'synthetic reason', diagnosisCodes: [{ code: 'F84.0', description: 'synthetic' }],
-    urgency: 'urgent', status: 'contacted', referredToSpecialty: 'OT', referralLetterSent: true, firstContactDate: '2027-01-06',
-    firstAppointmentDate: '2027-01-07', appointmentId: 60, authorizationRequired: true, authorizationNumber: 'SYN-1',
-    authorizationStatus: 'pending', followUpRequired: true, followUpDate: '2027-02-01', followUpCompleted: false,
-    followUpNotes: 'synthetic follow up', notes: 'synthetic', internalNotes: 'synthetic internal',
-  };
+  const CHANGEABLE = REFERRAL_FIELDS;
 
   it.each(ROLES)('%s may change the referral itself, and nothing else in the body reaches the record', async (role) => {
     authCtx.role = role;
@@ -266,5 +276,136 @@ describe('PATCH /api/referrals/:id', () => {
     expect((await request(app).patch('/api/referrals/6').send({ notes: 'n', appointmentId: 61 })).status).toBe(404);
     expect((await request(app).patch('/api/referrals/999').send(CHANGEABLE)).status).toBe(404);
     expect(mockStorage.updateReferral).not.toHaveBeenCalled();
+  });
+});
+
+// ----------------------------------------------------------------- creates
+
+describe('POST /api/waitlist', () => {
+  const OFFER = {
+    offeredAt: '2027-01-01T00:00:00Z', offeredSlot: { date: '2030-01-01', startTime: '10:00', endTime: '11:00' }, respondBy: '2030-01-01T00:00:00Z',
+    notifiedAt: '2027-01-01T00:00:00Z', notifiedSlot: { date: '2030-01-01', time: '10:00' }, scheduledAppointmentId: 61,
+  };
+
+  it.each(ROLES)('%s may file what the patient asked for and how it is ranked', async (role) => {
+    authCtx.role = role;
+    const wanted = {
+      therapistId: 'own-therapist', preferredDays: ['monday', 'friday'], preferredTimeStart: '09:00', preferredTimeEnd: '12:00',
+      appointmentType: 'follow up', priority: 3, reason: 'synthetic reason', notes: 'synthetic note',
+    };
+    const res = await request(app).post('/api/waitlist').send({ patientId: 5, ...wanted });
+    expect(res.status).toBe(201);
+    expect(mockStorage.createWaitlistEntry).toHaveBeenCalledTimes(1);
+    expect(created(mockStorage.createWaitlistEntry)).toEqual({ ...wanted, patientId: 5, practiceId: OWN });
+  });
+
+  it('nothing else in the body reaches the new record: not an id or dates of its own, and not the offer, notification or scheduling fields', async () => {
+    const res = await request(app).post('/api/waitlist').send({ ...NEVER, ...OFFER, patientId: 5, patient_id: 80, priority: 2 });
+    expect(res.status).toBe(201);
+    expect(created(mockStorage.createWaitlistEntry)).toEqual({ priority: 2, patientId: 5, practiceId: OWN });
+  });
+
+  it('a new entry starts as waiting: any other status is refused and nothing is filed', async () => {
+    expect((await request(app).post('/api/waitlist').send({ patientId: 5, status: 'waiting' })).status).toBe(201);
+    expect(created(mockStorage.createWaitlistEntry)).toEqual({ patientId: 5, practiceId: OWN });
+
+    mockStorage.createWaitlistEntry.mockClear();
+    for (const status of ['offered', 'pending_confirmation', 'scheduled', 'expired', 'cancelled']) {
+      const res = await request(app).post('/api/waitlist').send({ patientId: 5, status, ...OFFER });
+      expect(res.status, status).toBe(400);
+    }
+    expect(mockStorage.createWaitlistEntry).not.toHaveBeenCalled();
+  });
+
+  it("the preferred therapist is a member of the caller's practice, or nobody", async () => {
+    const missing = await request(app).post('/api/waitlist').send({ patientId: 5, therapistId: 'no-such-user' });
+    const foreign = await request(app).post('/api/waitlist').send({ patientId: 5, therapistId: 'their-therapist' });
+    expect(missing.status).toBe(404);
+    expect(foreign.status).toBe(404);
+    expect(foreign.body).toEqual(missing.body);
+    expect((await request(app).post('/api/waitlist').send({ patientId: 5, therapistId: { id: 'own-therapist' } })).status).toBe(404);
+    expect(mockStorage.createWaitlistEntry).not.toHaveBeenCalled();
+
+    expect((await request(app).post('/api/waitlist').send({ patientId: 5, therapistId: '' })).status).toBe(201);
+    expect(created(mockStorage.createWaitlistEntry)).toEqual({ therapistId: null, patientId: 5, practiceId: OWN });
+  });
+
+  it('the expiry is stored as a date; one that is not a date is refused and nothing is filed', async () => {
+    expect((await request(app).post('/api/waitlist').send({ patientId: 5, expiresAt: '2027-03-01T00:00:00Z' })).status).toBe(201);
+    expect(created(mockStorage.createWaitlistEntry)).toEqual({ expiresAt: new Date('2027-03-01T00:00:00Z'), patientId: 5, practiceId: OWN });
+
+    mockStorage.createWaitlistEntry.mockClear();
+    const bad = await request(app).post('/api/waitlist').send({ patientId: 5, expiresAt: 'nope' });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toEqual({ message: 'expiresAt is not a valid date' });
+    expect(mockStorage.createWaitlistEntry).not.toHaveBeenCalled();
+  });
+
+  it("a missing patient, or another practice's, is still not found before anything else in the body is looked at", async () => {
+    for (const patientId of [80, 999, undefined, 'x']) {
+      const res = await request(app).post('/api/waitlist').send({ patientId, status: 'scheduled', therapistId: 'their-therapist', expiresAt: 'nope' });
+      expect(res.status, String(patientId)).toBe(404);
+      expect(res.body).toEqual({ message: 'Patient not found' });
+    }
+    expect(mockStorage.getUser).not.toHaveBeenCalled();
+    expect(mockStorage.createWaitlistEntry).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/referral-sources', () => {
+  const DESCRIPTIVE = {
+    type: 'provider', name: 'Syn Source', organization: 'Syn Org', specialty: 'OT', email: 'source@synthetic.test', phone: '555-0100',
+    fax: '555-0101', address: '1 Synthetic Way', npi: '1234567893', credentials: 'MD', notes: 'synthetic', isActive: false,
+  };
+
+  it.each(ROLES)("%s may file a source's descriptive fields, and nothing else in the body reaches the new record", async (role) => {
+    authCtx.role = role;
+    const res = await request(app).post('/api/referral-sources').send({ ...NEVER, ...DESCRIPTIVE });
+    expect(res.status).toBe(201);
+    expect(mockStorage.createReferralSource).toHaveBeenCalledTimes(1);
+    expect(created(mockStorage.createReferralSource)).toEqual({ ...DESCRIPTIVE, practiceId: OWN });
+  });
+
+  it("a body that is not an object files nothing but the caller's practice", async () => {
+    expect((await request(app).post('/api/referral-sources').send(['name', 'x'])).status).toBe(201);
+    expect(created(mockStorage.createReferralSource)).toEqual({ practiceId: OWN });
+  });
+});
+
+describe('POST /api/referrals', () => {
+  it.each(ROLES)('%s may file the referral itself and its patient, and nothing else in the body reaches the new record', async (role) => {
+    authCtx.role = role;
+    const res = await request(app).post('/api/referrals').send({
+      ...NEVER, ...REFERRAL_FIELDS, patientId: 5, patient_id: 80, statusUpdatedBy: 'their-therapist', statusUpdatedAt: '2001-01-01T00:00:00Z',
+    });
+    expect(res.status).toBe(201);
+    expect(mockStorage.createReferral).toHaveBeenCalledTimes(1);
+    expect(created(mockStorage.createReferral)).toEqual({ ...REFERRAL_FIELDS, patientId: 5, practiceId: OWN });
+  });
+
+  it('who last changed the status, and when, is not taken from the body', async () => {
+    for (const extra of [{ statusUpdatedBy: 'own-therapist' }, { statusUpdatedBy: 'their-therapist', statusUpdatedAt: '2001-01-01T00:00:00Z' }]) {
+      const res = await request(app).post('/api/referrals').send({ direction: 'incoming', reason: 'synthetic', ...extra });
+      expect(res.status).toBe(201);
+      expect(created(mockStorage.createReferral)).toEqual({ direction: 'incoming', reason: 'synthetic', practiceId: OWN });
+    }
+  });
+
+  it('the day the letter was sent is stored as a date; one that is not a date is refused and nothing is filed', async () => {
+    expect((await request(app).post('/api/referrals').send({ direction: 'outgoing', referralLetterSentAt: '2027-02-01T10:00:00Z' })).status).toBe(201);
+    expect(created(mockStorage.createReferral)).toEqual({ direction: 'outgoing', referralLetterSentAt: new Date('2027-02-01T10:00:00Z'), practiceId: OWN });
+
+    mockStorage.createReferral.mockClear();
+    const bad = await request(app).post('/api/referrals').send({ direction: 'outgoing', referralLetterSentAt: 'nope' });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toEqual({ message: 'referralLetterSentAt is not a valid date' });
+    expect(mockStorage.createReferral).not.toHaveBeenCalled();
+  });
+
+  it('a patient, source or appointment of another practice is still refused and nothing is filed', async () => {
+    expect((await request(app).post('/api/referrals').send({ ...REFERRAL_FIELDS, patientId: 80 })).status).toBe(404);
+    expect((await request(app).post('/api/referrals').send({ ...REFERRAL_FIELDS, patientId: 5, referralSourceId: 4 })).status).toBe(404);
+    expect((await request(app).post('/api/referrals').send({ ...REFERRAL_FIELDS, patientId: 5, appointmentId: 61 })).status).toBe(404);
+    expect(mockStorage.createReferral).not.toHaveBeenCalled();
   });
 });
