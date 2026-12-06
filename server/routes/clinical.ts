@@ -74,20 +74,9 @@ import {
   sessionBelongsTo,
   treatmentPlanBelongsTo,
 } from '../utils/clinicalOwnership';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
-
-// Helper to get authorized practiceId
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) return userPracticeId;
-  return requestedPracticeId || userPracticeId;
-};
 
 // Treatment interventions have no practiceId of their own -- ownership is via
 // their treatment plan. No singular by-id getter exists in storage/clinical.ts
