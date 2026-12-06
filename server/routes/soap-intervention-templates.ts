@@ -20,6 +20,7 @@ import { isAuthenticated } from '../replitAuth';
 import { db, dbReady } from '../db';
 import { soapInterventionTemplates } from '@shared/schema';
 import logger from '../services/logger';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -36,22 +37,6 @@ const isAdmin = (req: any, res: Response, next: NextFunction) => {
     return res.status(403).json({ message: 'Access denied. Admin role required.' });
   }
   next();
-};
-
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-  return requestedPracticeId && requestedPracticeId === userPracticeId
-    ? requestedPracticeId
-    : userPracticeId;
 };
 
 const safeErrorResponse = (res: Response, statusCode: number, msg: string, error?: any) => {

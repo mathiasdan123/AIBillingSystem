@@ -14,5 +14,9 @@
       "Bash(aws elasticache delete-replication-group *)",
       "Bash(aws logs delete-log-group *)"
     ]
+  },
+  "attribution": {
+    "pr": "",
+    "sessionUrl": false
   }
 }

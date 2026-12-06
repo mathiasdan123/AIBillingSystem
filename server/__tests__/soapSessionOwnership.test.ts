@@ -401,15 +401,23 @@ describe('POST /api/sessions/:id/generate-claim', () => {
     expect(mockStorage.createClaim).not.toHaveBeenCalled();
   });
 
-  it('existing platform-admin rule: another practice is reached through ?practiceId=, not by default', async () => {
+  it("a platform admin acts in their own practice: another practice's session is not found, with or without ?practiceId=", async () => {
     caller = { sub: 'platform-admin', practiceId: MINE, role: 'admin', isPlatformAdmin: true };
     const withoutParam = await request(app).post('/api/sessions/50/generate-claim').send({});
-    expect(withoutParam.status).toBe(404);
-    expect(mockStorage.createClaim).not.toHaveBeenCalled();
-
     const withParam = await request(app).post(`/api/sessions/50/generate-claim?practiceId=${THEIRS}`).send({});
-    expect(withParam.status).toBe(200);
-    expect(mockStorage.createClaim.mock.calls[0][0]).toMatchObject({ practiceId: THEIRS, patientId: 20, sessionId: 50 });
+    const missing = await request(app).post(`/api/sessions/${MISSING}/generate-claim?practiceId=${THEIRS}`).send({});
+    for (const res of [withoutParam, withParam]) {
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual(missing.body);
+    }
+    expect(mockStorage.createClaim).not.toHaveBeenCalled();
+    expect(mockStorage.getClaims).not.toHaveBeenCalled();
+
+    // Their own practice's session is billed in their own practice, whatever practice the request names.
+    const own = await request(app).post(`/api/sessions/51/generate-claim?practiceId=${THEIRS}`).send({});
+    expect(own.status).toBe(200);
+    expect(mockStorage.getClaims.mock.calls).toEqual([[MINE]]);
+    expect(mockStorage.createClaim.mock.calls[0][0]).toMatchObject({ practiceId: MINE, patientId: 21, sessionId: 51 });
   });
 });
 
@@ -465,14 +473,20 @@ describe('POST /api/sessions', () => {
     expectNothingTouched();
   });
 
-  it("existing platform-admin rule: another practice's patient is reached through ?practiceId=, and the session is filed there", async () => {
+  it("a platform admin acts in their own practice: another practice's patient is not found, with or without ?practiceId=", async () => {
     caller = { sub: 'platform-admin', practiceId: MINE, role: 'admin', isPlatformAdmin: true };
     const withoutParam = await request(app).post('/api/sessions').send({ ...SESSION, patientId: 20 });
-    expect(withoutParam.status).toBe(404);
+    const withParam = await request(app).post(`/api/sessions?practiceId=${THEIRS}`).send({ ...SESSION, patientId: 20, practiceId: THEIRS });
+    const missing = await request(app).post(`/api/sessions?practiceId=${THEIRS}`).send({ ...SESSION, patientId: MISSING });
+    for (const res of [withoutParam, withParam]) {
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual(missing.body);
+    }
     expect(mockStorage.createSession).not.toHaveBeenCalled();
 
-    const withParam = await request(app).post(`/api/sessions?practiceId=${THEIRS}`).send({ ...SESSION, patientId: 20 });
-    expect(withParam.status).toBe(200);
-    expect(mockStorage.createSession.mock.calls[0][0]).toMatchObject({ practiceId: THEIRS, patientId: 20, therapistId: 'platform-admin' });
+    // Their own practice's patient gets a session in their own practice, whatever practice the request names.
+    const own = await request(app).post(`/api/sessions?practiceId=${THEIRS}`).send({ ...SESSION, patientId: 21, practiceId: THEIRS });
+    expect(own.status).toBe(200);
+    expect(mockStorage.createSession.mock.calls[0][0]).toMatchObject({ practiceId: MINE, patientId: 21, therapistId: 'platform-admin' });
   });
 });
