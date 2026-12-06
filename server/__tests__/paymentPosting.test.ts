@@ -191,6 +191,46 @@ describe('PaymentPostingService', () => {
       expect(mockUpdate).toHaveBeenCalled();
     });
 
+    it('refuses a payment on a voided claim before anything is written', async () => {
+      mockWhere.mockResolvedValueOnce([
+        { id: 10, practiceId: mockPracticeId, claimNumber: 'CLM-SYN-V', totalAmount: '200.00', status: 'voided', paidAt: null },
+      ]);
+
+      await expect(
+        postPayment(mockPracticeId, {
+          claimId: 10,
+          payerName: 'Synthetic Payer',
+          paymentAmount: '180.00',
+          paymentDate: '2026-03-01',
+        } as any),
+      ).rejects.toThrow(/CLM-SYN-V is voided, so a payment cannot be posted to it/);
+
+      expect(mockInsert).not.toHaveBeenCalled();
+      expect(mockUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a zero-dollar posting on a voided claim is recorded and leaves the claim voided', async () => {
+      let selectCallCount = 0;
+      mockWhere.mockImplementation(() => {
+        selectCallCount++;
+        if (selectCallCount === 1) {
+          return Promise.resolve([{ id: 10, practiceId: mockPracticeId, totalAmount: '200.00', status: 'voided', paidAt: null }]);
+        }
+        return Promise.resolve([{ totalPaid: '0.00' }]);
+      });
+      mockReturning.mockResolvedValueOnce([{ id: 2, claimId: 10, paymentAmount: '0.00' }]);
+
+      await postPayment(mockPracticeId, {
+        claimId: 10,
+        payerName: 'Synthetic Payer',
+        paymentAmount: '0.00',
+        paymentDate: '2026-03-01',
+      } as any);
+
+      expect(mockInsert).toHaveBeenCalled();
+      expect(mockSet).toHaveBeenCalledWith(expect.objectContaining({ status: 'voided', paidAmount: '0.00' }));
+    });
+
     it('should throw error if insert returns empty', async () => {
       const mockClaim = {
         id: 10,

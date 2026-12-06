@@ -62,6 +62,17 @@ export async function postPayment(
 
     const claim = claimResults[0];
 
+    // A void is final. Money posted here would set the claim to paid or
+    // partial and bring it back into the open figures with no record of why,
+    // so it is refused before anything is written. A zero-dollar posting (a
+    // denial line) changes neither the status nor the paid amount and passes.
+    if (claim.status === 'voided' && toCents(data.paymentAmount) !== 0) {
+      throw new Error(
+        `Claim ${claim.claimNumber || claim.id} is voided, so a payment cannot be posted to it. ` +
+          'Check with the payer why a voided claim was paid before recording this money.',
+      );
+    }
+
     // An ERA is authoritative and supersedes anything the 276/277 status cron
     // inferred for this claim. Reverse those first, inside the same
     // transaction, so the SUM below sees only one record of the money.

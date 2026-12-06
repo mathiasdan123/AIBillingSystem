@@ -205,6 +205,45 @@ describe('manual match — which claims may receive a remittance', () => {
     expect(H.postPayment).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses a line that carries a payment for a voided claim: nothing is written and the line stays unmatched', async () => {
+    H.state.claim = { ...CLAIM(), status: 'voided' };
+    H.state.lineItem = PAID_LINE();
+
+    const res = await match(32);
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'claim_voided', claimStatus: 'voided' });
+    expect(res.body.message).toMatch(/is voided, so this payment was not matched to it and nothing was posted/);
+    expect(res.body.message).toMatch(/stays unmatched for review/);
+    expect(H.state.lineUpdates).toHaveLength(0);
+    expect(H.state.remitUpdates).toHaveLength(0);
+    expect(H.postPayment).not.toHaveBeenCalled();
+    expect(H.applyDenial).not.toHaveBeenCalled();
+  });
+
+  it('a reversal line (negative amount) for a voided claim is refused the same way', async () => {
+    H.state.claim = { ...CLAIM(), status: 'voided' };
+    H.state.lineItem = { ...PAID_LINE(), paidAmount: '-160.00', claimStatusCode: '22' };
+
+    const res = await match(32);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('claim_voided');
+    expect(H.state.lineUpdates).toHaveLength(0);
+    expect(H.postPayment).not.toHaveBeenCalled();
+  });
+
+  it('a zero-dollar denial line for a voided claim is still matched; the denial step decides what to say', async () => {
+    H.state.claim = { ...CLAIM(), status: 'voided' };
+
+    const res = await match();
+
+    expect(res.status).toBe(200);
+    expect(H.postPayment).toHaveBeenCalledTimes(1);
+    expect(H.postPayment.mock.calls[0][1]).toMatchObject({ claimId: 73, paymentAmount: '0.00' });
+    expect(H.applyDenial).toHaveBeenCalledTimes(1);
+  });
+
   it('a line matched to a different claim cannot be reassigned here — says so plainly', async () => {
     H.state.lineItem = { ...DENIED_LINE(), claimId: 74, status: 'matched', matchType: 'manual', autoPostedAt: null };
     let res = await match();
