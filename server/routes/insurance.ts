@@ -1216,7 +1216,8 @@ router.get('/cost-estimate/quick', isAuthenticated, async (req: any, res) => {
   try {
     const { insurance, duration, sessionRate } = req.query;
     if (!insurance) return res.status(400).json({ message: 'Insurance provider name is required' });
-    const estimate = await getQuickEstimate(insurance, parseInt(duration) || 45, parseInt(sessionRate) || 300);
+    const practiceId = getAuthorizedPracticeId(req);
+    const estimate = await getQuickEstimate(practiceId, insurance, parseInt(duration) || 45, parseInt(sessionRate) || 300);
     res.json(estimate);
   } catch (error) {
     logger.error('Error getting quick estimate', { error: error instanceof Error ? error.message : String(error) });

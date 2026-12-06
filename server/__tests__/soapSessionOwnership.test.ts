@@ -304,6 +304,8 @@ describe('POST /api/soap-notes', () => {
     expect(mockStorage.createSoapNote).toHaveBeenCalledTimes(1);
     expect(mockStorage.createClaim).toHaveBeenCalledTimes(1);
     expect(mockStorage.createClaim.mock.calls[0][0]).toMatchObject({ practiceId: MINE, patientId: 21, sessionId: 51, status: 'draft' });
+    // The billing review reads payer rates for the session's practice.
+    expect(mockReview.mock.calls[0][6]).toBe(MINE);
     // The claim step uses the authorized session, not a scan of every practice's sessions.
     expect(mockStorage.getAllSessions).not.toHaveBeenCalled();
   });
@@ -352,6 +354,7 @@ describe('POST /api/soap-notes', () => {
     expect(res.status).toBe(200);
     expect(mockStorage.hasRequiredTreatmentConsents.mock.calls).toEqual([[20]]);
     expect(mockStorage.createClaim.mock.calls[0][0]).toMatchObject({ practiceId: THEIRS, patientId: 20, sessionId: 50 });
+    expect(mockReview.mock.calls[0][6]).toBe(THEIRS);
   });
 });
 
