@@ -737,6 +737,93 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       expect(await q('SELECT practice_id, name FROM referral_sources WHERE id = $1', [sourceA])).toEqual([{ practice_id: PRACTICE_A, name: 'Renamed' }]);
     });
 
+    it('an update changes only the fields staff may change, on a waitlist entry, a referral source and a referral', async () => {
+      const therapistB = (await q("SELECT id FROM users WHERE email = 'therapist-b@synthetic.test'"))[0].id;
+      const waitlistRow = async (id: number) => (await q(
+        'SELECT practice_id, patient_id, therapist_id, priority, status, offered_slot, offered_at, respond_by, notified_at, notified_slot, scheduled_appointment_id, expires_at::text AS expires_at, created_at FROM waitlist WHERE id = $1', [id]))[0];
+
+      // ---- waitlist: the offer, notification and scheduling columns are not writable from the body.
+      const entry = await newEntry(PRACTICE_A, PATIENT_A);
+      const start = await waitlistRow(entry);
+      for (const method of ['put', 'patch'] as const) {
+        for (const body of [
+          { scheduledAppointmentId: apptB },
+          { scheduledAppointmentId: apptA },
+          { offeredSlot: { date: '2030-01-01', startTime: '10:00', endTime: '11:00' }, notifiedSlot: { date: '2030-01-01', time: '10:00' } },
+          { offeredAt: '2020-01-01T00:00:00Z', respondBy: '2030-01-01T00:00:00Z', notifiedAt: '2020-01-01T00:00:00Z', createdAt: '2001-01-01T00:00:00Z' },
+          { id: 99999999, practiceId: PRACTICE_B, patientId: PATIENT_B },
+        ]) {
+          const res = await (asTherapistA as any)[method](`/api/waitlist/${entry}`).send(body);
+          expect(res.status, `${method} ${JSON.stringify(body)}`).toBe(200);
+          expect(await waitlistRow(entry), `${method} ${JSON.stringify(body)}`).toEqual(start);
+        }
+      }
+      // A status that belongs to the offer and schedule actions is refused, with or without a slot beside it.
+      for (const body of [{ status: 'scheduled' }, { status: 'pending_confirmation', offeredSlot: SLOT }, { status: 'expired' }]) {
+        expect((await asTherapistA.patch(`/api/waitlist/${entry}`).send(body)).status, JSON.stringify(body)).toBe(400);
+      }
+      // A preferred therapist of another practice reads exactly like a user that does not exist.
+      const missingTherapist = await asTherapistA.patch(`/api/waitlist/${entry}`).send({ therapistId: 'no-such-user', priority: 9 });
+      const foreignTherapist = await asTherapistA.patch(`/api/waitlist/${entry}`).send({ therapistId: therapistB, priority: 9 });
+      expect(missingTherapist.status).toBe(404);
+      expect(foreignTherapist.status).toBe(404);
+      expect(foreignTherapist.body).toEqual(missingTherapist.body);
+      expect((await asTherapistA.patch(`/api/waitlist/${entry}`).send({ expiresAt: 'not a date', priority: 9 })).status).toBe(400);
+      expect(await waitlistRow(entry)).toEqual(start);
+
+      // What staff may change is changed, in one request that also carries everything above.
+      const changed = await asTherapistA.put(`/api/waitlist/${entry}`).send({
+        priority: 3, notes: 'updated synthetic note', preferredDays: ['monday'], therapistId: therapistA, expiresAt: '2027-03-01T00:00:00Z',
+        scheduledAppointmentId: apptB, offeredSlot: { date: '2030-01-01' }, offeredAt: '2020-01-01T00:00:00Z', practiceId: PRACTICE_B, patientId: PATIENT_B,
+      });
+      expect(changed.status).toBe(200);
+      expect(await waitlistRow(entry)).toEqual({ ...start, priority: 3, therapist_id: therapistA, expires_at: '2027-03-01 00:00:00' });
+      const readBack = (await asTherapistA.get(`/api/waitlist/${entry}`)).body;
+      expect(readBack.notes).toBe('updated synthetic note');
+      expect(readBack.preferredDays).toEqual(['monday']);
+      expect((await asTherapistA.patch(`/api/waitlist/${entry}`).send({ status: 'cancelled' })).status).toBe(200);
+      expect((await waitlistRow(entry)).status).toBe('cancelled');
+      await q('DELETE FROM waitlist WHERE id = $1', [entry]);
+
+      // ---- referral source: descriptive fields only.
+      const source = await newSource(PRACTICE_A);
+      const sourceRow = async () => (await q('SELECT practice_id, name, is_active, created_at FROM referral_sources WHERE id = $1', [source]))[0];
+      const sourceStart = await sourceRow();
+      const renamed = await asAdminA.patch(`/api/referral-sources/${source}`).send({
+        name: 'Renamed source', isActive: false, id: 99999999, practiceId: PRACTICE_B, createdAt: '2001-01-01T00:00:00Z',
+      });
+      expect(renamed.status).toBe(200);
+      expect(await sourceRow()).toEqual({ ...sourceStart, name: 'Renamed source', is_active: false });
+
+      // ---- referral: not the patient, and not who last changed the status or when.
+      const referral = await newReferral(PRACTICE_A, PATIENT_A, source);
+      const referralRow = async () => (await q(
+        'SELECT practice_id, patient_id, referral_source_id, appointment_id, status_updated_by, status_updated_at, referral_letter_sent, referral_letter_sent_at::text AS referral_letter_sent_at, urgency, created_at FROM referrals WHERE id = $1', [referral]))[0];
+      const referralStart = await referralRow();
+      for (const body of [
+        { statusUpdatedBy: therapistA },
+        { statusUpdatedBy: therapistB },
+        { statusUpdatedAt: '2001-01-01T00:00:00Z', createdAt: '2001-01-01T00:00:00Z' },
+        { id: 99999999, practiceId: PRACTICE_B, patientId: PATIENT_B },
+      ]) {
+        const res = await asAdminA.patch(`/api/referrals/${referral}`).send(body);
+        expect(res.status, JSON.stringify(body)).toBe(200);
+        expect(await referralRow(), JSON.stringify(body)).toEqual(referralStart);
+      }
+      expect((await asAdminA.patch(`/api/referrals/${referral}`).send({ referralLetterSentAt: 'not a date', urgency: 'urgent' })).status).toBe(400);
+      expect(await referralRow()).toEqual(referralStart);
+      const updated = await asAdminA.patch(`/api/referrals/${referral}`).send({
+        urgency: 'urgent', appointmentId: apptA, referralLetterSent: true, referralLetterSentAt: '2027-02-01T10:00:00Z',
+        statusUpdatedBy: therapistB, practiceId: PRACTICE_B, patientId: PATIENT_B,
+      });
+      expect(updated.status).toBe(200);
+      expect(await referralRow()).toEqual({
+        ...referralStart, urgency: 'urgent', appointment_id: apptA, referral_letter_sent: true, referral_letter_sent_at: '2027-02-01 10:00:00',
+      });
+      await q('DELETE FROM referrals WHERE id = $1', [referral]);
+      await q('DELETE FROM referral_sources WHERE id = $1', [source]);
+    });
+
     it("a survey is assigned only to patients of the caller's own practice, and nobody else is contacted", async () => {
       sendEmail.mockClear();
       const before = await rows();
