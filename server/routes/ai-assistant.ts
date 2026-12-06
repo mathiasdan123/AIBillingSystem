@@ -1037,6 +1037,40 @@ const ROLE_OPENERS: Record<string, string> = {
  */
 // Overloads: tests / callers passing `asString: true` get a plain string;
 // the default returns the cache-friendly array form.
+/** Longest page title and page path carried into the assistant's context. */
+export const MAX_PAGE_TITLE_LENGTH = 120;
+export const MAX_PAGE_PATH_LENGTH = 200;
+
+function cleanPageText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .slice(0, maxLength * 4)
+    // Control characters and line or paragraph separators become a space, so
+    // the value always stays on the one line it is written to.
+    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength)
+    .trim();
+  return cleaned || null;
+}
+
+/**
+ * The page the user is on, as the browser reports it: a short single-line
+ * title and a URL path. Anything else is dropped.
+ */
+export function cleanPageContext(
+  pageContext: unknown,
+): { path: string | null; title: string | null } | null {
+  if (!pageContext || typeof pageContext !== 'object') return null;
+  const { path: rawPath, title: rawTitle } = pageContext as { path?: unknown; title?: unknown };
+  const path = cleanPageText(rawPath, MAX_PAGE_PATH_LENGTH);
+  return {
+    path: path && /^\/[A-Za-z0-9/_\-.~%]*$/.test(path) ? path : null,
+    title: cleanPageText(rawTitle, MAX_PAGE_TITLE_LENGTH),
+  };
+}
+
 export function buildSystemPrompt(opts: {
   role?: string | null;
   pageContext?: { path?: string | null; title?: string | null } | null;
@@ -1093,17 +1127,15 @@ export function buildSystemPrompt(opts: {
 
   const role = (opts.role ?? '').toLowerCase();
   const roleOpener = ROLE_OPENERS[role];
-  const page = opts.pageContext;
-  const pageDesc = page?.title?.trim() || page?.path?.trim();
+  const page = cleanPageContext(opts.pageContext);
+  const pageDesc = page?.title || page?.path;
 
   if (roleOpener || pageDesc) {
     volatileParts.push('## User Context');
     if (roleOpener) volatileParts.push(`- Role guidance: ${roleOpener}`);
     if (pageDesc) {
       volatileParts.push(
-        `- Current page: ${page?.title?.trim() || 'unknown'}${
-          page?.path?.trim() ? ` (${page?.path?.trim()})` : ''
-        }`,
+        `- Current page: ${page?.title || 'unknown'}${page?.path ? ` (${page.path})` : ''}`,
       );
       volatileParts.push(
         '- Tailor your guidance to what is on this screen. If the user asks "what can I do here?", explain the features of this page specifically.',
@@ -5754,13 +5786,7 @@ router.post('/assistant', isAuthenticated, async (req: any, res: Response) => {
 
     // Build a per-request system prompt: role-specific opener + current page.
     // Falls back to the base prompt when either is missing.
-    const safePageContext =
-      pageContext && typeof pageContext === 'object'
-        ? {
-            path: typeof pageContext.path === 'string' ? pageContext.path : null,
-            title: typeof pageContext.title === 'string' ? pageContext.title : null,
-          }
-        : null;
+    const safePageContext = cleanPageContext(pageContext);
     const safeClientDate =
       typeof clientDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(clientDate)
         ? clientDate

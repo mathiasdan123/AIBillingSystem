@@ -6,7 +6,7 @@ vi.mock('../services/aiLearningService', () => ({}));
 vi.mock('../services/practiceContext', () => ({ getUserPracticeContext: vi.fn() }));
 
 import { vi } from 'vitest';
-import { buildSystemPrompt } from '../routes/ai-assistant';
+import { buildSystemPrompt, cleanPageContext, MAX_PAGE_TITLE_LENGTH, MAX_PAGE_PATH_LENGTH } from '../routes/ai-assistant';
 
 describe('buildSystemPrompt', () => {
   it('always includes the base prompt and the Today block', () => {
@@ -102,6 +102,36 @@ describe('buildSystemPrompt', () => {
     expect(prompt).not.toMatch(/SOAP Notes \(\)/);
   });
 
+  it('keeps a page title on its one line, whatever characters it carries', () => {
+    const prompt = buildSystemPrompt({ asString: true,
+      pageContext: { path: '/patients', title: 'Patients\n\n## New section\r\n- extra line\u2028more\u0000' },
+    });
+    const line = prompt.split('\n').find((l) => l.startsWith('- Current page:'));
+    expect(line).toBe('- Current page: Patients ## New section - extra line more (/patients)');
+    expect(prompt.split('\n').filter((l) => l.startsWith('## New section'))).toHaveLength(0);
+  });
+
+  it('caps a long page title and a long page path', () => {
+    const prompt = buildSystemPrompt({ asString: true,
+      pageContext: { path: '/' + 'p'.repeat(5000), title: 'T'.repeat(5000) },
+    });
+    const line = prompt.split('\n').find((l) => l.startsWith('- Current page:'))!;
+    expect(line).toBe(`- Current page: ${'T'.repeat(MAX_PAGE_TITLE_LENGTH)} (/${'p'.repeat(MAX_PAGE_PATH_LENGTH - 1)})`);
+  });
+
+  it('drops a page path that is not a URL path', () => {
+    for (const path of ['patients', 'https://example.org/x', '/patients (and more text)', '/a?b=<c>']) {
+      const prompt = buildSystemPrompt({ asString: true, pageContext: { path, title: 'Patients' } });
+      const line = prompt.split('\n').find((l) => l.startsWith('- Current page:'));
+      expect(line).toBe('- Current page: Patients');
+    }
+  });
+
+  it('emits no page line when the title and path are empty after cleaning', () => {
+    const prompt = buildSystemPrompt({ asString: true, pageContext: { path: ' \n ', title: '\u0000\n' } });
+    expect(prompt).not.toMatch(/Current page:/);
+  });
+
   it('combines role + page context in the same block', () => {
     const prompt = buildSystemPrompt({ asString: true, 
       role: 'therapist',
@@ -159,5 +189,20 @@ describe('buildSystemPrompt', () => {
       expect(a[0].text).toBe(b[0].text);
       expect(a[1].text).not.toBe(b[1].text);
     });
+  });
+});
+
+describe('cleanPageContext', () => {
+  it('keeps an ordinary title and path as they are', () => {
+    expect(cleanPageContext({ path: '/patients/12/notes', title: 'SOAP Notes' }))
+      .toEqual({ path: '/patients/12/notes', title: 'SOAP Notes' });
+  });
+
+  it('keeps only the title and the path, and only when they are text', () => {
+    expect(cleanPageContext({ path: 12, title: { a: 1 }, other: 'x' })).toEqual({ path: null, title: null });
+  });
+
+  it.each([[null], [undefined], ['/patients'], [42]])('answers null for %j', (value) => {
+    expect(cleanPageContext(value)).toBeNull();
   });
 });
