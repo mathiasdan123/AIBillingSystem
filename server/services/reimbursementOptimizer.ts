@@ -12,6 +12,7 @@
  */
 
 import { storage } from "../storage";
+import logger from "./logger";
 import type { CptCode, InsuranceRate, CptCodeEquivalency } from "@shared/schema";
 
 // Common OT intervention categories and their equivalent codes
@@ -93,7 +94,8 @@ export interface SessionCodeRecommendation {
  */
 export async function getOptimalCodeForIntervention(
   interventionCategory: string,
-  insuranceProvider: string
+  insuranceProvider: string,
+  practiceId?: number
 ): Promise<CodeOptimizationResult | null> {
   const category = OT_INTERVENTION_CATEGORIES[interventionCategory];
   if (!category) {
@@ -109,7 +111,7 @@ export async function getOptimalCodeForIntervention(
   for (const codeStr of category.codes) {
     const cptCode = allCptCodes.find((c: CptCode) => c.code === codeStr);
     if (cptCode) {
-      const rate = await storage.getInsuranceRateByCode(insuranceProvider, codeStr);
+      const rate = await storage.getInsuranceRateByCode(insuranceProvider, codeStr, practiceId);
       codeRates.push({ code: cptCode, rate: rate || null });
     }
   }
@@ -164,7 +166,8 @@ export async function getOptimalCodeForIntervention(
 export async function optimizeSessionCodes(
   sessionDurationMinutes: number,
   interventions: string[], // Array of intervention categories performed
-  insuranceProvider: string
+  insuranceProvider: string,
+  practiceId?: number
 ): Promise<SessionCodeRecommendation> {
   const totalUnits = Math.floor(sessionDurationMinutes / 15);
   const lineItems: SessionCodeRecommendation["lineItems"] = [];
@@ -188,7 +191,7 @@ export async function optimizeSessionCodes(
   }> = [];
 
   for (const intervention of interventions) {
-    const optimal = await getOptimalCodeForIntervention(intervention, insuranceProvider);
+    const optimal = await getOptimalCodeForIntervention(intervention, insuranceProvider, practiceId);
     if (optimal) {
       interventionCodes.push({ intervention, optimal });
     }
@@ -293,7 +296,7 @@ export async function optimizeSessionCodes(
 /**
  * Get all reimbursement rates for a payer, ranked by amount
  */
-export async function getPayerRatesSummary(insuranceProvider: string): Promise<{
+export async function getPayerRatesSummary(insuranceProvider: string, practiceId?: number): Promise<{
   provider: string;
   rates: Array<{
     cptCode: string;
@@ -305,7 +308,7 @@ export async function getPayerRatesSummary(insuranceProvider: string): Promise<{
   highestPayingCode: string | null;
   lowestPayingCode: string | null;
 }> {
-  const rates = await storage.getRatesRankedByReimbursement(insuranceProvider);
+  const rates = await storage.getRatesRankedByReimbursement(insuranceProvider, practiceId);
   const allCptCodes = await storage.getCptCodes();
 
   const ratesWithDetails = rates.map((rate, index) => {
@@ -333,11 +336,18 @@ export async function getPayerRatesSummary(insuranceProvider: string): Promise<{
 }
 
 /**
+ * The most rows one fee schedule may carry. Far above any real schedule for
+ * a therapy practice; it keeps one upload to a bounded number of writes.
+ */
+export const MAX_FEE_SCHEDULE_ROWS = 500;
+
+/**
  * Parse a fee schedule document and identify highest-reimbursing codes
  */
 export async function analyzeFeeSchedule(
   feeScheduleData: Array<{ cptCode: string; rate: number }>,
-  insuranceProvider: string
+  insuranceProvider: string,
+  practiceId: number
 ): Promise<{
   saved: number;
   analysis: {
@@ -346,6 +356,10 @@ export async function analyzeFeeSchedule(
     recommendations: string[];
   };
 }> {
+  if (!Array.isArray(feeScheduleData) || feeScheduleData.length > MAX_FEE_SCHEDULE_ROWS) {
+    throw new Error(`A fee schedule is a list of at most ${MAX_FEE_SCHEDULE_ROWS} rows`);
+  }
+
   // Sort by rate
   const sortedRates = [...feeScheduleData].sort((a, b) => b.rate - a.rate);
 
@@ -355,6 +369,7 @@ export async function analyzeFeeSchedule(
     const { cptCode, rate } = sortedRates[i];
     try {
       await storage.upsertInsuranceRate({
+        practiceId,
         insuranceProvider,
         cptCode,
         inNetworkRate: rate.toString(),
@@ -365,7 +380,11 @@ export async function analyzeFeeSchedule(
       });
       saved++;
     } catch (error) {
-      console.error(`Failed to save rate for ${cptCode}:`, error);
+      logger.error('Failed to save a fee schedule rate', {
+        practiceId,
+        cptCode,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
