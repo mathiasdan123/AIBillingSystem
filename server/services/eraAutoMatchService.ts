@@ -211,7 +211,7 @@ async function loadMatchContext(practiceId: number): Promise<MatchContext> {
     .where(
       and(
         eq(claims.practiceId, practiceId),
-        sql`${claims.status} NOT IN ('draft', 'held')`,
+        sql`${claims.status} NOT IN ('draft', 'held', 'voided')`,
       ),
     )) as ClaimCandidate[];
 

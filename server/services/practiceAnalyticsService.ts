@@ -202,7 +202,7 @@ export async function getClaimMetrics(
   // Overall counts by status
   const statusRows = await db
     .select({
-      totalSubmitted: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} != 'draft')`,
+      totalSubmitted: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} NOT IN ('draft', 'voided'))`,
       totalPaid: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} = 'paid')`,
       totalDenied: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} = 'denied')`,
       // Clean claims: paid without denial (no denial reason, paid on first pass)

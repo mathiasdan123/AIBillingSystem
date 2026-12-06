@@ -13,6 +13,7 @@ import logger from "./logger";
 export type ClaimEventType =
   | "denied"
   | "reopened"
+  | "voided"
   | "submitted"
   | "appeal_created"
   | "appeal_submitted"
