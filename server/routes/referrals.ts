@@ -13,6 +13,7 @@ import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
+import { coerceTimestamps, InvalidFieldError, pickAllowed } from '../utils/sanitizeUpdate';
 
 const router = Router();
 
@@ -35,6 +36,22 @@ async function ownReferral(id: unknown, practiceId: number) {
   const referral = await storage.getReferral(referralId);
   return referral && referral.practiceId === practiceId ? referral : undefined;
 }
+
+/** What an update to a referral source may change: its descriptive fields. */
+const SOURCE_UPDATABLE = [
+  'type', 'name', 'organization', 'specialty', 'email', 'phone', 'fax', 'address', 'npi', 'credentials', 'notes', 'isActive',
+] as const;
+/**
+ * What an update to a referral may change. Not the patient, and not who last
+ * changed the status or when: those are not taken from a request body.
+ */
+const REFERRAL_UPDATABLE = [
+  'direction', 'referralSourceId', 'externalProviderName', 'externalProviderOrg', 'externalProviderPhone',
+  'externalProviderFax', 'externalProviderEmail', 'referralDate', 'receivedDate', 'reason', 'diagnosisCodes',
+  'urgency', 'status', 'referredToSpecialty', 'referralLetterSent', 'referralLetterSentAt', 'firstContactDate',
+  'firstAppointmentDate', 'appointmentId', 'authorizationRequired', 'authorizationNumber', 'authorizationStatus',
+  'followUpRequired', 'followUpDate', 'followUpCompleted', 'followUpNotes', 'notes', 'internalNotes',
+] as const;
 
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
@@ -109,7 +126,7 @@ router.patch('/referral-sources/:id', isAuthenticated, async (req: any, res) => 
     if (practiceId === null) return;
     const existing = await ownReferralSource(req.params.id, practiceId);
     if (!existing) return res.status(404).json(SOURCE_NOT_FOUND);
-    const source = await storage.updateReferralSource(existing.id, req.body);
+    const source = await storage.updateReferralSource(existing.id, pickAllowed(req.body, SOURCE_UPDATABLE));
     if (!source) return res.status(404).json(SOURCE_NOT_FOUND);
     res.json(source);
   } catch (error) {
@@ -228,11 +245,17 @@ router.patch('/referrals/:id', isAuthenticated, async (req: any, res) => {
     if (practiceId === null) return;
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
-    // The patient cannot be changed here; a source or appointment can, but
-    // only to one of the same practice.
-    const { patientId: _ignored, ...updates } = req.body ?? {};
+    // Only the listed fields can be changed here. The patient is not one of
+    // them; a source or appointment is, but only to one of the same practice.
+    const updates = pickAllowed(req.body, REFERRAL_UPDATABLE);
     const foreign = await foreignReference(updates, practiceId);
     if (foreign) return res.status(404).json({ message: foreign });
+    try {
+      coerceTimestamps(updates, ['referralLetterSentAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
     const referral = await storage.updateReferral(existing.id, updates);
     if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
