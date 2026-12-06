@@ -348,12 +348,14 @@ describe('session, clinical and intervention template route files on the shared 
         const row = (practiceId: number | null) => [{ id: RECORD, practiceId, category: 'Synthetic', name: 'Synthetic activity', isActive: true }];
         for (const [who, , platform] of CALLERS.filter(([, role]) => role === 'admin')) {
           // Another practice's row, the row of the practice the request names, and a shared default: none is changed.
+          // Another practice's row reads like one that does not exist; a shared default says what it is.
           for (const [what, practiceId] of [['the named practice\'s', OTHER], ['practice 1\'s', 1], ['a shared default', null]] as const) {
             resetMocks();
             as('admin', OWN, platform);
             dbState.rows = row(practiceId);
             const res = await send(app, practiceId ?? OTHER);
-            expect(res.status, `${who}: ${what}`).toBe(403);
+            expect(res.status, `${who}: ${what}`).toBe(practiceId === null ? 403 : 404);
+            if (practiceId !== null) expect(res.body, `${who}: ${what}`).toEqual({ message: 'Not found' });
             expect(dbState.ops, `${who}: ${what}`).toEqual(['select']);
           }
 

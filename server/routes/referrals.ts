@@ -54,6 +54,8 @@ const REFERRAL_UPDATABLE = [
 ] as const;
 /** What a new referral may carry: the same fields, and the patient it is for. */
 const REFERRAL_CREATABLE = [...REFERRAL_UPDATABLE, 'patientId'] as const;
+/** What a new communication on a referral may carry. Not its referral, and not who filed it. */
+const COMMUNICATION_FIELDS = ['type', 'direction', 'subject', 'content', 'sentAt', 'receivedAt', 'attachments'] as const;
 
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
@@ -283,8 +285,8 @@ router.post('/referrals/:id/status', isAuthenticated, async (req: any, res) => {
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
     const { status } = req.body ?? {};
-    const userId = req.user?.id || 'system';
-    const referral = await storage.updateReferralStatus(existing.id, status, userId);
+    // Who changed it is the signed-in user, never a value from the body.
+    const referral = await storage.updateReferralStatus(existing.id, status, req.user?.claims?.sub);
     if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
   } catch (error) {
@@ -315,11 +317,22 @@ router.post('/referrals/:id/communications', isAuthenticated, async (req: any, r
     if (practiceId === null) return;
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    const fields = pickAllowed(req.body, COMMUNICATION_FIELDS);
+    if (!named(fields.type) || !named(fields.direction)) {
+      return res.status(400).json({ message: 'type and direction are required' });
+    }
+    try {
+      coerceTimestamps(fields, ['sentAt', 'receivedAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
+    // Filed on the referral in the path, by the signed-in user.
     const communication = await storage.createReferralCommunication({
-      ...req.body,
+      ...fields,
       referralId: existing.id,
-      sentBy: req.user?.id,
-    });
+      sentBy: req.user?.claims?.sub,
+    } as any);
     res.status(201).json(communication);
   } catch (error) {
     logger.error('Error creating referral communication', { error: error instanceof Error ? error.message : String(error) });

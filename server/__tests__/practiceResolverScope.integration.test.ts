@@ -1324,11 +1324,11 @@ run('route files on the shared practice helper, against real Postgres', () => {
         const activity = await agent.post(naming('/api/soap-intervention-templates', PRACTICE_A)).send({ category: 'Synthetic', name: 'TAG-BBB second activity', practiceId: PRACTICE_A });
         expect(activity.status).toBe(200);
 
-        // The named practice's own library row is neither renamed nor deleted.
+        // The named practice's own library row is neither renamed nor deleted: it reads like one that does not exist.
         for (const practiceId of [ONE, PRACTICE_A]) {
           const url = naming(`/api/soap-intervention-templates/${interventionOf[practiceId]}`, practiceId);
-          expect((await agent.patch(url).send({ name: 'TAG-BBB renamed', practiceId })).status).toBe(403);
-          expect((await agent.delete(url)).status).toBe(403);
+          expect((await agent.patch(url).send({ name: 'TAG-BBB renamed', practiceId })).status).toBe(404);
+          expect((await agent.delete(url)).status).toBe(404);
         }
       }
       expect({ one: await clinicalStateOf(ONE), a: await clinicalStateOf(PRACTICE_A) }).toEqual(before);

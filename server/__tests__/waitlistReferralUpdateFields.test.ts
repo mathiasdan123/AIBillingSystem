@@ -32,6 +32,8 @@ const { mockStorage, authCtx } = vi.hoisted(() => ({
     getReferral: vi.fn(),
     createReferral: vi.fn(),
     updateReferral: vi.fn(),
+    updateReferralStatus: vi.fn(),
+    createReferralCommunication: vi.fn(),
   },
 }));
 
@@ -100,6 +102,8 @@ beforeEach(() => {
   mockStorage.createWaitlistEntry.mockImplementation(async (data: any) => ({ id: 70, ...data }));
   mockStorage.createReferralSource.mockImplementation(async (data: any) => ({ id: 30, ...data }));
   mockStorage.createReferral.mockImplementation(async (data: any) => ({ id: 60, ...data }));
+  mockStorage.updateReferralStatus.mockImplementation(async (id: number, status: string) => ({ id, practiceId: OWN, status }));
+  mockStorage.createReferralCommunication.mockImplementation(async (data: any) => ({ id: 90, ...data }));
   app = buildApp();
 });
 
@@ -407,5 +411,58 @@ describe('POST /api/referrals', () => {
     expect((await request(app).post('/api/referrals').send({ ...REFERRAL_FIELDS, patientId: 5, referralSourceId: 4 })).status).toBe(404);
     expect((await request(app).post('/api/referrals').send({ ...REFERRAL_FIELDS, patientId: 5, appointmentId: 61 })).status).toBe(404);
     expect(mockStorage.createReferral).not.toHaveBeenCalled();
+  });
+});
+
+// ------------------------------------------- referral status, communications
+
+describe('POST /api/referrals/:id/status', () => {
+  it('the change is recorded as made by the signed-in user, whoever the body names', async () => {
+    const res = await request(app).post('/api/referrals/6/status').send({ status: 'contacted', userId: 'their-therapist', statusUpdatedBy: 'their-therapist' });
+    expect(res.status).toBe(200);
+    expect(mockStorage.updateReferralStatus.mock.calls).toEqual([[6, 'contacted', 'u1']]);
+  });
+});
+
+describe('POST /api/referrals/:id/communications', () => {
+  const NOTE = {
+    type: 'phone', direction: 'outbound', subject: 'synthetic subject', content: 'synthetic call note',
+    attachments: [{ name: 'synthetic.pdf', url: 'https://files.synthetic.test/1', type: 'application/pdf' }],
+  };
+
+  it.each(ROLES)('%s files a communication on a referral of their own practice, as themselves, and nothing else in the body reaches the record', async (role) => {
+    authCtx.role = role;
+    const res = await request(app).post('/api/referrals/6/communications').send({ ...NEVER, ...NOTE, referralId: 31, referral_id: 31, sentBy: 'their-therapist', sent_by: 'their-therapist' });
+    expect(res.status).toBe(201);
+    expect(mockStorage.createReferralCommunication).toHaveBeenCalledTimes(1);
+    expect(created(mockStorage.createReferralCommunication)).toEqual({ ...NOTE, referralId: 6, sentBy: 'u1' });
+  });
+
+  it('when it was sent or received is stored as a date; one that is not a date is refused and nothing is filed', async () => {
+    const ok = await request(app).post('/api/referrals/6/communications').send({ type: 'fax', direction: 'inbound', sentAt: '2027-02-01T10:00:00Z', receivedAt: '2027-02-02T10:00:00Z' });
+    expect(ok.status).toBe(201);
+    expect(created(mockStorage.createReferralCommunication)).toEqual({
+      type: 'fax', direction: 'inbound', sentAt: new Date('2027-02-01T10:00:00Z'), receivedAt: new Date('2027-02-02T10:00:00Z'), referralId: 6, sentBy: 'u1',
+    });
+
+    mockStorage.createReferralCommunication.mockClear();
+    const bad = await request(app).post('/api/referrals/6/communications').send({ type: 'fax', direction: 'inbound', sentAt: 'nope' });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toEqual({ message: 'sentAt is not a valid date' });
+    expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
+  });
+
+  it('a communication with no type or no direction is refused and nothing is filed', async () => {
+    for (const body of [{}, { type: 'phone' }, { direction: 'outbound' }, { type: '', direction: 'outbound' }, ['type', 'phone']]) {
+      const res = await request(app).post('/api/referrals/6/communications').send(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body).toEqual({ message: 'type and direction are required' });
+    }
+    expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
+  });
+
+  it("a missing referral, or another practice's, is still not found", async () => {
+    expect((await request(app).post('/api/referrals/999/communications').send(NOTE)).status).toBe(404);
+    expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
   });
 });
