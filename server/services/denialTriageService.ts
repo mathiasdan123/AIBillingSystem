@@ -17,7 +17,7 @@
  */
 
 /** Bump when the table changes, so a stored verdict says which rules produced it. */
-export const DENIAL_TRIAGE_RULES_VERSION = 1;
+export const DENIAL_TRIAGE_RULES_VERSION = 2;
 
 export type DenialVerdict =
   | 'duplicate'
@@ -55,7 +55,10 @@ export interface DenialTriage {
   verdict: DenialVerdict;
   label: string;
   nextStep: string;
-  /** Only an appeal candidate gets an automatic appeal draft. */
+  /**
+   * Whether an appeal draft is prepared: for an appeal candidate, and for a
+   * mix of codes where at least one is in the appeal row of the table.
+   */
   draftAppeal: boolean;
   codes: TriageCode[];
   /** The codes point to more than one verdict; the biller should look at each. */
@@ -134,8 +137,9 @@ const VERDICT_TEXT: Record<DenialVerdict, { label: string; nextStep: string }> =
 
 /**
  * When the codes on a denial disagree, the verdict that names the first
- * thing to check wins. An appeal is drafted only when nothing ahead of it
- * applies.
+ * thing to check wins. If one of the codes is in the appeal row of the
+ * table, an appeal draft is still prepared alongside that verdict, so the
+ * part that can be disputed is not lost behind the first fix.
  */
 const PRECEDENCE: DenialVerdict[] = [
   'duplicate',
@@ -208,13 +212,37 @@ function verdictForCode(
   return { verdict: 'appeal_candidate', listed: false };
 }
 
+const NO_DRAFT_NOTE = ' No appeal draft was prepared.';
+const ALSO_APPEAL_NOTE =
+  ' One of the reason codes can be appealed, so an appeal draft was also prepared. Review it and decide whether to send it.';
+const MIXED_NOTE = ' The payer gave more than one reason code; check each.';
+
+/**
+ * The suggested next step for a verdict from the table. When an appeal draft
+ * goes with a verdict that is not an appeal candidate, the text says so in
+ * place of "No appeal draft was prepared."
+ */
+export function nextStepFor(verdict: DenialVerdict, options: { mixed?: boolean; draftAppeal?: boolean } = {}): string {
+  const text = VERDICT_TEXT[verdict].nextStep;
+  const alsoAppeal = options.draftAppeal === true && verdict !== 'appeal_candidate';
+  const step = alsoAppeal ? `${text.replace(NO_DRAFT_NOTE, '')}${ALSO_APPEAL_NOTE}` : text;
+  return options.mixed ? `${step}${MIXED_NOTE}` : step;
+}
+
+/** A code from the appeal row of the table. A code the table does not list is not one. */
+function isAppealCode(code: TriageCode): boolean {
+  return code.listed && code.verdict === 'appeal_candidate';
+}
+
 function build(verdict: DenialVerdict, codes: TriageCode[], basis: TriageBasis, mixed: boolean): DenialTriage {
   const text = VERDICT_TEXT[verdict];
+  // A takeback is not a denial: nothing is drafted for it whatever codes it carries.
+  const draftAppeal = verdict === 'appeal_candidate' || (verdict !== 'takeback' && mixed && codes.some(isAppealCode));
   return {
     verdict,
     label: text.label,
-    nextStep: mixed ? `${text.nextStep} The payer gave more than one reason code; check each.` : text.nextStep,
-    draftAppeal: verdict === 'appeal_candidate',
+    nextStep: nextStepFor(verdict, { mixed, draftAppeal }),
+    draftAppeal,
     codes,
     mixed,
     basis,
@@ -281,7 +309,9 @@ export function triageFromStored(stored: StoredTriage): DenialTriage {
   return {
     verdict: stored.verdict,
     label: text.label,
-    nextStep: (manual && MANUAL_NEXT_STEP[stored.verdict]) || text.nextStep,
+    nextStep: manual
+      ? MANUAL_NEXT_STEP[stored.verdict] || text.nextStep
+      : nextStepFor(stored.verdict, { mixed: stored.mixed, draftAppeal: stored.draftAppeal }),
     // A biller who calls a denial an appeal candidate writes the appeal through
     // the Create Appeal flow; nothing is drafted for them unasked.
     draftAppeal: manual ? false : stored.draftAppeal,

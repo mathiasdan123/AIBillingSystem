@@ -27,6 +27,7 @@ import { applyAutoFixableCorrections } from './claimAutoFixService';
 import { recordClaimEvent } from './claimEventService';
 import {
   describeTriage,
+  nextStepFor,
   normalizeReasonCodes,
   reasonCodesFromText,
   storedTriageFromEvents,
@@ -289,7 +290,14 @@ async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal:
   if (existing.length > 0) return false;
 
   const denied = `Claim ${claim.claimNumber || claim.id} denied${claim.denialReason ? `: ${claim.denialReason}` : ''}.`;
-  const nextStep = triage.verdict !== 'appeal_candidate'
+  // A mix of codes with one that can be appealed: the verdict names the
+  // first fix and an appeal draft goes with it.
+  const alsoAppeal = triage.draftAppeal && triage.verdict !== 'appeal_candidate';
+  const nextStep = alsoAppeal
+    ? hasAppeal
+      ? triage.nextStep
+      : `${nextStepFor(triage.verdict, { mixed: triage.mixed })} One of the reason codes can be appealed, but no appeal draft could be prepared. Create the appeal by hand if it should be disputed.`
+    : triage.verdict !== 'appeal_candidate'
     ? `${triage.nextStep} You can still create an appeal by hand.`
     : hasAppeal
       ? 'An appeal draft is prepared. Review it and decide whether to send it.'
@@ -305,7 +313,8 @@ async function ensureDenialFollowUp(claim: any, triage: DenialTriage, hasAppeal:
     practiceId: claim.practiceId,
     followUpType: followUpTypeForVerdict(triage.verdict),
     status: 'pending',
-    priority: followUpPriorityForVerdict(triage.verdict),
+    // An appeal draft means money in dispute with the payer, whatever the verdict.
+    priority: alsoAppeal ? 'high' : followUpPriorityForVerdict(triage.verdict),
     notes: `${denied} Triage: ${describeTriage(triage)}. Suggested next step: ${nextStep}`,
     dueDate,
   });

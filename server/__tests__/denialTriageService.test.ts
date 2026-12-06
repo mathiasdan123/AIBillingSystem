@@ -13,6 +13,7 @@ import {
   storedTriageFromEvents,
   toStoredTriage,
   triageDenial,
+  triageFromStored,
   type DenialVerdict,
 } from '../services/denialTriageService';
 
@@ -111,18 +112,52 @@ describe('the rule table, from synthetic 835 files', () => {
     expect(triage).toMatchObject({ verdict: 'takeback', draftAppeal: false, basis: 'claim_status', mixed: false });
   });
 
-  it('more than one reason code: the first thing to check wins, and no draft unless every lead is an appeal', () => {
+  it('more than one reason code: the first thing to check wins', () => {
     // Duplicate ahead of everything.
-    expect(triage835('4', [['CO', '197', '50.00'], ['CO', '18', '50.00']])).toMatchObject({ verdict: 'duplicate', mixed: true, draftAppeal: false });
+    expect(triage835('4', [['CO', '197', '50.00'], ['CO', '18', '50.00']])).toMatchObject({ verdict: 'duplicate', mixed: true });
     // Coverage ahead of a correction: no point correcting a claim for a patient the payer does not cover.
-    expect(triage835('4', [['CO', '16', '50.00'], ['CO', '27', '50.00']])).toMatchObject({ verdict: 'coverage', mixed: true, draftAppeal: false });
+    expect(triage835('4', [['CO', '16', '50.00'], ['CO', '27', '50.00']])).toMatchObject({ verdict: 'coverage', mixed: true });
     // A correction ahead of an appeal.
-    expect(triage835('4', [['CO', '197', '50.00'], ['CO', '16', '50.00']])).toMatchObject({ verdict: 'correct_and_resend', mixed: true, draftAppeal: false });
+    expect(triage835('4', [['CO', '197', '50.00'], ['CO', '16', '50.00']])).toMatchObject({ verdict: 'correct_and_resend', mixed: true });
     // An appeal candidate with a patient share alongside is still an appeal candidate.
     expect(triage835('4', [['CO', '197', '80.00'], ['PR', '3', '20.00']])).toMatchObject({ verdict: 'appeal_candidate', mixed: true, draftAppeal: true });
     // Two appeal reasons are not "mixed".
     expect(triage835('4', [['CO', '197', '50.00'], ['CO', '50', '50.00']])).toMatchObject({ verdict: 'appeal_candidate', mixed: false, draftAppeal: true });
     expect(triage835('4', [['CO', '197', '50.00'], ['CO', '18', '50.00']]).nextStep).toMatch(/more than one reason code/);
+  });
+
+  it('a mix with a code from the appeal row still gets an appeal draft, whatever verdict leads', () => {
+    for (const [lead, verdict] of [['18', 'duplicate'], ['27', 'coverage'], ['16', 'correct_and_resend']] as const) {
+      for (const appealCode of ['29', '50', '97', '197']) {
+        const triage = triage835('4', [['CO', lead, '50.00'], ['CO', appealCode, '50.00']]);
+        expect(triage).toMatchObject({ verdict, mixed: true, draftAppeal: true });
+        // The text names the draft and no longer says there is none.
+        expect(triage.nextStep).toMatch(/an appeal draft was also prepared/);
+        expect(triage.nextStep).not.toMatch(/No appeal draft was prepared/);
+        expect(triage.nextStep).toMatch(/more than one reason code/);
+      }
+    }
+  });
+
+  it('a mix with no code from the appeal row gets no draft', () => {
+    const triage = triage835('4', [['CO', '16', '50.00'], ['CO', '27', '50.00']]);
+    expect(triage).toMatchObject({ verdict: 'coverage', mixed: true, draftAppeal: false });
+    expect(triage.nextStep).toMatch(/No appeal draft was prepared/);
+    // A code the table does not list is not an appeal code: it decides only when nothing listed applies.
+    expect(triage835('4', [['CO', '18', '50.00'], ['CO', '999', '50.00']])).toMatchObject({ verdict: 'duplicate', mixed: true, draftAppeal: false });
+    expect(triage835('4', [['CO', '999', '100.00']])).toMatchObject({ verdict: 'appeal_candidate', basis: 'unlisted_code', draftAppeal: true });
+  });
+
+  it('a takeback gets no draft whatever codes it carries', () => {
+    expect(triage835('22', [['CO', '197', '-50.00'], ['CO', '18', '-50.00']])).toMatchObject({ verdict: 'takeback', draftAppeal: false });
+  });
+
+  it('a recorded mixed verdict reads back with the same draft flag and wording; a biller verdict drafts nothing', () => {
+    const triage = triageDenial({ claimStatusCode: '4', adjustmentReasonCodes: ['CO-16', 'CO-197'] });
+    const stored = toStoredTriage(triage, 'era');
+    expect(stored).toMatchObject({ verdict: 'correct_and_resend', draftAppeal: true, mixed: true });
+    expect(triageFromStored(stored)).toMatchObject({ verdict: 'correct_and_resend', draftAppeal: true, nextStep: triage.nextStep });
+    expect(triageFromStored({ ...stored, basis: 'manual', draftAppeal: false, note: 'set by hand' })).toMatchObject({ draftAppeal: false });
   });
 });
 

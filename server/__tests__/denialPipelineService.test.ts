@@ -291,7 +291,8 @@ describe('denialPipelineService: triage decides whether an appeal is drafted', (
 
     const result = await processDeniedClaim(1, { adjustmentReasonCodes: ['CO-18'], source: 'era' });
 
-    expect(result.triage).toMatchObject({ verdict: 'duplicate', draftAppeal: false });
+    // The duplicate leads; the appeal code in the mix still calls for a draft.
+    expect(result.triage).toMatchObject({ verdict: 'duplicate', draftAppeal: true });
     // The existing draft is kept, not removed, and no second one is made.
     expect(result).toMatchObject({ appealCreated: false, appealId: 7, skippedReason: 'appeal_exists' });
     expect(mockStorage.createAppeal).not.toHaveBeenCalled();
@@ -326,6 +327,53 @@ describe('denialPipelineService: triage decides whether an appeal is drafted', (
     expect(result).toMatchObject({ appealCreated: false, skippedReason: 'triage_duplicate' });
     expect(mockGenerateAppeal).not.toHaveBeenCalled();
     expect(followUp().followUpType).toBe('denial_review');
+  });
+
+  it.each([
+    [['CO-16', 'CO-197'], 'correct_and_resend', 'Correct and resend'],
+    [['CO-18', 'CO-50'], 'duplicate', 'Duplicate'],
+    [['CO-27', 'CO-29'], 'coverage', 'Coverage or other payer'],
+  ])('%j: a mix with an appeal code keeps its verdict and still gets the draft', async (codes, verdict, label) => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, { adjustmentReasonCodes: codes, source: 'era' });
+
+    expect(result).toMatchObject({ appealCreated: true, appealId: 42, followUpCreated: true });
+    expect(result.skippedReason).toBeUndefined();
+    expect(result.triage).toMatchObject({ verdict, label, draftAppeal: true });
+    expect(mockGenerateAppeal).toHaveBeenCalledTimes(1);
+    // The task follows the verdict, at high priority because money is in dispute.
+    expect(followUp()).toMatchObject({ followUpType: 'denial_review', priority: 'high' });
+    expect(followUp().notes).toContain(`Triage: ${label} (${codes.join(', ')}).`);
+    expect(followUp().notes).toMatch(/an appeal draft was also prepared/);
+    expect(followUp().notes).not.toMatch(/No appeal draft was prepared/);
+    expect(followUp().notes).not.toContain('You can still create an appeal by hand.');
+    expect(triageEvents()[0].metadata.triage).toMatchObject({ verdict, codes, draftAppeal: true, mixed: true });
+  });
+
+  it('a mix with no appeal code gets no draft, as before', async () => {
+    primeHappyPath();
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, { adjustmentReasonCodes: ['CO-16', 'CO-27'], source: 'era' });
+
+    expect(result).toMatchObject({ appealCreated: false, followUpCreated: true, skippedReason: 'triage_coverage' });
+    expect(mockGenerateAppeal).not.toHaveBeenCalled();
+    expect(followUp().notes).toContain('You can still create an appeal by hand.');
+  });
+
+  it('a mix whose draft fails says so on the task and does not claim a draft exists', async () => {
+    primeHappyPath();
+    mockGenerateAppeal.mockRejectedValue(new Error('generator unavailable'));
+    mockDbState.selects = [[]];
+
+    const result = await processDeniedClaim(1, { adjustmentReasonCodes: ['CO-16', 'CO-197'] });
+
+    expect(result).toMatchObject({ appealCreated: false, followUpCreated: true });
+    expect(followUp()).toMatchObject({ followUpType: 'denial_review', priority: 'high' });
+    expect(followUp().notes).toMatch(/no appeal draft could be prepared/);
+    expect(followUp().notes).not.toMatch(/was also prepared/);
   });
 
   it('an appeal candidate whose draft fails still gets a task, and the task does not claim a draft exists', async () => {

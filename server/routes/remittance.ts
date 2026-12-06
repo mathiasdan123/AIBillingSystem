@@ -445,7 +445,7 @@ function describeDenialOutcome(
   return {
     message:
       `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); it ${statusText}, ${appealText}, and ${followUpText}.` +
-      (denial.pipeline.triage && !denial.pipeline.triage.draftAppeal ? ` Suggested next step: ${denial.pipeline.triage.nextStep}` : ''),
+      (denial.pipeline.triage && denial.pipeline.triage.verdict !== 'appeal_candidate' ? ` Suggested next step: ${denial.pipeline.triage.nextStep}` : ''),
     partial: false,
     denialBlock,
   };
