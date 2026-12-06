@@ -3975,6 +3975,9 @@ export default function Claims() {
               Voiding changes this claim in TherapyBill only. <strong>Nothing is sent to the payer.</strong> The
               claim leaves open balances and rates, its open tasks are dismissed and any unsent appeal
               draft is withdrawn. A voided claim cannot be reopened.
+              <p className="mt-2" data-testid="text-void-payer-notice">
+                The payer still has this claim. It must also be cancelled with the payer separately.
+              </p>
             </div>
             <div>
               <Label htmlFor="void-reason">Why is this claim being voided?</Label>
