@@ -46,8 +46,8 @@ async function ownWaitlistEntry(id: unknown, practiceId: number) {
 }
 
 /**
- * What an update to a waitlist entry may change: what the patient asked for
- * and how staff rank it. The offer, notification and scheduling columns are
+ * What a new waitlist entry or an update to one may carry: what the patient
+ * asked for and how staff rank it. The offer, notification and scheduling columns are
  * written by the offer, notify, accept, decline and schedule routes only.
  */
 const WAITLIST_UPDATABLE = [
@@ -194,12 +194,12 @@ router.post('/waitlist', isAuthenticated, async (req: any, res) => {
     if (!patient || patientId === null || patient.practiceId !== practiceId) {
       return res.status(404).json({ message: 'Patient not found' });
     }
-    const data = {
-      ...req.body,
-      patientId,
-      practiceId,
-    };
-    const entry = await storage.createWaitlistEntry(data);
+    // The same named fields an update may carry. A new entry starts as
+    // waiting, filed under the caller's practice and the patient checked above.
+    const allowed = await waitlistUpdates(req.body, { status: 'waiting' }, practiceId);
+    if ('refuse' in allowed) return res.status(allowed.refuse).json({ message: allowed.message });
+    if ('status' in allowed.updates) return res.status(400).json({ message: 'A new waitlist entry starts as waiting.' });
+    const entry = await storage.createWaitlistEntry({ ...allowed.updates, patientId, practiceId } as any);
     res.status(201).json(entry);
   } catch (error) {
     logger.error('Error creating waitlist entry', { error: error instanceof Error ? error.message : String(error) });

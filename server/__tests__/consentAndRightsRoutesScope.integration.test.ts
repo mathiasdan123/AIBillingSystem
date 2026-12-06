@@ -824,6 +824,104 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       await q('DELETE FROM referral_sources WHERE id = $1', [source]);
     });
 
+    it('a new waitlist entry, referral source or referral carries only the fields staff may set', async () => {
+      const therapistB = (await q("SELECT id FROM users WHERE email = 'therapist-b@synthetic.test'"))[0].id;
+      // Ids a request body asks for. No new record may take one.
+      const ASKED = { entry: 99999981, source: 99999982, referral: 99999983 };
+      const sweep = async () => {
+        await q('DELETE FROM waitlist WHERE id = $1', [ASKED.entry]);
+        await q('DELETE FROM referrals WHERE id = $1', [ASKED.referral]);
+        await q('DELETE FROM referral_sources WHERE id = $1', [ASKED.source]);
+      };
+      await sweep();
+      const made: { waitlist: number[]; referrals: number[]; referral_sources: number[] } = { waitlist: [], referrals: [], referral_sources: [] };
+      try {
+        // ---- waitlist: filed as waiting, with no offer, notification or scheduling of its own.
+        const waitlistRow = async (id: number) => (await q(
+          `SELECT practice_id, patient_id, therapist_id, priority, status, offered_slot, offered_at, respond_by, notified_at, notified_slot,
+                  scheduled_appointment_id, expires_at::text AS expires_at, created_at > now() - interval '1 hour' AS fresh FROM waitlist WHERE id = $1`, [id]))[0];
+        const blank = {
+          practice_id: PRACTICE_A, patient_id: PATIENT_A, therapist_id: null, status: 'waiting', offered_slot: null, offered_at: null, respond_by: null,
+          notified_at: null, notified_slot: null, scheduled_appointment_id: null, expires_at: null, fresh: true,
+        };
+        const first = await asTherapistA.post('/api/waitlist').send({
+          patientId: PATIENT_A, priority: 4, id: ASKED.entry, practiceId: PRACTICE_B, scheduledAppointmentId: apptB, offeredSlot: SLOT, notifiedSlot: { date: '2030-01-01', time: '10:00' },
+        });
+        expect(first.status).toBe(201);
+        made.waitlist.push(first.body.id);
+        expect(first.body.id).not.toBe(ASKED.entry);
+        expect(await waitlistRow(first.body.id)).toEqual({ ...blank, priority: 4 });
+
+        const second = await asTherapistA.post('/api/waitlist').send({
+          patientId: PATIENT_A, priority: 5, notes: 'new synthetic note', therapistId: therapistA, expiresAt: '2027-03-01T00:00:00Z', status: 'waiting',
+          offeredAt: '2020-01-01T00:00:00Z', respondBy: '2030-01-01T00:00:00Z', notifiedAt: '2020-01-01T00:00:00Z', createdAt: '2001-01-01T00:00:00Z',
+        });
+        expect(second.status).toBe(201);
+        made.waitlist.push(second.body.id);
+        expect(await waitlistRow(second.body.id)).toEqual({ ...blank, priority: 5, therapist_id: therapistA, expires_at: '2027-03-01 00:00:00' });
+        expect((await asTherapistA.get(`/api/waitlist/${second.body.id}`)).body.notes).toBe('new synthetic note');
+
+        const filed = async () => Number((await q('SELECT count(*)::int AS n FROM waitlist WHERE patient_id = $1', [PATIENT_A]))[0].n);
+        const before = await filed();
+        for (const body of [{ status: 'scheduled', scheduledAppointmentId: apptA }, { status: 'pending_confirmation', offeredSlot: SLOT }, { status: 'cancelled' }, { expiresAt: 'not a date' }]) {
+          expect((await asTherapistA.post('/api/waitlist').send({ patientId: PATIENT_A, ...body })).status, JSON.stringify(body)).toBe(400);
+        }
+        const missingTherapist = await asTherapistA.post('/api/waitlist').send({ patientId: PATIENT_A, therapistId: 'no-such-user' });
+        const foreignTherapist = await asTherapistA.post('/api/waitlist').send({ patientId: PATIENT_A, therapistId: therapistB });
+        expect(missingTherapist.status).toBe(404);
+        expect(foreignTherapist.status).toBe(404);
+        expect(foreignTherapist.body).toEqual(missingTherapist.body);
+        expect(await filed()).toBe(before);
+
+        // ---- referral source: descriptive fields only.
+        const source = await asAdminA.post('/api/referral-sources').send({ type: 'provider', name: 'New synthetic source', npi: '1234567893', id: ASKED.source, practiceId: PRACTICE_B });
+        expect(source.status).toBe(201);
+        made.referral_sources.push(source.body.id);
+        expect(source.body.id).not.toBe(ASKED.source);
+        const dated = await asAdminA.post('/api/referral-sources').send({ type: 'provider', name: 'Dated synthetic source', createdAt: '2001-01-01T00:00:00Z', updatedAt: '2001-01-01T00:00:00Z' });
+        expect(dated.status).toBe(201);
+        made.referral_sources.push(dated.body.id);
+        expect(await q(`SELECT practice_id, name, npi, created_at > now() - interval '1 hour' AS fresh FROM referral_sources WHERE id = ANY($1) ORDER BY id`, [made.referral_sources])).toEqual([
+          { practice_id: PRACTICE_A, name: 'New synthetic source', npi: '1234567893', fresh: true },
+          { practice_id: PRACTICE_A, name: 'Dated synthetic source', npi: null, fresh: true },
+        ]);
+
+        // ---- referral: the patient is taken; who last changed the status, and when, is not.
+        const referralRow = async (id: number) => (await q(
+          `SELECT practice_id, patient_id, referral_source_id, appointment_id, status, status_updated_by, status_updated_at, urgency,
+                  referral_letter_sent_at::text AS referral_letter_sent_at, created_at > now() - interval '1 hour' AS fresh FROM referrals WHERE id = $1`, [id]))[0];
+        const base = { patientId: PATIENT_A, direction: 'incoming', referralDate: '2027-01-04', reason: 'synthetic reason', referralSourceId: source.body.id };
+        const referral = await asAdminA.post('/api/referrals').send({ ...base, urgency: 'urgent', appointmentId: apptA, statusUpdatedBy: therapistB, id: ASKED.referral, practiceId: PRACTICE_B });
+        expect(referral.status).toBe(201);
+        made.referrals.push(referral.body.id);
+        expect(referral.body.id).not.toBe(ASKED.referral);
+        const stored = {
+          practice_id: PRACTICE_A, patient_id: PATIENT_A, referral_source_id: source.body.id, appointment_id: null, status: 'pending', status_updated_by: null,
+          status_updated_at: null, urgency: 'routine', referral_letter_sent_at: null, fresh: true,
+        };
+        expect(await referralRow(referral.body.id)).toEqual({ ...stored, urgency: 'urgent', appointment_id: apptA });
+
+        const lettered = await asAdminA.post('/api/referrals').send({
+          ...base, referralLetterSentAt: '2027-02-01T10:00:00Z', statusUpdatedBy: therapistA, statusUpdatedAt: '2001-01-01T00:00:00Z', createdAt: '2001-01-01T00:00:00Z',
+        });
+        expect(lettered.status).toBe(201);
+        made.referrals.push(lettered.body.id);
+        expect(await referralRow(lettered.body.id)).toEqual({ ...stored, referral_letter_sent_at: '2027-02-01 10:00:00' });
+
+        const referred = async () => Number((await q('SELECT count(*)::int AS n FROM referrals WHERE practice_id = ANY($1)', [[PRACTICE_A, PRACTICE_B]]))[0].n);
+        const referredBefore = await referred();
+        expect((await asAdminA.post('/api/referrals').send({ ...base, referralLetterSentAt: 'not a date' })).status).toBe(400);
+        expect((await asAdminA.post('/api/referrals').send({ ...base, patientId: PATIENT_B })).status).toBe(404);
+        expect((await asAdminA.post('/api/referrals').send({ ...base, appointmentId: apptB })).status).toBe(404);
+        expect(await referred()).toBe(referredBefore);
+      } finally {
+        await q('DELETE FROM waitlist WHERE id = ANY($1)', [made.waitlist]);
+        await q('DELETE FROM referrals WHERE id = ANY($1)', [made.referrals]);
+        await q('DELETE FROM referral_sources WHERE id = ANY($1)', [made.referral_sources]);
+        await sweep();
+      }
+    });
+
     it("a survey is assigned only to patients of the caller's own practice, and nobody else is contacted", async () => {
       sendEmail.mockClear();
       const before = await rows();

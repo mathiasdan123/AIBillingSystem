@@ -52,6 +52,8 @@ const REFERRAL_UPDATABLE = [
   'firstAppointmentDate', 'appointmentId', 'authorizationRequired', 'authorizationNumber', 'authorizationStatus',
   'followUpRequired', 'followUpDate', 'followUpCompleted', 'followUpNotes', 'notes', 'internalNotes',
 ] as const;
+/** What a new referral may carry: the same fields, and the patient it is for. */
+const REFERRAL_CREATABLE = [...REFERRAL_UPDATABLE, 'patientId'] as const;
 
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
@@ -111,8 +113,8 @@ router.post('/referral-sources', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    // Filed under the caller's practice, whatever the body says.
-    const source = await storage.createReferralSource({ ...req.body, practiceId });
+    // The same named fields an update may carry, filed under the caller's practice.
+    const source = await storage.createReferralSource({ ...pickAllowed(req.body, SOURCE_UPDATABLE), practiceId } as any);
     res.status(201).json(source);
   } catch (error) {
     logger.error('Error creating referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -228,10 +230,19 @@ router.post('/referrals', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    const foreign = await foreignReference(req.body, practiceId);
+    // The fields an update may carry, and the patient. Who last changed the
+    // status, and when, is not taken from a request body here either.
+    const fields = pickAllowed(req.body, REFERRAL_CREATABLE);
+    const foreign = await foreignReference(fields, practiceId);
     if (foreign) return res.status(404).json({ message: foreign });
+    try {
+      coerceTimestamps(fields, ['referralLetterSentAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
     // Filed under the caller's practice, whatever the body says.
-    const referral = await storage.createReferral({ ...req.body, practiceId });
+    const referral = await storage.createReferral({ ...fields, practiceId } as any);
     res.status(201).json(referral);
   } catch (error) {
     logger.error('Error creating referral', { error: error instanceof Error ? error.message : String(error) });
