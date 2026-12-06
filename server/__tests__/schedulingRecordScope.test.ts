@@ -254,6 +254,21 @@ describe('confirming and cancelling an online booking', () => {
     mockStorage.cancelOnlineBooking.mockImplementation(async (id: number, reason?: string) => ({ ...own, id, status: 'cancelled', cancellationReason: reason }));
   });
 
+  it('a booking that is no longer pending is not confirmed again, and no second appointment is made', async () => {
+    for (const status of ['confirmed', 'cancelled', 'completed']) {
+      mockStorage.getOnlineBooking.mockImplementation(async (id: number) => (id === 7 ? { ...own, status, appointmentId: 900 } : undefined));
+      const res = await request(app).post('/api/booking/bookings/7/confirm').send({});
+      expect(res.status, status).toBe(409);
+      expect(res.body, status).toEqual({ message: `This booking is already ${status}.` });
+    }
+    expect(mockStorage.createAppointment).not.toHaveBeenCalled();
+    expect(mockStorage.confirmOnlineBooking).not.toHaveBeenCalled();
+
+    mockStorage.getOnlineBooking.mockImplementation(async (id: number) => (id === 7 ? { ...own, status: 'pending' } : undefined));
+    expect((await request(app).post('/api/booking/bookings/7/confirm').send({})).status).toBe(200);
+    expect(mockStorage.createAppointment).toHaveBeenCalledTimes(1);
+  });
+
   it.each(ROLES)('%s confirms and cancels a booking of their own practice', async (role) => {
     signInAs(role);
     const confirm = await request(app).post('/api/booking/bookings/7/confirm').send({});

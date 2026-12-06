@@ -169,6 +169,8 @@ if (isProduction && !isDemoMode) {
 }
 
 const app = express();
+// Do not name the framework in every response.
+app.disable('x-powered-by');
 
 // Request ID middleware for distributed tracing
 app.use((req: Request, res: Response, next: NextFunction) => {

@@ -251,6 +251,10 @@ router.post('/booking/bookings/:id/confirm', isAuthenticated, async (req: any, r
     if (practiceId === null) return;
     const booking = await ownOnlineBooking(parseRefId(req.params.id), practiceId);
     if (!booking) return res.status(404).json({ message: 'Booking not found' });
+    // Confirming makes an appointment, so it happens once.
+    if (booking.status && booking.status !== 'pending') {
+      return res.status(409).json({ message: `This booking is already ${booking.status}.` });
+    }
     const bookingId = booking.id;
 
     const appointmentType = booking.appointmentTypeId
