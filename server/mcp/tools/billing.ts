@@ -59,6 +59,7 @@ export function registerBillingTools(
         rules as any[],
         preferences as any,
         icd10,
+        context.practiceId,
       );
     },
   );
