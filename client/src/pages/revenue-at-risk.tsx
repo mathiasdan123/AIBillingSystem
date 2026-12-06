@@ -75,6 +75,7 @@ const PRIORITY_VARIANT: Record<string, "destructive" | "default" | "secondary" |
 
 const FOLLOW_UP_LABEL: Record<string, string> = {
   denial_appeal: "Denial — appeal",
+  denial_review: "Denial — review",
   aging_30: "Aging 30+ days",
   aging_60: "Aging 60+ days",
   aging_90: "Aging 90+ days",

@@ -7,7 +7,7 @@ import { storage } from "./storage";
 import insuranceAuthorizationRoutes from "./routes/insuranceAuthorizationRoutes";
 import insuranceDataRoutes from "./routes/insuranceDataRoutes";
 import {
-  authRouter, analyticsRouter, soapNotesRouter, soapDraftsRouter, patientsRouter, claimsRouter,
+  authRouter, analyticsRouter, soapNotesRouter, soapDraftsRouter, patientsRouter, claimsRouter, claimTriageRouter,
   appointmentsRouter, payerContractsRouter, remittanceRouter, ssoRouter,
   treatmentPlansRouter, evaluationsRouter, locationsRouter, aiInsightsRouter, customReportsRouter, cannedReportsRouter,
   exportRouter, expensesRouter, onboardingRouter, practicesRouter, billingRouter, telehealthRouter,
@@ -254,6 +254,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/soap-drafts', soapDraftsRouter);
   // Patient routes: /api/patients/*
   app.use('/api/patients', patientsRouter);
+  // Denial triage on a claim: /api/claims/:id/triage. Ahead of the claims router.
+  app.use('/api/claims', claimTriageRouter);
   // Claims routes: /api/claims/*
   app.use('/api/claims', claimsRouter);
   // Appointment routes: /api/appointments/*

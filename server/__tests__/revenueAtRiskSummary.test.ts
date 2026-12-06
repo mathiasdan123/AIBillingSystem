@@ -60,6 +60,8 @@ describe('pure helpers', () => {
   it('presents a denial task on a reopened draft as a correction', () => {
     expect(presentFollowUpType('denial_appeal', 'draft')).toBe('correction_resubmit');
     expect(presentFollowUpType('denial_appeal', 'appeal')).toBe('denial_appeal');
+    expect(presentFollowUpType('denial_review', 'draft')).toBe('correction_resubmit');
+    expect(presentFollowUpType('denial_review', 'denied')).toBe('denial_review');
     expect(presentFollowUpType('aging_30', 'draft')).toBe('aging_30');
   });
 

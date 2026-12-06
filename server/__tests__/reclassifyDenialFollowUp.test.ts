@@ -51,14 +51,14 @@ describe('reclassifyDenialAppealFollowUps', () => {
     expect(captured.set.updatedAt).toBeInstanceOf(Date);
   });
 
-  it('scopes the update to the claim, the practice, open rows, and the denial_appeal type only', async () => {
+  it('scopes the update to the claim, the practice, open rows, and the two denial task types only', async () => {
     await reclassifyDenialAppealFollowUps(42, 1, { reason: 'fix modifier' });
     const q = renderWhere();
     expect(q.sql).toContain('"claim_id" = ');
     expect(q.sql).toContain('"practice_id" = ');
-    expect(q.sql).toContain('"follow_up_type" = ');
+    expect(q.sql).toMatch(/"follow_up_type" in \(/);
     expect(q.sql).toMatch(/"status" in \(/);
-    expect(q.params).toEqual([42, 1, 'denial_appeal', 'pending', 'in_progress']);
+    expect(q.params).toEqual([42, 1, 'denial_appeal', 'denial_review', 'pending', 'in_progress']);
   });
 
   it('omits the previous-denial clause when there was no denial reason', async () => {
