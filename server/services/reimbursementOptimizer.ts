@@ -336,6 +336,12 @@ export async function getPayerRatesSummary(insuranceProvider: string, practiceId
 }
 
 /**
+ * The most rows one fee schedule may carry. Far above any real schedule for
+ * a therapy practice; it keeps one upload to a bounded number of writes.
+ */
+export const MAX_FEE_SCHEDULE_ROWS = 500;
+
+/**
  * Parse a fee schedule document and identify highest-reimbursing codes
  */
 export async function analyzeFeeSchedule(
@@ -350,6 +356,10 @@ export async function analyzeFeeSchedule(
     recommendations: string[];
   };
 }> {
+  if (!Array.isArray(feeScheduleData) || feeScheduleData.length > MAX_FEE_SCHEDULE_ROWS) {
+    throw new Error(`A fee schedule is a list of at most ${MAX_FEE_SCHEDULE_ROWS} rows`);
+  }
+
   // Sort by rate
   const sortedRates = [...feeScheduleData].sort((a, b) => b.rate - a.rate);
 

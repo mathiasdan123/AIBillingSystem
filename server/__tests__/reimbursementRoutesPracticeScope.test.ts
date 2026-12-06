@@ -50,7 +50,8 @@ vi.mock('../services/cacheService', () => ({
 }));
 vi.mock('../middleware/financial-access', () => ({ requireFinancialRole: (_r: any, _s: any, n: any) => n() }));
 
-import insuranceRouter, { MAX_FEE_SCHEDULE_ROWS } from '../routes/insurance';
+import insuranceRouter from '../routes/insurance';
+import { analyzeFeeSchedule, MAX_FEE_SCHEDULE_ROWS } from '../services/reimbursementOptimizer';
 
 function buildApp(): Express {
   const app = express();
@@ -188,6 +189,13 @@ describe('fee schedule upload', () => {
   ])('refuses %s and writes nothing', async (_label, body) => {
     const res = await post(body);
     expect(res.status).toBe(400);
+    expect(mockStorage.upsertInsuranceRate).not.toHaveBeenCalled();
+  });
+
+  it('the service itself refuses an oversized or non-list schedule, whoever calls it', async () => {
+    const rows = Array.from({ length: MAX_FEE_SCHEDULE_ROWS + 1 }, (_, i) => ({ cptCode: String(10000 + i), rate: 10 }));
+    await expect(analyzeFeeSchedule(rows, 'Synthetic Payer', 2)).rejects.toThrow(/at most 500 rows/);
+    await expect(analyzeFeeSchedule({ length: 3 } as any, 'Synthetic Payer', 2)).rejects.toThrow(/at most 500 rows/);
     expect(mockStorage.upsertInsuranceRate).not.toHaveBeenCalled();
   });
 

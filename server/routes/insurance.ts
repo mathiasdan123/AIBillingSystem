@@ -33,6 +33,7 @@ import { createFileValidator, FileValidationContexts } from '../middleware/file-
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { requireFinancialRole } from '../middleware/financial-access';
 import { getAuthorizedPracticeId, callerPracticeOrRefuse } from '../utils/practiceScope';
+import { MAX_FEE_SCHEDULE_ROWS } from '../services/reimbursementOptimizer';
 
 const router = Router();
 
@@ -329,10 +330,9 @@ router.post('/insurance-rates/save-parsed', isAuthenticated, requireFinancialRol
 
 // ==================== REIMBURSEMENT OPTIMIZATION ====================
 
-// A fee schedule is one payer's rate list. The cap is far above any real
-// schedule for a therapy practice and keeps one request to a bounded number
-// of writes; the code and rate limits match the insurance_rates columns.
-export const MAX_FEE_SCHEDULE_ROWS = 500;
+// A fee schedule is one payer's rate list. The row cap keeps one request to
+// a bounded number of writes; the code and rate limits match the
+// insurance_rates columns.
 const feeScheduleBodySchema = z.object({
   insuranceProvider: z.string().trim().min(1).max(100),
   feeScheduleData: z
