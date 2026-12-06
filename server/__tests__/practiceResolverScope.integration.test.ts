@@ -268,6 +268,29 @@ const SCHEDULING_WRITE_ROUTES: Array<['post' | 'put' | 'patch', string, any]> = 
   ['post', '/api/time-tracking/start', { activityType: 'documentation' }],
   ['post', '/api/time-tracking/manual', { activityType: 'documentation', startTime: '2027-01-11T10:00:00Z', endTime: '2027-01-11T10:30:00Z' }],
 ];
+/** Session, clinical and intervention template lists: every caller gets their own practice's rows. */
+const CLINICAL_LIST_ROUTES = [
+  '/api/cpt-codes',
+  '/api/sessions',
+  '/api/sessions/unbilled',
+  '/api/treatment-plans',
+  '/api/outcome-measures/templates',
+  '/api/outcome-measures/templates/category/anxiety',
+  '/api/outcome-measures/assessments',
+  '/api/outcome-measures/stats',
+  '/api/assessment-schedules/due',
+  '/api/soap-intervention-templates',
+];
+/** Of those, the ones whose answer carries the practice's marker row. */
+const CLINICAL_MARKED_ROUTES = [
+  '/api/sessions',
+  '/api/sessions/unbilled',
+  '/api/treatment-plans',
+  '/api/outcome-measures/templates',
+  '/api/outcome-measures/templates/category/anxiety',
+  '/api/outcome-measures/assessments',
+  '/api/soap-intervention-templates',
+];
 /** `url` with a practice named in its query string. */
 const naming = (url: string, practiceId: number) => `${url}${url.includes('?') ? '&' : '?'}practiceId=${practiceId}`;
 
@@ -334,6 +357,24 @@ run('route files on the shared practice helper, against real Postgres', () => {
       referralSources: await rows('referral_sources', 'name'),
       documents: await rows('patient_documents', 'file_name'),
       timeEntries: await rows('time_entries', 'notes'),
+    };
+  }
+  let cptCodeId: number;
+  const RATE: Record<number, string> = { [ONE]: '111.11', [PRACTICE_A]: '222.22', [PRACTICE_B]: '333.33' };
+  const sessionOf: Record<number, number> = {};
+  const interventionOf: Record<number, number> = {};
+  /** Everything a refused or misdirected request to the session, clinical and intervention template files could have changed in a practice. */
+  async function clinicalStateOf(practiceId: number) {
+    const rows = (table: string, column: string) => q(`SELECT id, ${column} FROM ${table} WHERE practice_id = $1 ORDER BY id`, [practiceId]);
+    return {
+      sessions: await rows('treatment_sessions', 'notes'),
+      plans: await rows('treatment_plans', 'title'),
+      measures: await rows('outcome_measure_templates', 'name'),
+      assessments: await rows('patient_assessments', 'status'),
+      schedules: await rows('assessment_schedules', 'frequency'),
+      rates: await rows('practice_cpt_rates', 'base_rate'),
+      interventions: await rows('soap_intervention_templates', 'name'),
+      claims: await rows('claims', 'session_id'),
     };
   }
   const otherTags = (own: number) => Object.entries(TAG).filter(([id]) => Number(id) !== own).map(([, tag]) => tag);
@@ -417,6 +458,22 @@ run('route files on the shared practice helper, against real Postgres', () => {
       await q("INSERT INTO time_entries (user_id, practice_id, activity_type, start_time, end_time, duration_minutes, notes) VALUES ($1, $2, 'documentation', '2027-01-05T10:00:00Z', '2027-01-05T10:30:00Z', 30, $3)",
         [adminOf[id], id, `${tag} time entry`]);
     }
+    // Session, clinical and intervention template rows, each with its practice's marker. The code catalog is shared.
+    cptCodeId = (await q("INSERT INTO cpt_codes (code, description) VALUES ('97530', 'Synthetic procedure') RETURNING id"))[0].id;
+    for (const [id, tag] of Object.entries(TAG).map(([k, v]) => [Number(k), v] as const)) {
+      await q('INSERT INTO practice_cpt_rates (practice_id, cpt_code_id, base_rate) VALUES ($1, $2, $3)', [id, cptCodeId, RATE[id]]);
+      sessionOf[id] = (await q(
+        "INSERT INTO treatment_sessions (practice_id, patient_id, therapist_id, session_date, duration, cpt_code_id, units, notes, status) VALUES ($1, $2, $3, '2027-01-05', 45, $4, 1, $5, 'completed') RETURNING id",
+        [id, id, adminOf[id], cptCodeId, `${tag} session`]))[0].id;
+      await q("INSERT INTO treatment_plans (patient_id, practice_id, title, status) VALUES ($1, $2, $3, 'active')", [id, id, `${tag} plan`]);
+      const measureId = (await q(
+        "INSERT INTO outcome_measure_templates (practice_id, name, category, questions) VALUES ($1, $2, 'anxiety', '[]'::jsonb) RETURNING id", [id, `${tag} measure`]))[0].id;
+      await q("INSERT INTO patient_assessments (patient_id, practice_id, template_id, responses, clinician_notes, status) VALUES ($1, $2, $3, '[]'::jsonb, $4, 'completed')",
+        [id, id, measureId, `${tag} assessment`]);
+      await q("INSERT INTO assessment_schedules (patient_id, practice_id, template_id, frequency, next_due_at) VALUES ($1, $2, $3, 'weekly', now() - interval '1 day')", [id, id, measureId]);
+      interventionOf[id] = (await q(
+        "INSERT INTO soap_intervention_templates (practice_id, category, name, is_custom) VALUES ($1, 'Synthetic', $2, true) RETURNING id", [id, `${tag} activity`]))[0].id;
+    }
     await mkUser('therapist-b', PRACTICE_B, 'therapist');
     await mkUser('platform-admin', PRACTICE_B, 'admin');
     await mkUser('platform-orphan', undefined, 'admin');
@@ -456,6 +513,9 @@ run('route files on the shared practice helper, against real Postgres', () => {
     const { default: referralsRouter } = await import('../routes/referrals');
     const { default: documentsRouter } = await import('../routes/documents');
     const { default: timeTrackingRouter } = await import('../routes/time-tracking');
+    const { default: clinicalRouter } = await import('../routes/clinical');
+    const { default: sessionsRouter } = await import('../routes/sessions');
+    const { default: soapInterventionTemplatesRouter } = await import('../routes/soap-intervention-templates');
 
     app = express();
     app.use(express.json());
@@ -507,6 +567,9 @@ run('route files on the shared practice helper, against real Postgres', () => {
     app.use('/api/scheduling', schedulingRouter);
     app.use('/api/time-tracking', timeTrackingRouter);
     app.use('/api/intake-forms', intakeFormsRouter);
+    app.use('/api', clinicalRouter);
+    app.use('/api', sessionsRouter);
+    app.use('/api/soap-intervention-templates', soapInterventionTemplatesRouter);
 
     const login = async (key: string) => {
       const agent = request.agent(app);
@@ -563,6 +626,13 @@ run('route files on the shared practice helper, against real Postgres', () => {
     expect(mounts('schedulingRouter')).toEqual(['/api/scheduling']);
     expect(mounts('timeTrackingRouter')).toEqual(['/api/time-tracking']);
     expect(mounts('intakeFormsRouter')).toEqual(['/api/intake-forms']);
+    expect(mounts('clinicalRouter')).toEqual(['/api']);
+    expect(mounts('sessionsRouter')).toEqual(['/api']);
+    expect(mounts('soapInterventionTemplatesRouter')).toEqual(['/api/soap-intervention-templates']);
+    // The patient and treatment plan routers come first, as they do here: their by-id routes see these paths before the clinical router does.
+    const at = (name: string) => routesTs.indexOf(`, ${name})`);
+    expect(at('patientsRouter')).toBeLessThan(at('clinicalRouter'));
+    expect(at('treatmentPlansRouter')).toBeLessThan(at('clinicalRouter'));
   });
 
   it('the fixtures are what the tests below assume', async () => {
@@ -1136,6 +1206,144 @@ run('route files on the shared practice helper, against real Postgres', () => {
       expect(added(b.surveyTemplates, 'name', 'TAG-BBB second survey')).toBe(2);
       expect(added(b.documents, 'file_name', 'TAG-BBB second document.pdf')).toBe(2);
       expect(added(b.timeEntries, 'notes', 'TAG-BBB second time entry')).toBe(2);
+    });
+  });
+
+  describe('session, clinical and intervention template files', () => {
+    const allStates = async () => ({ one: await clinicalStateOf(ONE), a: await clinicalStateOf(PRACTICE_A), b: await clinicalStateOf(PRACTICE_B) });
+    const SESSION = { sessionDate: '2027-01-12', duration: 45, units: 1, status: 'completed' };
+    const rateIn = (res: request.Response) => (res.body as any[]).find((c) => c.id === cptCodeId)?.baseRate;
+
+    it('the fixtures are reachable: practice 1 sees its own marker rows', async () => {
+      const agent = request.agent(app);
+      expect((await agent.post('/api/auth/login').send({ email: 'admin-one@synthetic.test', password: PASSWORD })).status).toBe(200);
+      for (const url of CLINICAL_MARKED_ROUTES) {
+        const res = await agent.get(url);
+        expect(res.status, url).toBe(200);
+        expect(res.text, url).toContain(TAG[ONE]);
+      }
+      for (const url of [...CLINICAL_LIST_ROUTES, `/api/patients/${ONE}/progress`]) expect((await agent.get(url)).status, url).toBe(200);
+      expect(rateIn(await agent.get('/api/cpt-codes'))).toBe(RATE[ONE]);
+      expect((await agent.get('/api/assessment-schedules/due')).body).toHaveLength(1);
+    });
+
+    it('an account that belongs to no practice is refused on every route, reads nothing and writes nothing', async () => {
+      const before = await allStates();
+      const writes: Array<['post' | 'patch' | 'delete', string, any]> = [
+        ['post', '/api/sessions', { ...SESSION, patientId: ONE, cptCodeId, notes: 'TAG-NEW session' }],
+        ['post', `/api/sessions/${sessionOf[ONE]}/generate-claim`, {}],
+        ['post', '/api/cpt-codes/accept-defaults', {}],
+        ['patch', `/api/cpt-codes/${cptCodeId}`, { baseRate: '9.99' }],
+        ['post', '/api/outcome-measures/templates', { name: 'TAG-NEW measure', category: 'anxiety', questions: [] }],
+        ['post', '/api/soap-intervention-templates', { category: 'Synthetic', name: 'TAG-NEW activity' }],
+        ['patch', `/api/soap-intervention-templates/${interventionOf[ONE]}`, { name: 'TAG-NEW renamed' }],
+        ['delete', `/api/soap-intervention-templates/${interventionOf[ONE]}`, {}],
+      ];
+      for (const agent of [orphans.admin, orphans.billing, orphans.therapist, asPlatformOrphan]) {
+        for (const url of [...CLINICAL_LIST_ROUTES, `/api/patients/${ONE}/progress`]) {
+          for (const target of [url, naming(url, ONE), naming(url, PRACTICE_A)]) {
+            const res = await agent.get(target);
+            expect(res.status, target).toBe(403);
+            expect(res.body, target).toEqual(NO_PRACTICE);
+            for (const tag of Object.values(TAG)) expect(res.text, target).not.toContain(tag);
+          }
+        }
+        for (const [method, url, body] of writes) {
+          for (const target of [url, naming(url, ONE)]) {
+            const res = await (agent as any)[method](target).send({ ...body, practiceId: ONE });
+            expect(res.status, `${method} ${target}`).toBe(403);
+            expect(res.body, `${method} ${target}`).toEqual(NO_PRACTICE);
+          }
+        }
+      }
+      expect(await allStates()).toEqual(before);
+    });
+
+    it('a practice named in the request gets every caller only their own rows', async () => {
+      const callers: Array<[string, Agent, number]> = [
+        ['an admin', asAdminB, PRACTICE_B],
+        ['a non-admin', asTherapistB, PRACTICE_B],
+        ['an admin of the other practice', asAdminA, PRACTICE_A],
+        ['a platform admin', asPlatform, PRACTICE_B],
+      ];
+      for (const [who, agent, own] of callers) {
+        const others = [ONE, own === PRACTICE_A ? PRACTICE_B : PRACTICE_A];
+        for (const url of CLINICAL_LIST_ROUTES) {
+          for (const practiceId of others) {
+            const res = await agent.get(naming(url, practiceId));
+            expect(res.status, `${who} ${naming(url, practiceId)}`).toBe(200);
+            expectOnlyOwn(res, own, `${who} ${naming(url, practiceId)}`);
+          }
+        }
+        // And the rows that do come back are the caller's own.
+        for (const url of CLINICAL_MARKED_ROUTES) {
+          expect((await agent.get(naming(url, ONE))).text, `${who} ${url}`).toContain(TAG[own]);
+        }
+        for (const practiceId of others) {
+          // The charge shown for the shared code is the caller's own practice's.
+          expect(rateIn(await agent.get(naming('/api/cpt-codes', practiceId))), who).toBe(RATE[own]);
+          // One schedule is due in each practice; the caller is shown one, not three.
+          expect((await agent.get(naming('/api/assessment-schedules/due', practiceId))).body, who).toHaveLength(1);
+          // A patient of the named practice reads as not found; the caller's own is reached.
+          const progress = await agent.get(naming(`/api/patients/${practiceId}/progress`, practiceId));
+          expect(progress.status, who).toBe(404);
+          expectOnlyOwn(progress, own, who);
+        }
+        expect((await agent.get(naming(`/api/patients/${own}/progress`, ONE))).status, who).toBe(200);
+      }
+    });
+
+    it("writes land in the caller's own practice, and practice 1 and the named practice are untouched", async () => {
+      const before = { one: await clinicalStateOf(ONE), a: await clinicalStateOf(PRACTICE_A) };
+      const bBefore = await clinicalStateOf(PRACTICE_B);
+      let n = 0;
+      for (const agent of [asAdminB, asPlatform]) {
+        n++;
+        // A session for a patient of the named practice is refused; one for the caller's own patient is filed in the caller's practice.
+        for (const practiceId of [ONE, PRACTICE_A]) {
+          const refused = await agent.post(naming('/api/sessions', practiceId)).send({ ...SESSION, patientId: practiceId, cptCodeId, notes: 'TAG-BBB misfiled', practiceId });
+          expect(refused.status).toBe(404);
+        }
+        const created = await agent.post(naming('/api/sessions', ONE)).send({ ...SESSION, patientId: PRACTICE_B, cptCodeId, notes: 'TAG-BBB second session', practiceId: ONE });
+        expect(created.status).toBe(200);
+        expect(created.body.practiceId).toBe(PRACTICE_B);
+
+        // A claim cannot be generated from the named practice's session; the caller's own is billed in the caller's practice.
+        for (const practiceId of [ONE, PRACTICE_A]) {
+          const refused = await agent.post(naming(`/api/sessions/${sessionOf[practiceId]}/generate-claim`, practiceId)).send({ practiceId });
+          expect(refused.status).toBe(404);
+        }
+        const claim = await agent.post(naming(`/api/sessions/${created.body.id}/generate-claim`, PRACTICE_A)).send({ practiceId: PRACTICE_A });
+        expect(claim.status).toBe(200);
+        expect(claim.body.claim.practiceId).toBe(PRACTICE_B);
+
+        const rate = await agent.patch(naming(`/api/cpt-codes/${cptCodeId}`, PRACTICE_A)).send({ baseRate: `44${n}.00`, practiceId: PRACTICE_A });
+        expect(rate.status).toBe(200);
+        const measure = await agent.post(naming('/api/outcome-measures/templates', ONE)).send({ name: 'TAG-BBB second measure', category: 'anxiety', questions: [], practiceId: ONE });
+        expect(measure.status).toBe(201);
+        const activity = await agent.post(naming('/api/soap-intervention-templates', PRACTICE_A)).send({ category: 'Synthetic', name: 'TAG-BBB second activity', practiceId: PRACTICE_A });
+        expect(activity.status).toBe(200);
+
+        // The named practice's own library row is neither renamed nor deleted.
+        for (const practiceId of [ONE, PRACTICE_A]) {
+          const url = naming(`/api/soap-intervention-templates/${interventionOf[practiceId]}`, practiceId);
+          expect((await agent.patch(url).send({ name: 'TAG-BBB renamed', practiceId })).status).toBe(403);
+          expect((await agent.delete(url)).status).toBe(403);
+        }
+      }
+      expect({ one: await clinicalStateOf(ONE), a: await clinicalStateOf(PRACTICE_A) }).toEqual(before);
+      const b = await clinicalStateOf(PRACTICE_B);
+      const added = (rows: any[], column: string, value: string) => rows.filter((r) => r[column] === value).length;
+      // Session notes are stored encrypted, so the two new sessions are counted in the table and read back through the route.
+      expect(b.sessions).toHaveLength(bBefore.sessions.length + 2);
+      const listed = (await asAdminB.get('/api/sessions')).body as any[];
+      expect(listed.filter((s) => s.notes === 'TAG-BBB second session')).toHaveLength(2);
+      expect(listed.filter((s) => s.notes === 'TAG-BBB misfiled')).toHaveLength(0);
+      expect(b.claims).toHaveLength(bBefore.claims.length + 2);
+      expect(b.rates).toHaveLength(bBefore.rates.length);
+      expect(b.rates[0].base_rate).toBe('442.00');
+      expect(added(b.measures, 'name', 'TAG-BBB second measure')).toBe(2);
+      expect(added(b.interventions, 'name', 'TAG-BBB second activity')).toBe(2);
     });
   });
 });

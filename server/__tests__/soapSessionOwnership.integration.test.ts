@@ -310,16 +310,22 @@ run('SOAP save routes in registration order: practice ownership against real Pos
       expect(await q('SELECT id FROM users ORDER BY id')).toEqual(usersBefore);
     });
 
-    it("existing platform-admin rule: another practice's patient is reached through ?practiceId=, and the session is filed there", async () => {
+    it("a platform admin acts in their own practice: another practice's patient is not found, with or without ?practiceId=", async () => {
       const before = await snapshot();
       const withoutParam = await asPlatform.post('/api/sessions').send({ ...SESSION, patientId: PATIENT_A, therapistId: userPlatform });
-      expect(withoutParam.status).toBe(404);
+      const withParam = await asPlatform.post(`/api/sessions?practiceId=${PRACTICE_A}`).send({ ...SESSION, patientId: PATIENT_A, practiceId: PRACTICE_A });
+      const missing = await asPlatform.post(`/api/sessions?practiceId=${PRACTICE_A}`).send({ ...SESSION, patientId: MISSING });
+      for (const res of [withoutParam, withParam]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual(missing.body);
+      }
       expect(await snapshot()).toEqual(before);
 
-      const withParam = await asPlatform.post(`/api/sessions?practiceId=${PRACTICE_A}`).send({ ...SESSION, patientId: PATIENT_A });
-      expect(withParam.status).toBe(200);
-      const [row] = await q('SELECT practice_id, patient_id, therapist_id FROM treatment_sessions WHERE id = $1', [withParam.body.id]);
-      expect(row).toEqual({ practice_id: PRACTICE_A, patient_id: PATIENT_A, therapist_id: userPlatform });
+      // Their own practice's patient gets a session in their own practice, whatever practice the request names.
+      const own = await asPlatform.post(`/api/sessions?practiceId=${PRACTICE_A}`).send({ ...SESSION, patientId: PATIENT_B, practiceId: PRACTICE_A });
+      expect(own.status).toBe(200);
+      const [row] = await q('SELECT practice_id, patient_id, therapist_id FROM treatment_sessions WHERE id = $1', [own.body.id]);
+      expect(row).toEqual({ practice_id: PRACTICE_B, patient_id: PATIENT_B, therapist_id: userPlatform });
     });
   });
 
@@ -509,17 +515,25 @@ run('SOAP save routes in registration order: practice ownership against real Pos
       expect((await q('SELECT id FROM claims WHERE session_id = $1', [own])).length).toBe(1);
     });
 
-    it('existing platform-admin rule: another practice is reached through ?practiceId=, not by default', async () => {
+    it("a platform admin acts in their own practice: another practice's session is not found, with or without ?practiceId=", async () => {
       const theirs = await newSession(PRACTICE_A, PATIENT_A, userA);
       const before = await snapshot();
       const withoutParam = await asPlatform.post(`/api/sessions/${theirs}/generate-claim`).send({});
-      expect(withoutParam.status).toBe(404);
-      expect(await snapshot()).toEqual(before);
-
       const withParam = await asPlatform.post(`/api/sessions/${theirs}/generate-claim?practiceId=${PRACTICE_A}`).send({});
-      expect(withParam.status).toBe(200);
-      expect(await q('SELECT practice_id, patient_id FROM claims WHERE session_id = $1', [theirs])).toEqual([
-        { practice_id: PRACTICE_A, patient_id: PATIENT_A },
+      const missing = await asPlatform.post(`/api/sessions/${MISSING}/generate-claim?practiceId=${PRACTICE_A}`).send({});
+      for (const res of [withoutParam, withParam]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual(missing.body);
+      }
+      expect(await snapshot()).toEqual(before);
+      expect(await q('SELECT id FROM claims WHERE session_id = $1', [theirs])).toEqual([]);
+
+      // Their own practice's session is billed in their own practice, whatever practice the request names.
+      const own = await newSession(PRACTICE_B, PATIENT_B, userPlatform);
+      const res = await asPlatform.post(`/api/sessions/${own}/generate-claim?practiceId=${PRACTICE_A}`).send({});
+      expect(res.status).toBe(200);
+      expect(await q('SELECT practice_id, patient_id FROM claims WHERE session_id = $1', [own])).toEqual([
+        { practice_id: PRACTICE_B, patient_id: PATIENT_B },
       ]);
     });
   });
