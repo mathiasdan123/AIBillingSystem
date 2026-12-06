@@ -23,11 +23,12 @@ const SCHEMA = `claim_cohort_test_${process.pid}`;
 
 vi.mock('../db', async () => {
   const url = process.env.CLAIM_COHORT_DATABASE_URL ?? '';
-  if (!url) return { db: {} };
+  if (!url) return { db: {}, getDb: async () => ({}) };
   const { Pool: P } = await import('pg');
   const { drizzle: d } = await import('drizzle-orm/node-postgres');
   const pool = new P({ connectionString: url, options: `-c search_path=claim_cohort_test_${process.pid}` });
-  return { db: d(pool) };
+  const db = d(pool);
+  return { db, getDb: async () => db };
 });
 
 const run = DB_URL ? describe : describe.skip;
@@ -39,6 +40,7 @@ run('claim rate cohort against real Postgres', () => {
   let getClaimsStatusSummary: (practiceId: number) => Promise<any>;
   let getCollectionRate: (practiceId: number) => Promise<any>;
   let getClaimCountsByDateRange: (db: any, practiceId: number, start: Date, end: Date) => Promise<any>;
+  let practiceAnalytics: typeof import('../services/practiceAnalyticsService');
 
   const PRACTICE = 1;
   const OTHER_PRACTICE = 2;
@@ -100,8 +102,17 @@ run('claim rate cohort against real Postgres', () => {
         clearinghouse_submitted_at timestamp,
         denial_prediction jsonb,
         insurance_id integer,
+        session_id integer,
+        denial_reason text,
         created_at timestamp DEFAULT now()
       )`);
+    // The practice analytics page reads claims through these: payer, service
+    // line and treating provider. Only the columns its queries read.
+    await admin.query(`CREATE TABLE ${SCHEMA}.cpt_codes (id serial PRIMARY KEY, code varchar, description varchar)`);
+    await admin.query(`CREATE TABLE ${SCHEMA}.claim_line_items (id serial PRIMARY KEY, claim_id integer, cpt_code_id integer, amount numeric(10,2))`);
+    await admin.query(`CREATE TABLE ${SCHEMA}.treatment_sessions (id serial PRIMARY KEY, therapist_id varchar)`);
+    await admin.query(`CREATE TABLE ${SCHEMA}.users (id varchar PRIMARY KEY, first_name varchar, last_name varchar, practice_id integer, role varchar)`);
+    await admin.query(`CREATE TABLE ${SCHEMA}.appointments (id serial PRIMARY KEY, therapist_id varchar, practice_id integer, start_time timestamp)`);
     // The collection rate groups by payer name.
     await admin.query(`CREATE TABLE ${SCHEMA}.insurances (id serial PRIMARY KEY, name varchar)`);
     for (const [status, submittedAt, chAt, isDemo, practice] of Object.values(rows)) {
@@ -111,10 +122,19 @@ run('claim rate cohort against real Postgres', () => {
         [practice, isDemo, status, submittedAt, chAt, status === 'paid' ? 100 : null, status === 'paid' ? SENT : null],
       );
     }
+    // One payer, one service code and one provider, shared by every claim, with
+    // a single 100.00 line each. The earlier queries do not read these columns.
+    await admin.query(`INSERT INTO ${SCHEMA}.insurances (id, name) VALUES (1, 'Synthetic Payer')`);
+    await admin.query(`INSERT INTO ${SCHEMA}.cpt_codes (id, code, description) VALUES (1, '97530', 'Therapeutic activities')`);
+    await admin.query(`INSERT INTO ${SCHEMA}.users (id, first_name, last_name, practice_id, role) VALUES ('prov-1', 'Rowan', 'Example', ${PRACTICE}, 'therapist')`);
+    await admin.query(`INSERT INTO ${SCHEMA}.treatment_sessions (id, therapist_id) VALUES (1, 'prov-1')`);
+    await admin.query(`UPDATE ${SCHEMA}.claims SET insurance_id = 1, session_id = 1`);
+    await admin.query(`INSERT INTO ${SCHEMA}.claim_line_items (claim_id, cpt_code_id, amount) SELECT id, 1, 100 FROM ${SCHEMA}.claims`);
     testDb = drizzle(new Pool({ connectionString: DB_URL, options: `-c search_path=${SCHEMA}` }));
     ({ getDashboardStats, getCollectionRate } = await import('../storage/analytics'));
     ({ getClaimsStatusSummary } = await import('../storage/claims'));
     ({ getClaimCountsByDateRange } = await import('../services/insightsReportService'));
+    practiceAnalytics = await import('../services/practiceAnalyticsService');
   }, 60_000);
 
   afterAll(async () => {
@@ -186,6 +206,36 @@ run('claim rate cohort against real Postgres', () => {
     const rate = await getCollectionRate(PRACTICE);
     expect(rate.totalBilled).toBe(1100);
     expect(rate.totalCollected).toBe(200);
+  });
+
+  it('practice analytics: a voided claim is outside the billed totals, the claim counts and the rates', async () => {
+    const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const end = new Date(Date.now() + 60 * 60 * 1000);
+    // This page counts every row of the practice in the window (it does not
+    // apply the cohort or the demo tag): 16 rows, 2 of them voided, 100.00
+    // each, so 14 claims and 1,400.00 billed. 3 rows are paid, 2 are denied.
+    const NOT_VOIDED = 14;
+
+    const revenue = await practiceAnalytics.getRevenueBreakdown(PRACTICE, start, end);
+    expect(revenue.byPayer).toEqual([expect.objectContaining({ payerName: 'Synthetic Payer', totalBilled: 1400, totalPaid: 300, claimCount: NOT_VOIDED })]);
+    expect(revenue.byCpt).toEqual([expect.objectContaining({ cptCode: '97530', totalBilled: 1400, totalPaid: 300, claimCount: NOT_VOIDED })]);
+    expect(revenue.byProvider).toEqual([expect.objectContaining({ providerId: 'prov-1', totalBilled: 1400, totalPaid: 300, claimCount: NOT_VOIDED })]);
+
+    const [payer] = await practiceAnalytics.getPayerPerformance(PRACTICE, start, end);
+    expect(payer.totalClaims).toBe(NOT_VOIDED);
+    expect(payer.denialRate).toBeCloseTo((2 / NOT_VOIDED) * 100, 1);
+
+    const [provider] = await practiceAnalytics.getProviderProductivity(PRACTICE, start, end);
+    expect(provider.claimsSubmitted).toBe(NOT_VOIDED);
+    expect(provider.avgClaimValue).toBe(100);
+
+    const trends = await practiceAnalytics.getTrendData(PRACTICE, 1);
+    expect(trends.reduce((sum: number, month: any) => sum + month.claimVolume, 0)).toBe(NOT_VOIDED);
+
+    // Already excluded before this change; pinned here with the rest.
+    const metrics = await practiceAnalytics.getClaimMetrics(PRACTICE, start, end);
+    expect(metrics.totalSubmitted).toBe(11);
+    expect(metrics.totalDenied).toBe(2);
   });
 
   it('a rejected claim lowers the paid rate but is not counted as a denial', async () => {
