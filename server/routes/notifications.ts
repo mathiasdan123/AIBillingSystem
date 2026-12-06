@@ -22,6 +22,7 @@ import { isEmailConfigured, sendTestEmail, sendDeniedClaimsReport, type DeniedCl
 import { setDailyReportRecipients, getDailyReportRecipients, generateAndSendWeeklyCancellationReport } from '../scheduler';
 import { exportLimiter } from '../middleware/rate-limiter';
 import { getAuthorizedPracticeId, NO_PRACTICE_RESPONSE } from '../utils/practiceScope';
+import { looksLikeEmail } from '../utils/emailFormat';
 
 const router = Router();
 
@@ -296,8 +297,7 @@ router.post('/reports/email-settings', isAuthenticated, isAdminOrBilling, async 
     const { recipients } = req.body;
     if (!Array.isArray(recipients)) return res.status(400).json({ message: 'Recipients must be an array of email addresses' });
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const invalidEmails = recipients.filter((email: string) => !emailRegex.test(email));
+    const invalidEmails = recipients.filter((email: unknown) => !looksLikeEmail(email));
     if (invalidEmails.length > 0) return res.status(400).json({ message: `Invalid email addresses: ${invalidEmails.join(', ')}` });
 
     setDailyReportRecipients(recipients);

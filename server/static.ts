@@ -30,8 +30,7 @@ export function setStaticCacheHeaders(res: Response, filepath: string): void {
   }
 }
 
-export function serveStatic(app: Express) {
-  const distPath = path.resolve(import.meta.dirname, "public");
+export function serveStatic(app: Express, distPath = path.resolve(import.meta.dirname, "public")) {
 
   if (!fs.existsSync(distPath)) {
     throw new Error(
@@ -52,8 +51,11 @@ export function serveStatic(app: Express) {
 
   // SPA fallback — every unknown URL gets the HTML shell. Must NEVER be
   // cached, or users keep loading a stale shell that points at old bundles.
+  // The shell is read once here: the build output does not change while the
+  // process runs, so the fallback does no file-system work per request.
+  const shell = fs.readFileSync(path.resolve(distPath, "index.html"));
   app.use("*", (_req, res) => {
     res.setHeader("Cache-Control", NO_CACHE);
-    res.sendFile(path.resolve(distPath, "index.html"));
+    res.type("html").send(shell);
   });
 }
