@@ -1037,38 +1037,107 @@ const ROLE_OPENERS: Record<string, string> = {
  */
 // Overloads: tests / callers passing `asString: true` get a plain string;
 // the default returns the cache-friendly array form.
-/** Longest page title and page path carried into the assistant's context. */
-export const MAX_PAGE_TITLE_LENGTH = 120;
-export const MAX_PAGE_PATH_LENGTH = 200;
-
-function cleanPageText(value: unknown, maxLength: number): string | null {
-  if (typeof value !== 'string') return null;
-  const cleaned = value
-    .slice(0, maxLength * 4)
-    // Control characters and line or paragraph separators become a space, so
-    // the value always stays on the one line it is written to.
-    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLength)
-    .trim();
-  return cleaned || null;
-}
+/**
+ * Pages the assistant can be told the user is on, by URL path prefix. The
+ * browser reports its path; the text that reaches the model is the label and
+ * prefix written here, never the request's own text. A path with no entry
+ * gives no page line.
+ */
+const PAGE_LABELS: ReadonlyArray<{ prefix: string; label: string }> = [
+  { prefix: '/', label: 'Dashboard' },
+  { prefix: '/claims', label: 'Claims' },
+  { prefix: '/appeals', label: 'Appeals' },
+  { prefix: '/billing-tasks', label: 'Billing Tasks' },
+  { prefix: '/revenue-at-risk', label: 'Revenue at Risk' },
+  { prefix: '/biller-cockpit', label: 'Biller Cockpit' },
+  { prefix: '/waitlist', label: 'Waitlist' },
+  { prefix: '/front-desk', label: 'Front Desk' },
+  { prefix: '/reviews', label: 'Reviews' },
+  { prefix: '/online-booking', label: 'Online Booking Settings' },
+  { prefix: '/telehealth', label: 'Telehealth' },
+  { prefix: '/messages', label: 'Messages' },
+  { prefix: '/patients', label: 'Patients' },
+  { prefix: '/intake', label: 'Patient Intake' },
+  { prefix: '/calendar', label: 'Calendar' },
+  { prefix: '/scheduling-insights', label: 'Scheduling Insights' },
+  { prefix: '/soap-notes', label: 'SOAP Notes' },
+  { prefix: '/session-recorder', label: 'Session Recorder' },
+  { prefix: '/outcome-measures', label: 'Outcome Measures' },
+  { prefix: '/surveys', label: 'Surveys' },
+  { prefix: '/treatment-plans', label: 'Treatment Plans' },
+  { prefix: '/evaluations', label: 'Initial Evaluation' },
+  { prefix: '/accounting', label: 'Accounting' },
+  { prefix: '/analytics', label: 'Analytics' },
+  { prefix: '/benchmarking', label: 'Benchmarking' },
+  { prefix: '/reports', label: 'Reports' },
+  { prefix: '/reports/days-to-note-completion', label: 'Days to Note Completion Report' },
+  { prefix: '/reports/cancellations', label: 'Cancellations Report' },
+  { prefix: '/reports/timely-filing', label: 'Timely Filing Report' },
+  { prefix: '/reports/adjustments', label: 'Adjustments Report' },
+  { prefix: '/reports/intake-completion', label: 'Intake Completion Report' },
+  { prefix: '/reports/referrals', label: 'Referrals by Month Report' },
+  { prefix: '/reports/unverified-benefits', label: 'Unverified Benefits Report' },
+  { prefix: '/reports/capacity-utilization', label: 'Capacity Utilization Report' },
+  { prefix: '/reports/patient-credits', label: 'Patient Credits Report' },
+  { prefix: '/reports/operations', label: 'Operations Report' },
+  { prefix: '/expenses', label: 'Expenses' },
+  { prefix: '/settings', label: 'Settings' },
+  { prefix: '/data-upload', label: 'Data Upload' },
+  { prefix: '/payer-management', label: 'Payer Management' },
+  { prefix: '/payer-enrollments', label: 'Payer Enrollments' },
+  { prefix: '/insurance-rates', label: 'Insurance Rates' },
+  { prefix: '/reimbursement', label: 'Reimbursement' },
+  { prefix: '/remittance', label: 'Remittance' },
+  { prefix: '/deposits', label: 'Deposits' },
+  { prefix: '/payer-contracts', label: 'Payer Contracts' },
+  { prefix: '/ai-insights', label: 'AI Insights' },
+  { prefix: '/therapist-productivity', label: 'Therapist Productivity' },
+  { prefix: '/subscription', label: 'Subscription and Billing' },
+  { prefix: '/breach-incidents', label: 'Breach Incidents' },
+  { prefix: '/compliance', label: 'Compliance Dashboard' },
+  { prefix: '/hipaa-compliance', label: 'HIPAA Compliance' },
+  { prefix: '/sso-settings', label: 'SSO Settings' },
+  { prefix: '/data-export', label: 'Data Export' },
+  { prefix: '/data-import', label: 'Data Import' },
+  { prefix: '/daily-report', label: 'Daily Report' },
+  { prefix: '/insights-report', label: 'Insights Report' },
+  { prefix: '/credentialing', label: 'Credentialing' },
+  { prefix: '/maintenance-windows', label: 'Maintenance Windows' },
+  { prefix: '/interventions-library', label: 'Interventions Library' },
+  { prefix: '/support-tickets', label: 'Support Tickets' },
+  { prefix: '/cost-dashboard', label: 'Cost Dashboard' },
+  { prefix: '/notification-settings', label: 'Notification Settings' },
+  { prefix: '/notification-templates', label: 'Notification Templates' },
+  { prefix: '/stedi-readiness', label: 'Clearinghouse Readiness' },
+  { prefix: '/provider-profile', label: 'Provider Profile' },
+  { prefix: '/payer-mapping', label: 'Payer Mapping' },
+  { prefix: '/enrollment-overview', label: 'Enrollment Overview' },
+  { prefix: '/recovery-ledger', label: 'Recovery Ledger' },
+  { prefix: '/mcp-setup', label: 'Tool Server Setup' },
+  { prefix: '/onboarding', label: 'Onboarding' },
+  { prefix: '/billing-guide', label: 'Billing Guide' },
+  { prefix: '/locations', label: 'Locations' },
+].sort((a, b) => b.prefix.length - a.prefix.length);
 
 /**
- * The page the user is on, as the browser reports it: a short single-line
- * title and a URL path. Anything else is dropped.
+ * The page the user is on, as the browser reports its path. Only the path is
+ * read, and only to choose a row of PAGE_LABELS: the title and path returned
+ * are that row's own text, so nothing the request carries is written into the
+ * prompt. The client's page title is not used.
  */
 export function cleanPageContext(
   pageContext: unknown,
 ): { path: string | null; title: string | null } | null {
   if (!pageContext || typeof pageContext !== 'object') return null;
-  const { path: rawPath, title: rawTitle } = pageContext as { path?: unknown; title?: unknown };
-  const path = cleanPageText(rawPath, MAX_PAGE_PATH_LENGTH);
-  return {
-    path: path && /^\/[A-Za-z0-9/_\-.~%]*$/.test(path) ? path : null,
-    title: cleanPageText(rawTitle, MAX_PAGE_TITLE_LENGTH),
-  };
+  const { path: rawPath } = pageContext as { path?: unknown };
+  if (typeof rawPath !== 'string') return { path: null, title: null };
+  const requested = rawPath.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
+  for (const page of PAGE_LABELS) {
+    const matches =
+      page.prefix === '/' ? requested === '/' : requested === page.prefix || requested.startsWith(`${page.prefix}/`);
+    if (matches) return { path: page.prefix, title: page.label };
+  }
+  return { path: null, title: null };
 }
 
 export function buildSystemPrompt(opts: {
