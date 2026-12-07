@@ -125,6 +125,18 @@ describe('buildSystemPrompt', () => {
     }
   });
 
+  it('answers at once for a very long path, with no page line', () => {
+    const started = Date.now();
+    for (const path of ['/' + '/'.repeat(5_000_000), '/patients' + '/'.repeat(5_000_000) + 'x']) {
+      expect(cleanPageContext({ path })).toEqual({ path: null, title: null });
+    }
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it('accepts several trailing slashes', () => {
+    expect(cleanPageContext({ path: '/calendar///' })).toEqual({ path: '/calendar', title: 'Calendar' });
+  });
+
   it('accepts a trailing slash and the root path', () => {
     expect(buildSystemPrompt({ asString: true, pageContext: { path: '/calendar/' } })).toMatch(/Current page: Calendar \(\/calendar\)/);
     expect(buildSystemPrompt({ asString: true, pageContext: { path: '/' } })).toMatch(/Current page: Dashboard \(\/\)/);

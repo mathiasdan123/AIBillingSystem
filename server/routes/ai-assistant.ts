@@ -1130,8 +1130,12 @@ export function cleanPageContext(
 ): { path: string | null; title: string | null } | null {
   if (!pageContext || typeof pageContext !== 'object') return null;
   const { path: rawPath } = pageContext as { path?: unknown };
-  if (typeof rawPath !== 'string') return { path: null, title: null };
-  const requested = rawPath.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
+  // No page path is anywhere near this long; refuse before any processing.
+  if (typeof rawPath !== 'string' || rawPath.length > 200) return { path: null, title: null };
+  let requested = rawPath.split(/[?#]/)[0];
+  // Drop trailing slashes (a loop, not a pattern, so long runs cost nothing extra).
+  while (requested.length > 1 && requested.endsWith('/')) requested = requested.slice(0, -1);
+  if (requested === '') requested = '/';
   for (const page of PAGE_LABELS) {
     const matches =
       page.prefix === '/' ? requested === '/' : requested === page.prefix || requested.startsWith(`${page.prefix}/`);
