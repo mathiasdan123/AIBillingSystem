@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { clearSensitiveStorage } from '@/lib/clearSensitiveStorage';
+import { pingSession } from '@/lib/sessionKeepAlive';
 
 const IDLE_TIMEOUT = 25 * 60 * 1000; // 25 minutes
 const WARNING_DURATION = 5 * 60 * 1000; // 5 minutes
@@ -38,6 +39,8 @@ export function useIdleTimeout() {
   }, []);
 
   const dismissWarning = useCallback(() => {
+    // The user chose to stay: refresh the server session now, not at the next throttle tick.
+    pingSession(true);
     resetTimer();
   }, [resetTimer]);
 
@@ -45,6 +48,7 @@ export function useIdleTimeout() {
     const events = ['mousedown', 'mousemove', 'keypress', 'scroll', 'touchstart', 'click'];
     const handleActivity = () => {
       if (!showWarning) {
+        pingSession();
         resetTimer();
       }
     };

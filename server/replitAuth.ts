@@ -26,9 +26,18 @@ if (isProduction) {
   console.log('Running in production mode with local authentication');
 }
 
+// Production: 30-minute rolling idle lifetime (each request resets it). The
+// browser keeps an active user's session alive with a light ping (see
+// client/src/lib/sessionKeepAlive.ts). Development: 1 week.
+export const PRODUCTION_SESSION_TTL_MS = 30 * 60 * 1000;
+export const DEVELOPMENT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function getSessionTtlMs(production: boolean): number {
+  return production ? PRODUCTION_SESSION_TTL_MS : DEVELOPMENT_SESSION_TTL_MS;
+}
+
 export function getSession() {
-  // 8-hour session timeout in production (matches MFA timeout), 1 week in dev
-  const sessionTtl = isProduction ? 8 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000;
+  const sessionTtl = getSessionTtlMs(isProduction);
 
   // Use memory store for development to avoid PostgreSQL session store issues
   if (isLocalDev) {
