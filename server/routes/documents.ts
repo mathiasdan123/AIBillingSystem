@@ -15,6 +15,7 @@ import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { DOCUMENT_FILE_TYPES } from '@shared/schema';
 import * as documentService from '../services/documentService';
 import logger from '../services/logger';
+import { storage } from '../storage';
 
 const router = Router();
 
@@ -95,6 +96,12 @@ router.post('/patient/:patientId', isAuthenticated, async (req: any, res) => {
 
     if (isNaN(patientId)) {
       return res.status(400).json({ message: 'Invalid patient ID' });
+    }
+
+    // The patient must be a patient of the caller's practice. Anyone else reads like a missing one.
+    const patient = await storage.getPatient(patientId);
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
     }
 
     const { fileName, fileType, fileSize, mimeType, storagePath, notes } = req.body;

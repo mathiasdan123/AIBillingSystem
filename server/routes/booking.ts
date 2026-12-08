@@ -17,6 +17,7 @@ import logger from '../services/logger';
 import { zonedInstant } from '../utils/timezone';
 import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
+import { userInPractice } from '../utils/practiceUser';
 import { db } from '../db';
 import { therapistAvailability, therapistTimeOff } from '@shared/schema';
 import { and, eq } from 'drizzle-orm';
@@ -103,14 +104,19 @@ router.delete('/booking/appointment-types/:id', isAuthenticated, isAdminOrBillin
 
 // ==================== THERAPIST AVAILABILITY ====================
 
+/** A therapist that is missing, or belongs to another practice. */
+const THERAPIST_NOT_FOUND = { message: 'Therapist not found' };
+
 router.get('/booking/availability', isAuthenticated, async (req: any, res) => {
   try {
     const therapistId = req.query.therapistId as string;
+    const practiceId = getAuthorizedPracticeId(req);
     if (therapistId) {
+      // The therapist must be a user of the caller's practice; anyone else reads like a missing one.
+      if (!(await userInPractice(therapistId, practiceId))) return res.status(404).json(THERAPIST_NOT_FOUND);
       const availability = await storage.getTherapistAvailability(therapistId);
       res.json(availability);
     } else {
-      const practiceId = getAuthorizedPracticeId(req);
       const availability = await storage.getPracticeAvailability(practiceId);
       res.json(availability);
     }
@@ -122,7 +128,9 @@ router.get('/booking/availability', isAuthenticated, async (req: any, res) => {
 
 router.post('/booking/availability', isAuthenticated, async (req: any, res) => {
   try {
-    const data = { ...req.body, practiceId: getAuthorizedPracticeId(req) };
+    const practiceId = getAuthorizedPracticeId(req);
+    if (!(await userInPractice(req.body?.therapistId, practiceId))) return res.status(404).json(THERAPIST_NOT_FOUND);
+    const data = { ...req.body, practiceId };
     const availability = await storage.setTherapistAvailability(data);
     res.json(availability);
   } catch (error) {
@@ -154,6 +162,7 @@ router.delete('/booking/availability/:id', isAuthenticated, async (req: any, res
 router.get('/booking/time-off', isAuthenticated, async (req: any, res) => {
   try {
     const therapistId = req.query.therapistId as string;
+    if (!(await userInPractice(therapistId, getAuthorizedPracticeId(req)))) return res.status(404).json(THERAPIST_NOT_FOUND);
     const startDate = req.query.startDate ? new Date(req.query.startDate as string) : undefined;
     const endDate = req.query.endDate ? new Date(req.query.endDate as string) : undefined;
     const timeOff = await storage.getTherapistTimeOff(therapistId, startDate, endDate);
@@ -166,7 +175,9 @@ router.get('/booking/time-off', isAuthenticated, async (req: any, res) => {
 
 router.post('/booking/time-off', isAuthenticated, async (req: any, res) => {
   try {
-    const data = { ...req.body, practiceId: getAuthorizedPracticeId(req) };
+    const practiceId = getAuthorizedPracticeId(req);
+    if (!(await userInPractice(req.body?.therapistId, practiceId))) return res.status(404).json(THERAPIST_NOT_FOUND);
+    const data = { ...req.body, practiceId };
     const timeOff = await storage.addTherapistTimeOff(data);
     res.json(timeOff);
   } catch (error) {

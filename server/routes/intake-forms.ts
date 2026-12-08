@@ -12,6 +12,7 @@ import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
 import { callerUserId } from '../utils/callerUser';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { storage } from '../storage';
 import logger from '../services/logger';
 import {
   createTemplate,
@@ -146,7 +147,14 @@ router.post('/submissions', isAuthenticated, async (req: any, res) => {
       return res.status(400).json({ message: 'templateId, patientId, and responses are required' });
     }
 
-    const submission = await submitForm(templateId, practiceId, patientId, responses);
+    // The patient must be a patient of the caller's practice. Anyone else reads like a missing one.
+    const patientRef = typeof patientId === 'number' ? patientId : typeof patientId === 'string' && /^\d+$/.test(patientId) ? Number(patientId) : NaN;
+    const patient = Number.isSafeInteger(patientRef) ? await storage.getPatient(patientRef) : undefined;
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+
+    const submission = await submitForm(templateId, practiceId, patientRef, responses);
     res.status(201).json(submission);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
