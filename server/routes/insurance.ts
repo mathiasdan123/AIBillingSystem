@@ -22,6 +22,7 @@ import { z } from 'zod';
 // pdf-parse imported dynamically to avoid pdfjs-dist DOMMatrix crash at startup in Node.js
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
 import { parsePlanDocument, parsePlanDocumentFromPDF, benefitsToInsertFormat } from '../services/planDocumentParser';
@@ -132,7 +133,7 @@ router.post('/insurance-cards/scan', isAuthenticated, async (req: any, res) => {
       });
     }
     logger.info('Insurance card scanned (non-scoped)', {
-      userId: req.user?.id,
+      userId: callerUserId(req),
       confidence: result.confidence,
       processingTimeMs: result.processingTimeMs,
     });
@@ -688,7 +689,8 @@ router.patch('/eligibility-alerts/:id', isAuthenticated, async (req: any, res) =
 router.post('/eligibility-alerts/:id/acknowledge', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const alert = await storage.acknowledgeEligibilityAlert(id, userId);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });
     res.json(alert);
@@ -701,7 +703,8 @@ router.post('/eligibility-alerts/:id/acknowledge', isAuthenticated, async (req: 
 router.post('/eligibility-alerts/:id/resolve', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const { notes } = req.body;
     const alert = await storage.resolveEligibilityAlert(id, userId, notes);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });
@@ -715,7 +718,8 @@ router.post('/eligibility-alerts/:id/resolve', isAuthenticated, async (req: any,
 router.post('/eligibility-alerts/:id/dismiss', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const { notes } = req.body;
     const alert = await storage.dismissEligibilityAlert(id, userId, notes);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });

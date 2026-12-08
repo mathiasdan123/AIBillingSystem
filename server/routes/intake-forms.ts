@@ -10,6 +10,7 @@
 
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import logger from '../services/logger';
 import {
@@ -165,7 +166,7 @@ router.post('/submissions/:id/review', isAuthenticated, async (req: any, res) =>
   try {
     const practiceId = getAuthorizedPracticeId(req);
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || req.userId;
+    const userId = callerUserId(req);
 
     if (!userId) {
       return res.status(401).json({ message: 'User not authenticated' });

@@ -63,6 +63,7 @@ import { storage } from '../storage';
 import { db } from '../db';
 import { treatmentInterventions, treatmentPlans } from '@shared/schema';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 import { assertPhiAiAllowed } from '../utils/phiAiGuard';
 import {
@@ -470,7 +471,7 @@ router.post('/goals/:goalId/progress', isAuthenticated, async (req: any, res) =>
     if (hasRef(req.body?.sessionId) && !(await sessionBelongsTo(req.body.sessionId, goal.practiceId, goal.patientId))) {
       return res.status(404).json({ message: 'Session not found' });
     }
-    const note = await storage.createGoalProgressNote({ ...req.body, goalId, therapistId: req.user?.id });
+    const note = await storage.createGoalProgressNote({ ...req.body, goalId, therapistId: callerUserId(req) ?? undefined });
     res.status(201).json(note);
   } catch (error) {
     logger.error('Error creating progress note', { error: error instanceof Error ? error.message : String(error) });

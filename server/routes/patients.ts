@@ -22,6 +22,7 @@
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import { validate } from '../middleware/validate';
 import { requirePatientConsent } from '../middleware/consentCheck';
 import { createPatientSchema } from '../validation/schemas';
@@ -813,7 +814,7 @@ router.post('/:id/send-intake-invite', isAuthenticated, async (req: any, res) =>
     logger.info('Intake invite sent', {
       patientId,
       practiceId: patient.practiceId,
-      sentBy: req.user?.id,
+      sentBy: callerUserId(req),
     });
 
     res.json({

@@ -30,6 +30,7 @@
 import { Router } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 
 const router = Router();
@@ -349,7 +350,7 @@ router.post('/reviews/google/:id/generate-response', isAuthenticated, async (req
 router.post('/reviews/google/:id/respond', isAuthenticated, async (req: any, res) => {
   try {
     const { finalResponse } = req.body;
-    const userId = req.user?.id;
+    const userId = callerUserId(req) ?? undefined;
 
     const review = await storage.updateGoogleReview(parseInt(req.params.id), {
       finalResponse,
@@ -703,7 +704,7 @@ router.patch('/feedback/:id', isAuthenticated, async (req: any, res) => {
 // Mark feedback as addressed
 router.post('/feedback/:id/address', isAuthenticated, async (req: any, res) => {
   try {
-    const userId = req.user?.id;
+    const userId = callerUserId(req) ?? undefined;
     const { addressNotes } = req.body;
 
     const feedback = await storage.updatePatientFeedback(parseInt(req.params.id), {
