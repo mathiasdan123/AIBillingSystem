@@ -4,6 +4,7 @@ import { baaRecords } from '@shared/schema';
 import { eq, and } from 'drizzle-orm';
 import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
+import { stripImmutable } from '../utils/sanitizeUpdate';
 
 // Helper to get practice ID from authenticated user.
 //
@@ -38,8 +39,11 @@ function getAuthorizedPracticeId(req: any): number | undefined {
 // by a field they didn't mean to touch (the client UI only shows the
 // checkbox to platform admins in the first place).
 function sanitizeBaaBody(req: any, body: any): any {
-  if (req.isPlatformAdmin) return body;
-  const { isPlatformWide, ...rest } = body;
+  // Tenant and identity columns never come from the body; the create route
+  // sets practiceId itself and an update must not move a record.
+  const safe: any = stripImmutable(body ?? {});
+  if (req.isPlatformAdmin) return safe;
+  const { isPlatformWide, ...rest } = safe;
   return rest;
 }
 

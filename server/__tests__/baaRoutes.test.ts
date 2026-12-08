@@ -242,5 +242,31 @@ describe('BAA routes', () => {
       expect(res.status).toBe(200);
       expect(storageStub.deleteBaaRecord).toHaveBeenCalledWith(5);
     });
+
+    it('PATCH never moves a record to another practice via practiceId in the body', async () => {
+      storageStub.getBaaRecordById.mockResolvedValue({ id: 5, practiceId: 2, vendorName: 'Stedi', isPlatformWide: false });
+
+      const res = await request(makeApp()).patch('/api/baa/5').send({ status: 'active', practiceId: 999, id: 77 });
+
+      expect(res.status).toBe(200);
+      expect(storageStub.updateBaaRecord).toHaveBeenCalledWith(5, { status: 'active' });
+    });
+
+    it('PATCH by a platform admin also cannot change practiceId', async () => {
+      authContext.current.isPlatformAdmin = true;
+      storageStub.getBaaRecordById.mockResolvedValue({ id: 5, practiceId: 2, vendorName: 'Stedi', isPlatformWide: false });
+
+      const res = await request(makeApp()).patch('/api/baa/5').send({ isPlatformWide: true, practiceId: 999 });
+
+      expect(res.status).toBe(200);
+      expect(storageStub.updateBaaRecord).toHaveBeenCalledWith(5, { isPlatformWide: true });
+    });
+
+    it('POST still files the record under the caller\'s practice', async () => {
+      const res = await request(makeApp()).post('/api/baa').send({ vendorName: 'X', practiceId: 999 });
+
+      expect(res.status).toBe(201);
+      expect(storageStub.createBaaRecord).toHaveBeenCalledWith(expect.objectContaining({ vendorName: 'X', practiceId: 2 }));
+    });
   });
 });

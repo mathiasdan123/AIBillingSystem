@@ -34,6 +34,7 @@ import { createFileValidator, FileValidationContexts } from '../middleware/file-
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { requireFinancialRole } from '../middleware/financial-access';
 import { getAuthorizedPracticeId, callerPracticeOrRefuse } from '../utils/practiceScope';
+import { stripImmutable } from '../utils/sanitizeUpdate';
 import { MAX_FEE_SCHEDULE_ROWS } from '../services/reimbursementOptimizer';
 
 const router = Router();
@@ -1086,7 +1087,7 @@ router.patch('/patients/:patientId/plan-benefits/:benefitsId', isAuthenticated, 
     if (!existingBenefits.some((b: any) => b.id === benefitsId)) {
       return res.status(404).json({ error: 'Plan benefits record not found for this patient' });
     }
-    const updated = await storage.updatePlanBenefits(benefitsId, req.body);
+    const updated = await storage.updatePlanBenefits(benefitsId, stripImmutable(req.body ?? {}));
     res.json({ success: true, benefits: updated });
   } catch (error) {
     logger.error('Error updating plan benefits', { error: error instanceof Error ? error.message : String(error) });

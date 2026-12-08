@@ -37,6 +37,7 @@ import {
   stripUnsupportedAppealAssertions,
 } from '../services/appealGroundingService';
 import logger from '../services/logger';
+import { stripImmutable } from '../utils/sanitizeUpdate';
 import { recordClaimEvent, clip } from '../services/claimEventService';
 
 const router = Router();
@@ -434,7 +435,8 @@ router.post('/appeals', isAuthenticated, async (req: any, res) => {
 router.patch('/appeals/:id', isAuthenticated, async (req: any, res) => {
   try {
     const appealId = parseInt(req.params.id);
-    const updates = req.body;
+    // Tenant and identity columns are never taken from the body.
+    const updates: Record<string, any> = stripImmutable(req.body ?? {});
 
     // A letter is a few thousand characters. Anything near the scan cap is
     // not a letter; refuse it before any lookup or readiness scan runs.
@@ -449,6 +451,17 @@ router.patch('/appeals/:id', isAuthenticated, async (req: any, res) => {
 
     const existingAppeal = await loadAppealForCaller(req, res, appealId);
     if (!existingAppeal) return;
+
+    // Re-pointing an appeal at another claim needs that claim to be the
+    // caller's own; a foreign claim answers exactly like a missing one.
+    if ('claimId' in updates && updates.claimId !== existingAppeal.claimId) {
+      const newClaimId = Number(updates.claimId);
+      const newClaim = Number.isInteger(newClaimId) && newClaimId > 0 ? await storage.getClaim(newClaimId) : undefined;
+      if (!newClaim || newClaim.practiceId !== existingAppeal.practiceId) {
+        return res.status(404).json({ message: 'Claim not found' });
+      }
+      updates.claimId = newClaimId;
+    }
 
     // Don't allow updates to resolved appeals
     if (['won', 'lost', 'partial'].includes(existingAppeal.status) &&
