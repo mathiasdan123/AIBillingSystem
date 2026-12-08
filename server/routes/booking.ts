@@ -10,6 +10,7 @@
  * - /api/appointment-requests/* - Admin appointment request management
  */
 
+import { stripImmutable } from '../utils/sanitizeUpdate';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -218,7 +219,7 @@ router.get('/booking/settings', isAuthenticated, async (req: any, res) => {
 
 router.post('/booking/settings', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const data = { ...req.body, practiceId: getAuthorizedPracticeId(req) };
+    const data = { ...stripImmutable(req.body ?? {}), practiceId: getAuthorizedPracticeId(req) };
     const settings = await storage.upsertBookingSettings(data);
     res.json(settings);
   } catch (error) {

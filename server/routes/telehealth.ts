@@ -18,6 +18,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { stripImmutable } from '../utils/sanitizeUpdate';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -64,7 +65,7 @@ router.get('/telehealth/settings', isAuthenticated, async (req: any, res) => {
 // Save telehealth settings
 router.post('/telehealth/settings', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const data = { ...req.body, practiceId: getAuthorizedPracticeId(req) };
+    const data = { ...stripImmutable(req.body ?? {}), practiceId: getAuthorizedPracticeId(req) };
     const settings = await storage.upsertTelehealthSettings(data);
     res.json(settings);
   } catch (error) {
