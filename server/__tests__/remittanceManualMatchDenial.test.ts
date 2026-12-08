@@ -21,7 +21,7 @@ import request from 'supertest';
 const H = vi.hoisted(() => ({
   state: {
     remittance: null as any, lineItem: null as any, claim: null as any, events: [] as any[],
-    allLines: [] as any[], lineUpdates: [] as any[], remitUpdates: [] as any[], failLineUpdateMatching: null as null | ((values: any) => boolean),
+    allLines: [] as any[], postings: [] as any[], lineUpdates: [] as any[], remitUpdates: [] as any[], failLineUpdateMatching: null as null | ((values: any) => boolean),
   },
   postPayment: vi.fn(),
   applyDenial: vi.fn(),
@@ -71,6 +71,7 @@ vi.mock('../db', async () => {
     }
     if (table === schema.claims) return s.claim ? [s.claim] : [];
     if (table === schema.claimEvents) return s.events;
+    if (table === schema.paymentPostings) return s.postings;
     return [];
   };
   const builder = () => {
@@ -80,6 +81,7 @@ vi.mock('../db', async () => {
       from: (t: any) => ((table = t), b),
       where: (c: any) => ((cond = c), b),
       limit: () => b,
+      orderBy: () => b,
       then: (resolve: any, reject: any) => Promise.resolve(rowsFor(table, cond)).then(resolve, reject),
     };
     return b;
@@ -165,6 +167,7 @@ beforeEach(() => {
   H.state.lineItem = DENIED_LINE();
   H.state.events = [];
   H.state.allLines = [];
+  H.state.postings = [];
   H.state.lineUpdates = [];
   H.state.remitUpdates = [];
   H.state.failLineUpdateMatching = null;
@@ -484,5 +487,57 @@ describe('POST /api/remittance/:id/auto-match reports denial retries even with n
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ total: 0, denialsApplied: 1, denialFailures: [{ claimId: 74, lineItemId: 33, error: 'AI generator unavailable' }], linesNeedingReview: [{ lineItemId: 34 }] });
     expect(res.body.message).toMatch(/No unmatched line items to process\. 1 payer denial\(s\) could not be applied .*Retry denial button.* 1 matched line\(s\) need manual review: their posting could not be confirmed by this flow/);
+  });
+});
+
+// ---------------------------------------------------------------- takeback (CLP02 22)
+describe('a takeback line (CLP02 22) is never posted; it goes to manual review with the original payment beside it', () => {
+  const TAKEBACK = () => ({
+    ...PAID_LINE(), id: 40, claimStatusCode: '22', paidAmount: '-160.00', adjustmentAmount: '0.00', patientResponsibility: '0.00',
+  });
+  const ORIGINAL = { id: 9, paymentDate: '2026-10-02', paymentAmount: '160.00', adjustmentAmount: '90.00', patientResponsibility: '40.00', checkNumber: 'CHK-OLD', payerName: 'Aetna QA Synthetic', source: 'era', reversed: false };
+
+  it('manual match links the line but posts nothing and applies no denial', async () => {
+    H.state.lineItem = TAKEBACK();
+
+    const res = await match(40);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ reversal: true, needsReview: true, postingConfirmed: false });
+    expect(res.body.message).toMatch(/Nothing was posted/);
+    expect(H.postPayment).not.toHaveBeenCalled();
+    expect(H.applyDenial).not.toHaveBeenCalled();
+    expect(H.state.lineUpdates).toHaveLength(1);
+    expect(H.state.lineUpdates[0]).toMatchObject({ claimId: 73, status: 'matched', matchType: 'manual' });
+    // No posting marker is written, so the line stays "needs manual review" and the remittance is not processed.
+    expect(H.state.lineUpdates[0].autoPostedAt).toBeUndefined();
+    expect(H.state.lineUpdates[0].denialError).toBeUndefined();
+    expect(H.state.remitUpdates).toHaveLength(0);
+  });
+
+  it('a matched takeback line reads as needing review, not as a confirmed posting', async () => {
+    H.state.remittance = { ...H.state.remittance, lineItems: [{ ...TAKEBACK(), status: 'matched', claimId: 73, matchType: 'manual', autoPostedAt: null }] };
+    H.state.postings = [ORIGINAL];
+
+    const res = await request(makeApp()).get('/api/remittance/500');
+
+    expect(res.status).toBe(200);
+    const line = res.body.lineItems[0];
+    expect(line).toMatchObject({ postingConfirmed: false, needsReview: true });
+    expect(line.reversal.text).toMatch(/Nothing was posted/);
+    expect(line.reversal.reversalAmount).toBe('-160.00');
+    expect(line.reversal.originalPayments).toEqual([
+      expect.objectContaining({ id: 9, paymentAmount: '160.00', checkNumber: 'CHK-OLD', reversed: false }),
+    ]);
+  });
+
+  it('an unmatched takeback line carries no original payments yet; an ordinary line carries no reversal block', async () => {
+    H.state.remittance = { ...H.state.remittance, lineItems: [{ ...TAKEBACK() }, { ...PAID_LINE(), id: 41 }] };
+    H.state.postings = [ORIGINAL];
+
+    const res = await request(makeApp()).get('/api/remittance/500');
+
+    expect(res.body.lineItems[0].reversal).toMatchObject({ originalPayments: null });
+    expect(res.body.lineItems[1].reversal).toBeNull();
   });
 });

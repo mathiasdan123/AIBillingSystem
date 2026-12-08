@@ -41,6 +41,7 @@ import { z } from "zod";
 import { DemoBadge } from "@/components/DemoBadge";
 import InsuranceEditDialog from "@/components/InsuranceEditDialog";
 import DenialTriageCard from "@/components/DenialTriageCard";
+import ContractualBillOption from "@/components/ContractualBillOption";
 import AddPayerDialog from "@/components/AddPayerDialog";
 import { Icd10Combobox } from "@/components/Icd10Combobox";
 
@@ -958,6 +959,8 @@ export function ClaimFullDetail({ claim: claimProp, lineItems, loadingLineItems,
 
         {/* What the denial reads as, and the suggested next step. */}
         <DenialTriageCard claimId={claim.id} claimStatus={claim.status} />
+        {/* Opt-in, off by default: bill the patient part of a CO-45 adjustment. */}
+        <ContractualBillOption claimId={claim.id} claimStatus={claim.status} />
 
         {/* Clearinghouse Details */}
         {(claim.clearinghouseClaimId || claim.clearinghouseStatus) && (

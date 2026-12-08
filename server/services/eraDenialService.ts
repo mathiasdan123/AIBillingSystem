@@ -118,6 +118,19 @@ export function isDeniedRemittanceLine(line: RemittanceLineLike): boolean {
   return String(line.claimStatusCode ?? '').trim() === CLAIM_STATUS_DENIED;
 }
 
+/**
+ * A line is a reversal (takeback) when the payer said so in CLP02 22: money
+ * the payer is taking back from an earlier payment. It is never posted by the
+ * auto path or the manual match: a person compares it with the original
+ * payment first.
+ */
+export function isReversalRemittanceLine(line: RemittanceLineLike): boolean {
+  return String(line.claimStatusCode ?? '').trim() === '22';
+}
+
+export const REVERSAL_REVIEW_TEXT =
+  'The payer reversed an earlier payment (takeback). Nothing was posted. Compare it with the original payment, then reverse or adjust the posting by hand.';
+
 /** The denial reason as the claim and the appeal generator see it. */
 export function denialReasonForLine(line: RemittanceLineLike): string {
   const entries = adjustmentReasonCodeEntries(line);

@@ -98,6 +98,19 @@ describe('the rule table, from synthetic 835 files', () => {
     expect(triage835('1', [['CO', '45', '40.00'], ['PR', '2', '20.00']])).toMatchObject({ verdict: 'patient_responsibility', mixed: true });
   });
 
+  it.each(['1', '2', '3', '19', '20', '21'])('CO-45 is contractual only when the payer processed the claim (status %s)', (status) => {
+    expect(triageDenial({ claimStatusCode: status, adjustmentReasonCodes: ['CO-45'] }).verdict).toBe('contractual');
+  });
+
+  it.each([['4'], [''], [null], [undefined], ['17'], ['abc']])('CO-45 with claim status %j is NOT waved through as contractual', (status) => {
+    const result = triageDenial({ claimStatusCode: status as any, adjustmentReasonCodes: ['CO-45'] });
+    expect(result.verdict).not.toBe('contractual');
+  });
+
+  it('the contractual next step says the patient is not billed for it', () => {
+    expect(triageDenial({ claimStatusCode: '1', adjustmentReasonCodes: ['CO-45'] }).nextStep).toMatch(/patient is not billed/i);
+  });
+
   it('CO-45 on a claim the payer denied outright is not waved through as contractual', () => {
     const triage = triage835('4', [['CO', '45', '100.00']]);
     expect(triage).toMatchObject({ verdict: 'appeal_candidate', basis: 'unlisted_code' });

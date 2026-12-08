@@ -17,7 +17,7 @@
  */
 
 /** Bump when the table changes, so a stored verdict says which rules produced it. */
-export const DENIAL_TRIAGE_RULES_VERSION = 2;
+export const DENIAL_TRIAGE_RULES_VERSION = 3;
 
 export type DenialVerdict =
   | 'duplicate'
@@ -74,14 +74,19 @@ export interface TriageInput {
   adjustmentReasonCodes?: unknown;
 }
 
-const CLAIM_STATUS_DENIED = '4';
 const CLAIM_STATUS_REVERSAL = '22';
+/**
+ * 835 CLP02 values that mean the payer adjudicated the claim: processed as
+ * primary, secondary or tertiary (1, 2, 3), or processed and forwarded (19, 20,
+ * 21). Denied (4), reversal (22), a missing status or anything else is not.
+ */
+const PROCESSED_STATUSES = new Set(['1', '2', '3', '19', '20', '21']);
 
 interface Rule {
   reasons: string[];
   /** When set, the rule applies to these groups only. A code with no group is accepted. */
   groups?: string[];
-  /** When true, the rule does not apply to a claim the payer denied outright. */
+  /** When true, the rule applies only to a claim the payer processed (see PROCESSED_STATUSES). */
   processedOnly?: boolean;
   verdict: DenialVerdict;
 }
@@ -115,7 +120,7 @@ const VERDICT_TEXT: Record<DenialVerdict, { label: string; nextStep: string }> =
   },
   contractual: {
     label: 'Contractual adjustment',
-    nextStep: 'No action. This is the adjustment agreed with the payer.',
+    nextStep: 'No action. This is the adjustment agreed with the payer. The patient is not billed for it.',
   },
   correct_and_resend: {
     label: 'Correct and resend',
@@ -201,12 +206,12 @@ export function reasonCodesFromText(text: string | null | undefined): string[] {
 
 function verdictForCode(
   code: { group: string | null; reason: string },
-  denied: boolean,
+  processed: boolean,
 ): { verdict: DenialVerdict; listed: boolean } {
   for (const rule of RULES) {
     if (!rule.reasons.includes(code.reason)) continue;
     if (rule.groups && code.group && !rule.groups.includes(code.group)) continue;
-    if (rule.processedOnly && denied) continue;
+    if (rule.processedOnly && !processed) continue;
     return { verdict: rule.verdict, listed: true };
   }
   return { verdict: 'appeal_candidate', listed: false };
@@ -253,10 +258,10 @@ function build(verdict: DenialVerdict, codes: TriageCode[], basis: TriageBasis, 
 /** The verdict for one denial. Pure: same input, same answer. */
 export function triageDenial(input: TriageInput): DenialTriage {
   const status = String(input.claimStatusCode ?? '').trim();
-  const denied = status === CLAIM_STATUS_DENIED;
+  const processed = PROCESSED_STATUSES.has(status);
   const codes: TriageCode[] = normalizeReasonCodes(input.adjustmentReasonCodes).map((c) => ({
     ...c,
-    ...verdictForCode(c, denied),
+    ...verdictForCode(c, processed),
   }));
 
   if (status === CLAIM_STATUS_REVERSAL) return build('takeback', codes, 'claim_status', false);
@@ -305,7 +310,7 @@ const MANUAL_NEXT_STEP: Partial<Record<DenialVerdict, string>> = {
 export function triageFromStored(stored: StoredTriage): DenialTriage {
   const manual = stored.basis === 'manual';
   const text = VERDICT_TEXT[stored.verdict];
-  const codes: TriageCode[] = normalizeReasonCodes(stored.codes).map((c) => ({ ...c, ...verdictForCode(c, true) }));
+  const codes: TriageCode[] = normalizeReasonCodes(stored.codes).map((c) => ({ ...c, ...verdictForCode(c, false) }));
   return {
     verdict: stored.verdict,
     label: text.label,
