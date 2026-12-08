@@ -40,6 +40,9 @@ vi.mock('../storage', () => ({
     getCptCodes: async () => H.cptCodes,
     getIcd10Codes: async () => H.icd10Codes,
     resolvePracticeCptRate: async () => H.rate,
+    // The patient and both providers belong to the caller's practice (1).
+    getPatient: async (id: number) => (id === 10 ? { id: 10, practiceId: 1 } : undefined),
+    getUser: async (id: string) => (['user-123', 'user-999'].includes(id) ? { id, practiceId: 1 } : undefined),
   },
 }));
 vi.mock('../services/superbillService', () => ({

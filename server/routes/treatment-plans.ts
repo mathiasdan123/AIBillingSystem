@@ -28,6 +28,7 @@ import { Router, type Response } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { userInPractice } from '../utils/practiceUser';
 import { hasRef, isOwnedByCaller, parseRefId, sessionBelongsTo } from '../utils/clinicalOwnership';
 import {
   fingerprintGoalSelection,
@@ -129,6 +130,11 @@ router.post('/patients/:id/treatment-plans', isAuthenticated, async (req: any, r
 
     const userId = req.user?.claims?.sub;
 
+    // A named therapist must be a user of the caller's practice.
+    if (hasRef(req.body?.therapistId) && !(await userInPractice(req.body.therapistId, patient.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
+    }
+
     // The plan's practice is the verified patient's practice, never the body's.
     const plan = await storage.createTreatmentPlan({
       ...req.body,
@@ -167,6 +173,10 @@ router.put('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
   try {
     const plan = await loadOwnedPlan(req, res);
     if (!plan) return;
+
+    if (req.body?.therapistId != null && !(await userInPractice(req.body.therapistId, plan.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
+    }
 
     const updated = await storage.updateTreatmentPlan(plan.id, req.body);
     if (!updated) {

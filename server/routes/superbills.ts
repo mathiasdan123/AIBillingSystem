@@ -13,6 +13,9 @@
 import { Router, type Response } from 'express';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { storage } from '../storage';
+import { userInPractice } from '../utils/practiceUser';
+import { parseRefId } from '../utils/clinicalOwnership';
 import {
   generateSuperbill,
   generateFromAppointment,
@@ -207,6 +210,24 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
 
     if (!patientId || !providerId || !dateOfService || !diagnosisCodes || !procedureCodes || !totalAmount) {
       return res.status(400).json({ message: 'Missing required fields: patientId, providerId, dateOfService, diagnosisCodes, procedureCodes, totalAmount' });
+    }
+
+    // Patient, provider and appointment must belong to the caller's practice.
+    // Anyone else's reads exactly like a record that does not exist.
+    const patientRef = parseRefId(patientId);
+    const patient = patientRef === null ? undefined : await storage.getPatient(patientRef);
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+    if (!(await userInPractice(providerId, practiceId))) {
+      return res.status(404).json({ message: 'Provider not found' });
+    }
+    if (appointmentId !== undefined && appointmentId !== null) {
+      const appointmentRef = parseRefId(appointmentId);
+      const appointment = appointmentRef === null ? undefined : await storage.getAppointment(appointmentRef);
+      if (!appointment || appointment.practiceId !== practiceId) {
+        return res.status(404).json({ message: 'Appointment not found' });
+      }
     }
 
     const superbill = await generateSuperbill(practiceId, {
