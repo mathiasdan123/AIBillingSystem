@@ -370,9 +370,14 @@ describe('POST /api/referral-sources', () => {
     expect(created(mockStorage.createReferralSource)).toEqual({ ...DESCRIPTIVE, practiceId: OWN });
   });
 
-  it("a body that is not an object files nothing but the caller's practice", async () => {
-    expect((await request(app).post('/api/referral-sources').send(['name', 'x'])).status).toBe(201);
-    expect(created(mockStorage.createReferralSource)).toEqual({ practiceId: OWN });
+  it('a body that is not an object, or lacks type or name, is a 400 and nothing is filed', async () => {
+    for (const body of [['name', 'x'], {}, { type: 'provider' }, { name: 'Synthetic Clinic' }, { type: '', name: 'x' }, { type: 'provider', name: '   ' }, { type: 12, name: 'x' }, { type: 'provider', name: 'n'.repeat(256) }]) {
+      const res = await request(app).post('/api/referral-sources').send(body);
+      expect(res.status, JSON.stringify(body).slice(0, 50)).toBe(400);
+      expect(res.body).toEqual({ message: 'type and name are required, and name is at most 255 characters' });
+    }
+    expect(mockStorage.createReferralSource).not.toHaveBeenCalled();
+    expect((await request(app).post('/api/referral-sources').send({ type: 'provider', name: 'n'.repeat(255) })).status).toBe(201);
   });
 });
 
@@ -389,20 +394,41 @@ describe('POST /api/referrals', () => {
 
   it('who last changed the status, and when, is not taken from the body', async () => {
     for (const extra of [{ statusUpdatedBy: 'own-therapist' }, { statusUpdatedBy: 'their-therapist', statusUpdatedAt: '2001-01-01T00:00:00Z' }]) {
-      const res = await request(app).post('/api/referrals').send({ direction: 'incoming', reason: 'synthetic', ...extra });
+      const res = await request(app).post('/api/referrals').send({ direction: 'incoming', reason: 'synthetic', referralDate: '2027-02-01', ...extra });
       expect(res.status).toBe(201);
-      expect(created(mockStorage.createReferral)).toEqual({ direction: 'incoming', reason: 'synthetic', practiceId: OWN });
+      expect(created(mockStorage.createReferral)).toEqual({ direction: 'incoming', reason: 'synthetic', referralDate: '2027-02-01', practiceId: OWN });
     }
   });
 
   it('the day the letter was sent is stored as a date; one that is not a date is refused and nothing is filed', async () => {
-    expect((await request(app).post('/api/referrals').send({ direction: 'outgoing', referralLetterSentAt: '2027-02-01T10:00:00Z' })).status).toBe(201);
-    expect(created(mockStorage.createReferral)).toEqual({ direction: 'outgoing', referralLetterSentAt: new Date('2027-02-01T10:00:00Z'), practiceId: OWN });
+    const REQUIRED = { direction: 'outgoing', reason: 'synthetic', referralDate: '2027-02-01' };
+    expect((await request(app).post('/api/referrals').send({ ...REQUIRED, referralLetterSentAt: '2027-02-01T10:00:00Z' })).status).toBe(201);
+    expect(created(mockStorage.createReferral)).toEqual({ ...REQUIRED, referralLetterSentAt: new Date('2027-02-01T10:00:00Z'), practiceId: OWN });
 
     mockStorage.createReferral.mockClear();
-    const bad = await request(app).post('/api/referrals').send({ direction: 'outgoing', referralLetterSentAt: 'nope' });
+    const bad = await request(app).post('/api/referrals').send({ ...REQUIRED, referralLetterSentAt: 'nope' });
     expect(bad.status).toBe(400);
     expect(bad.body).toEqual({ message: 'referralLetterSentAt is not a valid date' });
+    expect(mockStorage.createReferral).not.toHaveBeenCalled();
+  });
+
+  it('a body missing direction, referralDate or reason is a 400, and a referralDate that is not a date is a 400; nothing is filed', async () => {
+    const ok = { direction: 'incoming', reason: 'synthetic', referralDate: '2027-02-01' };
+    for (const drop of ['direction', 'reason', 'referralDate']) {
+      const body: any = { ...ok };
+      delete body[drop];
+      const res = await request(app).post('/api/referrals').send(body);
+      expect(res.status, drop).toBe(400);
+      expect(res.body).toEqual({ message: 'direction, referralDate and reason are required' });
+    }
+    for (const body of [{}, ['direction'], { ...ok, reason: '  ' }, { ...ok, direction: 5 }]) {
+      expect((await request(app).post('/api/referrals').send(body)).status, JSON.stringify(body).slice(0, 40)).toBe(400);
+    }
+    for (const referralDate of ['nope', '2027-13-45', '02/01/2027', '2027-02']) {
+      const res = await request(app).post('/api/referrals').send({ ...ok, referralDate });
+      expect(res.status, referralDate).toBe(400);
+      expect(res.body).toEqual({ message: 'referralDate is not a valid date' });
+    }
     expect(mockStorage.createReferral).not.toHaveBeenCalled();
   });
 

@@ -21,6 +21,7 @@
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 import { normalizeActivityAssessments, deriveGlobalAssessment } from '../utils/soapAssessment';
 import AIReimbursementPredictor from '../aiReimbursementPredictor';
@@ -487,7 +488,7 @@ router.post('/ai/soap-weave-answers', isAuthenticated, async (req: any, res) => 
 router.post('/ai/generate-soap-billing', isAuthenticated, async (req: any, res) => {
   const startedAt = Date.now();
   logger.info('SOAP generation request received', {
-    userId: req.user?.id,
+    userId: callerUserId(req),
     patientId: req.body?.patientId,
   });
 
