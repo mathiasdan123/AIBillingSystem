@@ -57,6 +57,9 @@ const REFERRAL_CREATABLE = [...REFERRAL_UPDATABLE, 'patientId'] as const;
 /** What a new communication on a referral may carry. Not its referral, and not who filed it. */
 const COMMUNICATION_FIELDS = ['type', 'direction', 'subject', 'content', 'sentAt', 'receivedAt', 'attachments'] as const;
 
+/** Non-empty text (after trimming). */
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
 /**
@@ -116,7 +119,12 @@ router.post('/referral-sources', isAuthenticated, async (req: any, res) => {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
     // The same named fields an update may carry, filed under the caller's practice.
-    const source = await storage.createReferralSource({ ...pickAllowed(req.body, SOURCE_UPDATABLE), practiceId } as any);
+    const fields = pickAllowed(req.body, SOURCE_UPDATABLE);
+    // type and name are required columns; name fits its 255-character column.
+    if (!isText(fields.type) || !isText(fields.name) || fields.name.length > 255) {
+      return res.status(400).json({ message: 'type and name are required, and name is at most 255 characters' });
+    }
+    const source = await storage.createReferralSource({ ...fields, practiceId } as any);
     res.status(201).json(source);
   } catch (error) {
     logger.error('Error creating referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -235,6 +243,13 @@ router.post('/referrals', isAuthenticated, async (req: any, res) => {
     // The fields an update may carry, and the patient. Who last changed the
     // status, and when, is not taken from a request body here either.
     const fields = pickAllowed(req.body, REFERRAL_CREATABLE);
+    // direction, referralDate and reason are required columns; the date column takes a calendar date.
+    if (!isText(fields.direction) || !isText(fields.reason) || !isText(fields.referralDate)) {
+      return res.status(400).json({ message: 'direction, referralDate and reason are required' });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}/.test(fields.referralDate) || Number.isNaN(new Date(fields.referralDate).getTime())) {
+      return res.status(400).json({ message: 'referralDate is not a valid date' });
+    }
     const foreign = await foreignReference(fields, practiceId);
     if (foreign) return res.status(404).json({ message: foreign });
     try {
