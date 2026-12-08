@@ -74,6 +74,7 @@ import cors from "cors";
 import rateLimit, { type Store } from "express-rate-limit";
 import { registerRoutes } from "./routes";
 import { serveStatic, log } from "./static";
+import { isRenderHostedOrigin } from "./utils/renderOrigin";
 import { generalRateLimitKey, generalRateLimitMax } from "./middleware/generalRateLimitKey";
 import { requestTimeout } from "./middleware/requestTimeout";
 import { accessLogLine, safeResponseCode } from "./utils/accessLog";
@@ -196,7 +197,7 @@ app.use(cors({
     }
 
     // Allow Render domains (same-origin requests from deployed app)
-    if (isRenderDemo && origin?.includes('.onrender.com')) {
+    if (isRenderDemo && isRenderHostedOrigin(origin)) {
       return callback(null, true);
     }
 

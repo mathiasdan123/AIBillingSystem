@@ -932,7 +932,7 @@ router.get('/:id/cost-estimate', isAuthenticated, requirePatientConsent, async (
     const patient = access.patient;
 
     const insurance = patient.insuranceProvider || 'Unknown';
-    const estimate = await getQuickEstimate(insurance, 45, parseInt(sessionRate as string) || 300);
+    const estimate = await getQuickEstimate(patient.practiceId, insurance, 45, parseInt(sessionRate as string) || 300);
 
     res.json({
       patient: {

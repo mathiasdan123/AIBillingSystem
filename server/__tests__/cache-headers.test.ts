@@ -5,7 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 
-import { setStaticCacheHeaders } from '../static';
+import { setStaticCacheHeaders, serveStatic } from '../static';
 
 /**
  * Regression tests for the cache-header rules that prevent stale-bundle
@@ -127,5 +127,56 @@ describe('/api/* no-store middleware (integration)', () => {
   it('does not affect non-api responses', async () => {
     const res = await request(app).get('/not-api');
     expect(res.headers['cache-control']).toBeUndefined();
+  });
+});
+
+describe('serveStatic page shell', () => {
+  let tmpDir: string;
+  let app: express.Express;
+
+  beforeAll(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-test-'));
+    fs.mkdirSync(path.join(tmpDir, 'assets'));
+    fs.writeFileSync(path.join(tmpDir, 'index.html'), '<html><body>shell</body></html>');
+    fs.writeFileSync(path.join(tmpDir, 'assets', 'main-abc123.js'), 'console.log("hashed bundle");');
+    fs.writeFileSync(path.join(tmpDir, 'assets', 'main-abc123.js.map'), '{}');
+    app = express();
+    serveStatic(app, tmpDir);
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('answers an unknown URL with the page shell, as HTML, never cached', async () => {
+    const res = await request(app).get('/patients/12/notes');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toMatch(/^text\/html/);
+    expect(res.headers['cache-control']).toBe('no-cache, no-store, must-revalidate, max-age=0');
+    expect(res.text).toBe('<html><body>shell</body></html>');
+  });
+
+  it('still serves hashed bundles from disk and hides source maps', async () => {
+    const bundle = await request(app).get('/assets/main-abc123.js');
+    expect(bundle.status).toBe(200);
+    expect(bundle.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+    const map = await request(app).get('/assets/main-abc123.js.map');
+    expect(map.status).toBe(404);
+  });
+
+  it('answers the page shell from memory: no file is read per request', async () => {
+    fs.rmSync(path.join(tmpDir, 'index.html'));
+    const res = await request(app).get('/some/other/page');
+    expect(res.status).toBe(200);
+    expect(res.text).toBe('<html><body>shell</body></html>');
+  });
+
+  it('refuses to start when the build has no page shell', () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'serve-static-empty-'));
+    try {
+      expect(() => serveStatic(express(), empty)).toThrow();
+    } finally {
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
   });
 });

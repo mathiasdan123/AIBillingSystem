@@ -17,6 +17,7 @@ import * as crypto from 'crypto';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { looksLikeEmail } from '../utils/emailFormat';
 import { setMfaVerified, clearMfaVerification, isMfaSessionValid, MFA_PROTECTED_ROUTES, MFA_CONFIG } from '../middleware/mfa-required';
 import { authLimiter, mfaChallengeLimiter } from '../middleware/rate-limiter';
 import logger from '../services/logger';
@@ -567,8 +568,7 @@ router.post('/invites', isAuthenticated, isAdmin, async (req: any, res) => {
       return res.status(400).json({ message: "Email is required" });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (!looksLikeEmail(email)) {
       return res.status(400).json({ message: "Please enter a valid email address" });
     }
 

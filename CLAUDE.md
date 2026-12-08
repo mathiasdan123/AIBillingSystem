@@ -121,7 +121,7 @@ Migrations run as a one-off ECS Fargate task (Run pending DB migrations step in 
 History: this step was added 2026-05-28 after a partial outage. Earlier docs claimed a separate `therapybill-migrate` task family handled migrations; that was aspirational, not real. PRs #149 and #150 ALTERed `patients` and `appointments` but Drizzle's schema diverged from the DB until a manual ECS-exec ran the migrations against prod.
 
 ## Authentication & Security
-- Session-based auth with 30-min rolling idle timeout in production, 1-week in development (`express-session` `maxAge` in `server/replitAuth.ts`)
+- Session-based auth with 30-min rolling idle timeout in production, 1-week in development (`express-session` `maxAge` in `server/replitAuth.ts`). The browser pings `/api/auth/user` at most every 5 min while the user is active (`client/src/lib/sessionKeepAlive.ts`), so an active user is not signed out; the ping does not refresh the MFA window.
 - MFA re-verification timeout: 60 min of PHI **inactivity** for PHI/admin routes, sliding — refreshed by activity via `touchMfaSession` (`MFA_SESSION_TIMEOUT` in `server/middleware/mfa-required.ts`, override `MFA_SESSION_TIMEOUT_MS`). No regulation sets this interval; 164.312(a)(2)(iii) is addressable and speaks of inactivity.
 - MFA required for PHI access routes (HIPAA 45 CFR 164.312(d))
 - PHI encrypted at rest with AES-256-GCM (`PHI_ENCRYPTION_KEY`)

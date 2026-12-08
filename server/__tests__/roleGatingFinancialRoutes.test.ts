@@ -121,6 +121,7 @@ vi.mock('../services/emailService', () => ({
 }));
 
 import insuranceRouter from '../routes/insurance';
+import { getQuickEstimate } from '../services/insuranceCostEstimator';
 import exportRouter from '../routes/export';
 import analyticsRouter from '../routes/analytics';
 import cannedReportsRouter from '../routes/canned-reports';
@@ -194,6 +195,26 @@ describe('F1 — /api/insurance-rates', () => {
     const res = await request(app).delete('/api/insurance-rates/5');
     expect(res.status).toBe(200);
     expect(mockStorage.deleteInsuranceRate).toHaveBeenCalledWith(5, 1);
+  });
+});
+
+describe('/api/cost-estimate/quick', () => {
+  it('estimates from the caller practice\'s rates, whatever practice the request names', async () => {
+    authCtx.practiceId = 2;
+    vi.mocked(getQuickEstimate).mockResolvedValue({
+      estimatedInsurancePayment: 40, estimatedPatientResponsibility: 260, confidence: 'medium', notes: 'synthetic',
+    });
+    const res = await request(app).get('/api/cost-estimate/quick').query({ insurance: 'Synthetic Payer', practiceId: 1 });
+    expect(res.status).toBe(200);
+    expect(getQuickEstimate).toHaveBeenCalledTimes(1);
+    expect(getQuickEstimate).toHaveBeenCalledWith(2, 'Synthetic Payer', 45, 300);
+  });
+
+  it('gives no estimate to an account with no practice', async () => {
+    authCtx.practiceId = null as any;
+    const res = await request(app).get('/api/cost-estimate/quick').query({ insurance: 'Synthetic Payer' });
+    expect(res.status).not.toBe(200);
+    expect(getQuickEstimate).not.toHaveBeenCalled();
   });
 });
 

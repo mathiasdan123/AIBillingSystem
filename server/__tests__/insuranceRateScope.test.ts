@@ -11,20 +11,36 @@
  *   - every other practice sees ONLY rows stamped with its own id —
  *     never NULL legacy rows, never another practice's rows
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('../db', () => ({ db: {}, getDb: async () => ({}), dbReady: Promise.resolve() }));
+// A stand-in for the query builder that records the condition each read is
+// filtered by, so the tests below can compare it with the expected scope.
+const { whereCalls, fakeDb } = vi.hoisted(() => {
+  const whereCalls: unknown[] = [];
+  const chain: any = {
+    select: () => chain,
+    from: () => chain,
+    where: (condition: unknown) => { whereCalls.push(condition); return chain; },
+    orderBy: () => chain,
+    limit: () => chain,
+    then: (resolve: (rows: unknown[]) => unknown) => resolve([]),
+  };
+  return { whereCalls, fakeDb: chain };
+});
+vi.mock('../db', () => ({ db: fakeDb, getDb: async () => fakeDb, dbReady: Promise.resolve() }));
 vi.mock('../services/cacheService', () => ({
   cache: { get: async () => null, set: async () => {}, del: async () => {} },
   CacheKeys: new Proxy({}, { get: () => () => 'k' }),
   CacheTTL: new Proxy({}, { get: () => 60 }),
 }));
 
-import { eq, or, isNull } from 'drizzle-orm';
+import { eq, or, isNull, and, inArray } from 'drizzle-orm';
 import { insuranceRates } from '@shared/schema';
 import {
   insuranceRateScope,
   LEGACY_INSURANCE_RATES_PRACTICE_ID,
+  getRatesRankedByReimbursement,
+  getBestPayingCode,
 } from '../storage/claims';
 
 describe('insuranceRateScope (F1 cross-tenant read)', () => {
@@ -48,5 +64,39 @@ describe('insuranceRateScope (F1 cross-tenant read)', () => {
 
   it('two different practices produce disjoint scopes (no shared rows possible)', () => {
     expect(insuranceRateScope(2)).not.toEqual(insuranceRateScope(3));
+  });
+});
+
+describe('ranked and best-rate reads are limited to the practice they are asked for', () => {
+  beforeEach(() => { whereCalls.length = 0; });
+
+  it('ranked rates for a payer: only that practice\'s rows', async () => {
+    await getRatesRankedByReimbursement('Synthetic Payer', 2);
+    expect(whereCalls).toHaveLength(1);
+    expect(whereCalls[0]).toEqual(
+      and(eq(insuranceRates.insuranceProvider, 'Synthetic Payer'), insuranceRateScope(2)),
+    );
+  });
+
+  it('ranked rates for the legacy practice also include the legacy rows', async () => {
+    await getRatesRankedByReimbursement('Synthetic Payer', 1);
+    expect(whereCalls[0]).toEqual(
+      and(eq(insuranceRates.insuranceProvider, 'Synthetic Payer'), insuranceRateScope(1)),
+    );
+    expect(whereCalls[0]).not.toEqual(
+      and(eq(insuranceRates.insuranceProvider, 'Synthetic Payer'), insuranceRateScope(2)),
+    );
+  });
+
+  it('best rate among a list of codes: only that practice\'s rows', async () => {
+    await getBestPayingCode('Synthetic Payer', ['97110', '97530'], 3);
+    expect(whereCalls).toHaveLength(1);
+    expect(whereCalls[0]).toEqual(
+      and(
+        eq(insuranceRates.insuranceProvider, 'Synthetic Payer'),
+        inArray(insuranceRates.cptCode, ['97110', '97530']),
+        insuranceRateScope(3),
+      ),
+    );
   });
 });

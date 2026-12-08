@@ -4,8 +4,6 @@ import { storage } from "../storage";
 import {
   OT_INTERVENTION_CATEGORIES,
   PAYERS_REQUIRING_DIFFERENT_CODES,
-  getOptimalCodeForIntervention,
-  getPayerRatesSummary
 } from "./reimbursementOptimizer";
 
 let anthropicClient: Anthropic | null = null;
@@ -82,7 +80,9 @@ export async function reviewBillingCodeAccuracy(
   insuranceName: string,
   insuranceRules: InsuranceRule[],
   insurancePreferences: InsurancePreferences | null,
-  icd10Code?: { code: string; description: string }
+  icd10Code: { code: string; description: string } | undefined,
+  // The practice the review is for. Payer rates are read for this practice.
+  practiceId: number
 ): Promise<BillingRecommendation> {
 
   // Calculate available units based on session duration (15-min increments)
@@ -101,8 +101,8 @@ export async function reviewBillingCodeAccuracy(
   let reimbursementContext = '';
   let reimbursementOptimized = false;
   try {
-    const payerRates = await getPayerRatesSummary(insuranceName);
-    if (payerRates.rates.length > 0) {
+    const payerRates = await storage.getInsuranceRates(insuranceName, practiceId);
+    if (payerRates.some((rate: { inNetworkRate: unknown }) => !!rate.inNetworkRate)) {
       reimbursementOptimized = true;
       // Intentionally left blank — no rate steering in the selection prompt.
     }
@@ -232,7 +232,7 @@ Recommend the most ACCURATE, defensible coding. If the documentation is thin, re
       // Get actual reimbursement rate if available
       let actualRate: number | undefined;
       try {
-        const insuranceRate = await storage.getInsuranceRateByCode(insuranceName, item.cptCode);
+        const insuranceRate = await storage.getInsuranceRateByCode(insuranceName, item.cptCode, practiceId);
         if (insuranceRate?.inNetworkRate) {
           actualRate = parseFloat(insuranceRate.inNetworkRate.toString());
         }

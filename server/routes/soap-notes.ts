@@ -290,7 +290,8 @@ router.post('/', isAuthenticated, async (req: any, res) => {
               insuranceName,
               rules,
               preferences,
-              icd10Code ? { code: icd10Code.code, description: icd10Code.description } : undefined
+              icd10Code ? { code: icd10Code.code, description: icd10Code.description } : undefined,
+              session.practiceId
             );
 
             billingOptimization = accuracyReview;
@@ -505,6 +506,7 @@ async function prepareSoapSaveClaimDraft(
       rules,
       preferences,
       icd10Code ? { code: icd10Code.code, description: icd10Code.description } : undefined,
+      practiceId,
     );
 
     const lines: SoapSaveClaimDraft['lines'] = [];

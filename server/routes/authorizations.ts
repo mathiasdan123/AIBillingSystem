@@ -26,6 +26,7 @@ import {
 } from '../services/authorizationService';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { storage } from '../storage';
+import { looksLikeEmail } from '../utils/emailFormat';
 
 const router = Router();
 
@@ -341,7 +342,7 @@ router.post('/email-letter', isAuthenticated, async (req: any, res: Response) =>
     if (!letter || typeof letter !== 'string' || letter.length < 50) {
       return res.status(400).json({ message: 'letter is required.' });
     }
-    if (!to || typeof to !== 'string' || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to.trim())) {
+    if (!to || typeof to !== 'string' || !looksLikeEmail(to.trim())) {
       return res.status(400).json({ message: 'A valid recipient email (to) is required.' });
     }
 

@@ -312,6 +312,8 @@ describe('POST /api/soap-notes/save -- what the save service is given', () => {
     expect(mockStorage.resolvePracticeCptRate).toHaveBeenCalledWith(MINE, 5);
     // The review is given the request's own note content.
     expect(review.reviewBillingCodeAccuracy.mock.calls[0][0]).toMatchObject({ duration: 45, subjective: 'S', objective: 'O', assessment: 'A', plan: 'P' });
+    // And the caller's practice, which is the practice its payer rates are read for.
+    expect(review.reviewBillingCodeAccuracy.mock.calls[0][6]).toBe(MINE);
   });
 
   it('the review failing does not stop the save: it is attempted with no draft claim', async () => {
