@@ -25,6 +25,7 @@ import {
   getAtRiskAuthorizations,
 } from '../services/authorizationService';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { storage } from '../storage';
 import { looksLikeEmail } from '../utils/emailFormat';
 
 const router = Router();
@@ -121,7 +122,15 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
       });
     }
 
-    const authorization = await createAuthorization(practiceId, req.body);
+    // The patient must be a patient of the caller's practice. Anything else
+    // reads exactly like a patient that does not exist.
+    const id = typeof patientId === 'number' ? patientId : typeof patientId === 'string' && /^\d+$/.test(patientId) ? Number(patientId) : NaN;
+    const patient = Number.isSafeInteger(id) ? await storage.getPatient(id) : undefined;
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+
+    const authorization = await createAuthorization(practiceId, { ...req.body, patientId: id });
     res.status(201).json(authorization);
   } catch (error) {
     safeErrorResponse(res, 500, 'Failed to create treatment authorization', error);

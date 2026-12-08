@@ -176,8 +176,9 @@ router.patch('/:id', isAuthenticated, isAdmin, async (req: any, res: Response) =
       .from(soapInterventionTemplates)
       .where(eq(soapInterventionTemplates.id, id))
       .limit(1);
-    if (!existing) return res.status(404).json({ message: 'Not found' });
-    if (existing.practiceId !== practiceId) {
+    // Another practice's row reads exactly like one that does not exist.
+    if (!existing || (existing.practiceId !== null && existing.practiceId !== practiceId)) return res.status(404).json({ message: 'Not found' });
+    if (existing.practiceId === null) {
       return res.status(403).json({ message: 'Cannot edit a system default. Add a practice-specific override instead.' });
     }
 
@@ -215,8 +216,8 @@ router.delete('/:id', isAuthenticated, isAdmin, async (req: any, res: Response) 
       .from(soapInterventionTemplates)
       .where(eq(soapInterventionTemplates.id, id))
       .limit(1);
-    if (!existing) return res.status(404).json({ message: 'Not found' });
-    if (existing.practiceId !== practiceId) {
+    if (!existing || (existing.practiceId !== null && existing.practiceId !== practiceId)) return res.status(404).json({ message: 'Not found' });
+    if (existing.practiceId === null) {
       return res.status(403).json({ message: 'Cannot delete a system default.' });
     }
     await db.delete(soapInterventionTemplates).where(eq(soapInterventionTemplates.id, id));

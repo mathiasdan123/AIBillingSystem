@@ -737,6 +737,38 @@ run('consent, estimate, patient request, portal link and authorization routes ag
       expect(await q('SELECT practice_id, name FROM referral_sources WHERE id = $1', [sourceA])).toEqual([{ practice_id: PRACTICE_A, name: 'Renamed' }]);
     });
 
+    it('a status change and a communication are recorded as made by the signed-in user, whatever the body says', async () => {
+      const therapistB = (await q("SELECT id FROM users WHERE email = 'therapist-b@synthetic.test'"))[0].id;
+      const source = await newSource(PRACTICE_A);
+      const referral = await newReferral(PRACTICE_A, PATIENT_A, source);
+      const other = await newReferral(PRACTICE_A, PATIENT_A, source);
+      try {
+        const changed = await asTherapistA.post(`/api/referrals/${referral}/status`).send({ status: 'contacted', statusUpdatedBy: therapistB, userId: therapistB });
+        expect(changed.status).toBe(200);
+        expect(await q("SELECT status, status_updated_by, status_updated_at > now() - interval '1 hour' AS fresh FROM referrals WHERE id = $1", [referral]))
+          .toEqual([{ status: 'contacted', status_updated_by: therapistA, fresh: true }]);
+
+        const filed = await asTherapistA.post(`/api/referrals/${referral}/communications`).send({
+          type: 'phone', direction: 'outbound', content: 'synthetic call note', sentAt: '2027-02-01T10:00:00Z',
+          id: 99999984, referralId: other, sentBy: therapistB, createdAt: '2001-01-01T00:00:00Z',
+        });
+        expect(filed.status).toBe(201);
+        expect(filed.body.id).not.toBe(99999984);
+        expect(await q(
+          "SELECT referral_id, type, direction, content, sent_by, sent_at::text AS sent_at, created_at > now() - interval '1 hour' AS fresh FROM referral_communications WHERE referral_id = ANY($1)", [[referral, other]]))
+          .toEqual([{ referral_id: referral, type: 'phone', direction: 'outbound', content: 'synthetic call note', sent_by: therapistA, sent_at: '2027-02-01 10:00:00', fresh: true }]);
+
+        for (const body of [{ type: 'phone' }, { direction: 'outbound' }, { type: 'phone', direction: 'outbound', sentAt: 'not a date' }]) {
+          expect((await asTherapistA.post(`/api/referrals/${referral}/communications`).send(body)).status, JSON.stringify(body)).toBe(400);
+        }
+        expect((await q('SELECT count(*)::int AS n FROM referral_communications WHERE referral_id = ANY($1)', [[referral, other]]))[0].n).toBe(1);
+      } finally {
+        await q('DELETE FROM referral_communications WHERE referral_id = ANY($1) OR id = 99999984', [[referral, other]]);
+        await q('DELETE FROM referrals WHERE id = ANY($1)', [[referral, other]]);
+        await q('DELETE FROM referral_sources WHERE id = $1', [source]);
+      }
+    });
+
     it('an update changes only the fields staff may change, on a waitlist entry, a referral source and a referral', async () => {
       const therapistB = (await q("SELECT id FROM users WHERE email = 'therapist-b@synthetic.test'"))[0].id;
       const waitlistRow = async (id: number) => (await q(
