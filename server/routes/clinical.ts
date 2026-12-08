@@ -65,6 +65,7 @@ import { treatmentInterventions, treatmentPlans } from '@shared/schema';
 import { isAuthenticated } from '../replitAuth';
 import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
+import { userInPractice } from '../utils/practiceUser';
 import { assertPhiAiAllowed } from '../utils/phiAiGuard';
 import {
   goalBelongsToPlan,
@@ -157,6 +158,9 @@ router.post('/treatment-plans', isAuthenticated, async (req: any, res) => {
     if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
       return res.status(404).json({ message: 'Patient not found' });
     }
+    if (req.body?.therapistId != null && !(await userInPractice(req.body.therapistId, patient.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
+    }
     // The plan's practice is the verified patient's practice, so a plan can
     // never sit in one practice while pointing at another practice's patient.
     const plan = await storage.createTreatmentPlan({ ...req.body, patientId, practiceId: patient.practiceId });
@@ -173,6 +177,9 @@ router.patch('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
     const existing = await storage.getTreatmentPlan(id);
     if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
       return res.status(404).json({ message: 'Treatment plan not found' });
+    }
+    if (req.body?.therapistId != null && !(await userInPractice(req.body.therapistId, existing.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
     }
     const plan = await storage.updateTreatmentPlan(id, req.body);
     res.json(plan);
