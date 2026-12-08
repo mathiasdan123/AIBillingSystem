@@ -8,6 +8,7 @@
  */
 
 import { Router } from 'express';
+import { z } from 'zod';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
@@ -59,6 +60,35 @@ const COMMUNICATION_FIELDS = ['type', 'direction', 'subject', 'content', 'sentAt
 
 /** Non-empty text (after trimming). */
 const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+
+const isHttpUrl = (value: string) => {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * What a communication's free fields may hold. The subject fits its column
+ * (255 characters). Attachments are a short list of {name, url, type}; other
+ * keys are dropped and the url must be http or https.
+ */
+const communicationExtrasSchema = z.object({
+  subject: z.string().max(255).nullable().optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(255),
+        url: z.string().max(2048).refine(isHttpUrl, 'url must be http or https'),
+        type: z.string().max(100).optional(),
+      }),
+    )
+    .max(20)
+    .nullable()
+    .optional(),
+});
 
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
@@ -336,6 +366,12 @@ router.post('/referrals/:id/communications', isAuthenticated, async (req: any, r
     if (!named(fields.type) || !named(fields.direction)) {
       return res.status(400).json({ message: 'type and direction are required' });
     }
+    const extras = communicationExtrasSchema.safeParse({ subject: fields.subject, attachments: fields.attachments });
+    if (!extras.success) {
+      return res.status(400).json({ message: 'subject must be at most 255 characters and attachments a list of at most 20 {name, url, type} with an http(s) url', error: 'invalid_communication' });
+    }
+    if (extras.data.subject !== undefined) fields.subject = extras.data.subject;
+    if (extras.data.attachments !== undefined) fields.attachments = extras.data.attachments;
     try {
       coerceTimestamps(fields, ['sentAt', 'receivedAt']);
     } catch (error) {

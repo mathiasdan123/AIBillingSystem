@@ -110,6 +110,44 @@ router.get('/:id', isAuthenticated, async (req: any, res: Response) => {
   }
 });
 
+/** A record id sent in a body: a positive whole number, or text made of digits. Anything else is null. */
+function parseRefId(value: unknown): number | null {
+  const id = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+const isNamed = (value: unknown) => value !== undefined && value !== null && value !== '';
+
+/**
+ * The records an authorization body may point at. The patient must belong to
+ * the caller's practice. The insurance is a payer from the shared payer
+ * directory (it has no practice of its own), so it only has to exist. Anything
+ * else reads exactly like a record that does not exist. Returns the message to
+ * answer 404 with, or null when all are fine; ids that pass come back as
+ * numbers in `ids` (a null or empty insuranceId clears it).
+ */
+async function checkReferences(
+  body: any,
+  practiceId: number,
+): Promise<{ error: string | null; ids: { patientId?: number; insuranceId?: number | null } }> {
+  const ids: { patientId?: number; insuranceId?: number | null } = {};
+  if (isNamed(body?.patientId)) {
+    const id = parseRefId(body.patientId);
+    const patient = id === null ? undefined : await storage.getPatient(id);
+    if (!patient || patient.practiceId !== practiceId) return { error: 'Patient not found', ids };
+    ids.patientId = id as number;
+  }
+  if (isNamed(body?.insuranceId)) {
+    const id = parseRefId(body.insuranceId);
+    const insurance = id === null ? undefined : await storage.getInsurance(id);
+    if (!insurance) return { error: 'Insurance not found', ids };
+    ids.insuranceId = id as number;
+  } else if (body?.insuranceId === null || body?.insuranceId === '') {
+    ids.insuranceId = null;
+  }
+  return { error: null, ids };
+}
+
 // POST / - Create authorization
 router.post('/', isAuthenticated, async (req: any, res: Response) => {
   try {
@@ -122,15 +160,11 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
       });
     }
 
-    // The patient must be a patient of the caller's practice. Anything else
-    // reads exactly like a patient that does not exist.
-    const id = typeof patientId === 'number' ? patientId : typeof patientId === 'string' && /^\d+$/.test(patientId) ? Number(patientId) : NaN;
-    const patient = Number.isSafeInteger(id) ? await storage.getPatient(id) : undefined;
-    if (!patient || patient.practiceId !== practiceId) {
-      return res.status(404).json({ message: 'Patient not found' });
-    }
+    // The patient and any insurance record must belong to the caller's practice.
+    const { error, ids } = await checkReferences(req.body, practiceId);
+    if (error) return res.status(404).json({ message: error });
 
-    const authorization = await createAuthorization(practiceId, { ...req.body, patientId: id });
+    const authorization = await createAuthorization(practiceId, { ...req.body, ...ids });
     res.status(201).json(authorization);
   } catch (error) {
     safeErrorResponse(res, 500, 'Failed to create treatment authorization', error);
@@ -145,7 +179,9 @@ router.patch('/:id', isAuthenticated, async (req: any, res: Response) => {
     if (isNaN(id)) {
       return res.status(400).json({ message: 'Invalid authorization ID' });
     }
-    const authorization = await updateAuthorization(id, practiceId, req.body);
+    const { error, ids } = await checkReferences(req.body, practiceId);
+    if (error) return res.status(404).json({ message: error });
+    const authorization = await updateAuthorization(id, practiceId, { ...req.body, ...ids });
     res.json(authorization);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to update authorization';
