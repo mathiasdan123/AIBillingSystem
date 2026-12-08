@@ -14,6 +14,7 @@ import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { buildLedger, periodBounds } from '../services/accountingLedger';
+import { stripImmutable } from '../utils/sanitizeUpdate';
 
 const router = Router();
 
@@ -60,7 +61,13 @@ router.get('/payment-settings', isAuthenticated, async (req: any, res) => {
 
 router.put('/payment-settings', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const settings = await storage.upsertPracticePaymentSettings(req.body);
+    // The practice is the caller's, never the body's: the upsert is keyed on it,
+    // so a practice id in the body would write (and read back) another
+    // practice's payment settings.
+    const settings = await storage.upsertPracticePaymentSettings({
+      ...stripImmutable(req.body ?? {}),
+      practiceId: getAuthorizedPracticeId(req),
+    } as any);
     res.json(settings);
   } catch (error) {
     logger.error('Error updating payment settings', { error: error instanceof Error ? error.message : String(error) });
@@ -70,10 +77,30 @@ router.put('/payment-settings', isAuthenticated, isAdminOrBilling, async (req: a
 
 // ==================== PAYMENT METHODS ====================
 
+/** A payment method that is missing, or belongs to another practice. */
+const PAYMENT_METHOD_NOT_FOUND = { message: 'Payment method not found' };
+
+/** The caller's own payment method, or null after answering 400 / 404. Another practice's reads as missing. */
+async function loadOwnPaymentMethod(req: any, res: Response) {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ message: 'Invalid payment method ID' });
+    return null;
+  }
+  const method = await storage.getPatientPaymentMethod(id);
+  if (!method || method.practiceId !== getAuthorizedPracticeId(req)) {
+    res.status(404).json(PAYMENT_METHOD_NOT_FOUND);
+    return null;
+  }
+  return method;
+}
+
 router.patch('/payment-methods/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const method = await storage.updatePatientPaymentMethod(parseInt(req.params.id), req.body);
-    if (!method) return res.status(404).json({ message: 'Payment method not found' });
+    const own = await loadOwnPaymentMethod(req, res);
+    if (!own) return;
+    const method = await storage.updatePatientPaymentMethod(own.id, req.body);
+    if (!method) return res.status(404).json(PAYMENT_METHOD_NOT_FOUND);
     res.json(method);
   } catch (error) {
     logger.error('Error updating payment method', { error: error instanceof Error ? error.message : String(error) });
@@ -83,10 +110,9 @@ router.patch('/payment-methods/:id', isAuthenticated, async (req: any, res) => {
 
 router.post('/payment-methods/:id/set-default', isAuthenticated, async (req: any, res) => {
   try {
-    const id = parseInt(req.params.id);
-    const existingMethod = await storage.getPatientPaymentMethod(id);
-    if (!existingMethod) return res.status(404).json({ message: 'Payment method not found' });
-    const method = await storage.setDefaultPaymentMethod(id, existingMethod.patientId);
+    const existingMethod = await loadOwnPaymentMethod(req, res);
+    if (!existingMethod) return;
+    const method = await storage.setDefaultPaymentMethod(existingMethod.id, existingMethod.patientId);
     res.json(method);
   } catch (error) {
     logger.error('Error setting default payment method', { error: error instanceof Error ? error.message : String(error) });
@@ -96,7 +122,9 @@ router.post('/payment-methods/:id/set-default', isAuthenticated, async (req: any
 
 router.delete('/payment-methods/:id', isAuthenticated, async (req: any, res) => {
   try {
-    await storage.deletePatientPaymentMethod(parseInt(req.params.id));
+    const own = await loadOwnPaymentMethod(req, res);
+    if (!own) return;
+    await storage.deletePatientPaymentMethod(own.id);
     res.json({ message: 'Payment method deleted' });
   } catch (error) {
     logger.error('Error deleting payment method', { error: error instanceof Error ? error.message : String(error) });
