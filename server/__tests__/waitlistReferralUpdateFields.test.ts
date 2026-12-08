@@ -461,6 +461,45 @@ describe('POST /api/referrals/:id/communications', () => {
     expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
   });
 
+  it('a subject at the column limit is stored; a longer one, or one that is not text, is a 400 and nothing is filed', async () => {
+    const ok = await request(app).post('/api/referrals/6/communications').send({ ...NOTE, subject: 's'.repeat(255) });
+    expect(ok.status).toBe(201);
+    expect(created(mockStorage.createReferralCommunication).subject).toBe('s'.repeat(255));
+    mockStorage.createReferralCommunication.mockClear();
+    for (const subject of ['s'.repeat(256), 's'.repeat(100_000), 12, { a: 1 }, ['x']]) {
+      const res = await request(app).post('/api/referrals/6/communications').send({ ...NOTE, subject });
+      expect(res.status, String(subject).slice(0, 20)).toBe(400);
+      expect(res.body.error).toBe('invalid_communication');
+    }
+    expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
+  });
+
+  it('attachments are a short list of {name, url, type} with an http(s) url; anything else is a 400 and nothing is filed', async () => {
+    const ok = await request(app).post('/api/referrals/6/communications').send({ ...NOTE, attachments: [{ name: 'a.pdf', url: 'http://files.synthetic.test/a', type: 'application/pdf', extra: 'dropped' }] });
+    expect(ok.status).toBe(201);
+    expect(created(mockStorage.createReferralCommunication).attachments).toEqual([{ name: 'a.pdf', url: 'http://files.synthetic.test/a', type: 'application/pdf' }]);
+    mockStorage.createReferralCommunication.mockClear();
+    const one = { name: 'a.pdf', url: 'https://files.synthetic.test/a' };
+    const bad: unknown[] = [
+      'not a list', { name: 'a', url: 'https://x.test' }, Array(21).fill(one),
+      [{ url: 'https://x.test' }], [{ name: 'a' }], [{ name: '', url: 'https://x.test' }],
+      [{ name: 'n'.repeat(256), url: 'https://x.test' }], [{ name: 'a', url: 'javascript:alert(1)' }],
+      [{ name: 'a', url: 'file:///etc/passwd' }], [{ name: 'a', url: 'not a url' }],
+      [{ name: 'a', url: 'https://x.test/' + 'p'.repeat(2100) }], ['a.pdf'], [null],
+    ];
+    for (const attachments of bad) {
+      const res = await request(app).post('/api/referrals/6/communications').send({ ...NOTE, attachments });
+      expect(res.status, JSON.stringify(attachments).slice(0, 60)).toBe(400);
+      expect(res.body.error).toBe('invalid_communication');
+    }
+    expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
+  });
+
+  it('a communication with no subject and no attachments, or with both null, is accepted', async () => {
+    expect((await request(app).post('/api/referrals/6/communications').send({ type: 'phone', direction: 'inbound' })).status).toBe(201);
+    expect((await request(app).post('/api/referrals/6/communications').send({ type: 'phone', direction: 'inbound', subject: null, attachments: null })).status).toBe(201);
+  });
+
   it("a missing referral, or another practice's, is still not found", async () => {
     expect((await request(app).post('/api/referrals/999/communications').send(NOTE)).status).toBe(404);
     expect(mockStorage.createReferralCommunication).not.toHaveBeenCalled();
