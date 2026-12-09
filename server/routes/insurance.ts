@@ -18,9 +18,11 @@
 
 import { Router, type Response, type NextFunction } from 'express';
 import multer from 'multer';
+import { z } from 'zod';
 // pdf-parse imported dynamically to avoid pdfjs-dist DOMMatrix crash at startup in Node.js
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
 import { parsePlanDocument, parsePlanDocumentFromPDF, benefitsToInsertFormat } from '../services/planDocumentParser';
@@ -31,7 +33,9 @@ import { uploadLimiter } from '../middleware/rate-limiter';
 import { createFileValidator, FileValidationContexts } from '../middleware/file-validator';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { requireFinancialRole } from '../middleware/financial-access';
-import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { getAuthorizedPracticeId, callerPracticeOrRefuse } from '../utils/practiceScope';
+import { stripImmutable } from '../utils/sanitizeUpdate';
+import { MAX_FEE_SCHEDULE_ROWS } from '../services/reimbursementOptimizer';
 
 const router = Router();
 
@@ -130,7 +134,7 @@ router.post('/insurance-cards/scan', isAuthenticated, async (req: any, res) => {
       });
     }
     logger.info('Insurance card scanned (non-scoped)', {
-      userId: req.user?.id,
+      userId: callerUserId(req),
       confidence: result.confidence,
       processingTimeMs: result.processingTimeMs,
     });
@@ -247,7 +251,7 @@ router.post('/insurance-rates', isAuthenticated, requireFinancialRole, async (re
     const practiceId = getAuthorizedPracticeId(req);
     // New writes always carry the caller-practice's id — the client cannot
     // stamp a rate onto another practice.
-    const rate = await storage.upsertInsuranceRate({ ...req.body, practiceId });
+    const rate = await storage.upsertInsuranceRate({ ...stripImmutable(req.body ?? {}), practiceId } as any);
     res.json(rate);
   } catch (error) {
     logger.error('Error saving insurance rate', { error: error instanceof Error ? error.message : String(error) });
@@ -328,10 +332,28 @@ router.post('/insurance-rates/save-parsed', isAuthenticated, requireFinancialRol
 
 // ==================== REIMBURSEMENT OPTIMIZATION ====================
 
+// A fee schedule is one payer's rate list. The row cap keeps one request to
+// a bounded number of writes; the code and rate limits match the
+// insurance_rates columns.
+const feeScheduleBodySchema = z.object({
+  insuranceProvider: z.string().trim().min(1).max(100),
+  feeScheduleData: z
+    .array(
+      z.object({
+        cptCode: z.string().trim().regex(/^[A-Za-z0-9]{1,10}$/),
+        rate: z.number().finite().min(0).max(999999.99),
+      }),
+    )
+    .min(1)
+    .max(MAX_FEE_SCHEDULE_ROWS),
+});
+
 router.get('/reimbursement/payer-summary/:provider', isAuthenticated, async (req: any, res) => {
   try {
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { getPayerRatesSummary } = await import('../services/reimbursementOptimizer');
-    const summary = await getPayerRatesSummary(req.params.provider);
+    const summary = await getPayerRatesSummary(req.params.provider, practiceId);
     res.json(summary);
   } catch (error) {
     logger.error('Error getting payer summary', { error: error instanceof Error ? error.message : String(error) });
@@ -345,8 +367,10 @@ router.get('/reimbursement/optimal-code', isAuthenticated, async (req: any, res)
     if (!interventionCategory || !insuranceProvider) {
       return res.status(400).json({ message: 'interventionCategory and insuranceProvider are required' });
     }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { getOptimalCodeForIntervention } = await import('../services/reimbursementOptimizer');
-    const result = await getOptimalCodeForIntervention(interventionCategory as string, insuranceProvider as string);
+    const result = await getOptimalCodeForIntervention(interventionCategory as string, insuranceProvider as string, practiceId);
     res.json(result);
   } catch (error) {
     logger.error('Error getting optimal code', { error: error instanceof Error ? error.message : String(error) });
@@ -362,8 +386,10 @@ router.post('/reimbursement/optimize-session', isAuthenticated, async (req: any,
         message: 'sessionDurationMinutes, interventions, and insuranceProvider are required'
       });
     }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { optimizeSessionCodes } = await import('../services/reimbursementOptimizer');
-    const result = await optimizeSessionCodes(sessionDurationMinutes, interventions, insuranceProvider);
+    const result = await optimizeSessionCodes(sessionDurationMinutes, interventions, insuranceProvider, practiceId);
     res.json(result);
   } catch (error) {
     logger.error('Error optimizing session codes', { error: error instanceof Error ? error.message : String(error) });
@@ -373,12 +399,23 @@ router.post('/reimbursement/optimize-session', isAuthenticated, async (req: any,
 
 router.post('/reimbursement/analyze-fee-schedule', isAuthenticated, async (req: any, res) => {
   try {
-    const { feeScheduleData, insuranceProvider } = req.body;
-    if (!feeScheduleData || !insuranceProvider) {
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    if (!req.body?.feeScheduleData || !req.body?.insuranceProvider) {
       return res.status(400).json({ message: 'feeScheduleData and insuranceProvider are required' });
     }
+    const parsed = feeScheduleBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message:
+          `The fee schedule could not be read. Send a payer name and up to ${MAX_FEE_SCHEDULE_ROWS} rows, ` +
+          'each with a procedure code and a rate of zero or more.',
+        code: 'invalid_fee_schedule',
+      });
+    }
+    const { feeScheduleData, insuranceProvider } = parsed.data;
     const { analyzeFeeSchedule } = await import('../services/reimbursementOptimizer');
-    const result = await analyzeFeeSchedule(feeScheduleData, insuranceProvider);
+    const result = await analyzeFeeSchedule(feeScheduleData, insuranceProvider, practiceId);
     res.json(result);
   } catch (error) {
     logger.error('Error analyzing fee schedule', { error: error instanceof Error ? error.message : String(error) });
@@ -653,7 +690,8 @@ router.patch('/eligibility-alerts/:id', isAuthenticated, async (req: any, res) =
 router.post('/eligibility-alerts/:id/acknowledge', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const alert = await storage.acknowledgeEligibilityAlert(id, userId);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });
     res.json(alert);
@@ -666,7 +704,8 @@ router.post('/eligibility-alerts/:id/acknowledge', isAuthenticated, async (req: 
 router.post('/eligibility-alerts/:id/resolve', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const { notes } = req.body;
     const alert = await storage.resolveEligibilityAlert(id, userId, notes);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });
@@ -680,7 +719,8 @@ router.post('/eligibility-alerts/:id/resolve', isAuthenticated, async (req: any,
 router.post('/eligibility-alerts/:id/dismiss', isAuthenticated, async (req: any, res) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || 'system';
+    const userId = callerUserId(req);
+    if (!userId) return res.status(401).json({ message: 'User not authenticated' });
     const { notes } = req.body;
     const alert = await storage.dismissEligibilityAlert(id, userId, notes);
     if (!alert) return res.status(404).json({ message: 'Alert not found' });
@@ -1047,7 +1087,18 @@ router.patch('/patients/:patientId/plan-benefits/:benefitsId', isAuthenticated, 
     if (!existingBenefits.some((b: any) => b.id === benefitsId)) {
       return res.status(404).json({ error: 'Plan benefits record not found for this patient' });
     }
-    const updated = await storage.updatePlanBenefits(benefitsId, req.body);
+    const changes: Record<string, any> = stripImmutable(req.body ?? {});
+    // A source document must be one of this patient's own; a foreign or
+    // missing document answers the same way.
+    if (changes.documentId != null) {
+      const docId = Number(changes.documentId);
+      const doc = Number.isInteger(docId) && docId > 0 ? await storage.getPlanDocument(docId) : undefined;
+      if (!doc || doc.patientId !== patientId) {
+        return res.status(404).json({ error: 'Plan document not found for this patient' });
+      }
+      changes.documentId = docId;
+    }
+    const updated = await storage.updatePlanBenefits(benefitsId, changes);
     res.json({ success: true, benefits: updated });
   } catch (error) {
     logger.error('Error updating plan benefits', { error: error instanceof Error ? error.message : String(error) });
@@ -1216,7 +1267,8 @@ router.get('/cost-estimate/quick', isAuthenticated, async (req: any, res) => {
   try {
     const { insurance, duration, sessionRate } = req.query;
     if (!insurance) return res.status(400).json({ message: 'Insurance provider name is required' });
-    const estimate = await getQuickEstimate(insurance, parseInt(duration) || 45, parseInt(sessionRate) || 300);
+    const practiceId = getAuthorizedPracticeId(req);
+    const estimate = await getQuickEstimate(practiceId, insurance, parseInt(duration) || 45, parseInt(sessionRate) || 300);
     res.json(estimate);
   } catch (error) {
     logger.error('Error getting quick estimate', { error: error instanceof Error ? error.message : String(error) });

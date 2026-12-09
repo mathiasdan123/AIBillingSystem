@@ -14,37 +14,39 @@
 
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import * as timeTrackingService from '../services/timeTrackingService';
 import logger from '../services/logger';
+import { storage } from '../storage';
+import { hasRef, parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
 
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
+const NOT_FOUND_PATIENT = { message: 'Patient not found' };
+const NOT_FOUND_APPOINTMENT = { message: 'Appointment not found' };
+
+/**
+ * A patient or appointment named in a request must belong to the caller's
+ * practice. A foreign id answers exactly like a missing one. Returns the
+ * refusal body, or null when every named reference is the caller's own.
+ */
+async function foreignReference(
+  practiceId: number,
+  patientId: unknown,
+  appointmentId: unknown,
+): Promise<{ message: string } | null> {
+  if (hasRef(patientId) && patientId !== '') {
+    const id = parseRefId(patientId);
+    const patient = id === null ? undefined : await storage.getPatient(id);
+    if (!patient || patient.practiceId !== practiceId) return NOT_FOUND_PATIENT;
   }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
+  if (hasRef(appointmentId) && appointmentId !== '') {
+    const id = parseRefId(appointmentId);
+    const appt = id === null ? undefined : await storage.getAppointment(id);
+    if (!appt || appt.practiceId !== practiceId) return NOT_FOUND_APPOINTMENT;
   }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
+  return null;
+}
 
 /**
  * POST /api/time-tracking/start
@@ -63,6 +65,9 @@ router.post('/start', isAuthenticated, async (req: any, res) => {
     if (!activityType) {
       return res.status(400).json({ message: 'activityType is required' });
     }
+
+    const refused = await foreignReference(practiceId, patientId || undefined, appointmentId || undefined);
+    if (refused) return res.status(404).json(refused);
 
     const entry = await timeTrackingService.startTimer(
       userId,
@@ -124,6 +129,9 @@ router.post('/manual', isAuthenticated, async (req: any, res) => {
     if (!activityType || !startTime || !endTime) {
       return res.status(400).json({ message: 'activityType, startTime, and endTime are required' });
     }
+
+    const refused = await foreignReference(practiceId, patientId || undefined, appointmentId || undefined);
+    if (refused) return res.status(404).json(refused);
 
     const entry = await timeTrackingService.createManualEntry(userId, practiceId, {
       activityType,
@@ -235,6 +243,8 @@ router.patch('/:id', isAuthenticated, async (req: any, res) => {
     }
 
     const { activityType, notes, billable, patientId, appointmentId } = req.body;
+    const refused = await foreignReference(getAuthorizedPracticeId(req), patientId, appointmentId);
+    if (refused) return res.status(404).json(refused);
     const data: any = {};
     if (activityType !== undefined) data.activityType = activityType;
     if (notes !== undefined) data.notes = notes;

@@ -10,6 +10,9 @@
 
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { storage } from '../storage';
 import logger from '../services/logger';
 import {
   createTemplate,
@@ -24,17 +27,6 @@ import {
 } from '../services/intakeFormService';
 
 const router = Router();
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  return requestedPracticeId && requestedPracticeId !== userPracticeId ? userPracticeId : (requestedPracticeId || userPracticeId);
-};
 
 // ==================== Template Routes ====================
 
@@ -155,7 +147,14 @@ router.post('/submissions', isAuthenticated, async (req: any, res) => {
       return res.status(400).json({ message: 'templateId, patientId, and responses are required' });
     }
 
-    const submission = await submitForm(templateId, practiceId, patientId, responses);
+    // The patient must be a patient of the caller's practice. Anyone else reads like a missing one.
+    const patientRef = typeof patientId === 'number' ? patientId : typeof patientId === 'string' && /^\d+$/.test(patientId) ? Number(patientId) : NaN;
+    const patient = Number.isSafeInteger(patientRef) ? await storage.getPatient(patientRef) : undefined;
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
+    }
+
+    const submission = await submitForm(templateId, practiceId, patientRef, responses);
     res.status(201).json(submission);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -175,7 +174,7 @@ router.post('/submissions/:id/review', isAuthenticated, async (req: any, res) =>
   try {
     const practiceId = getAuthorizedPracticeId(req);
     const id = parseInt(req.params.id);
-    const userId = req.user?.id || req.userId;
+    const userId = callerUserId(req);
 
     if (!userId) {
       return res.status(401).json({ message: 'User not authenticated' });

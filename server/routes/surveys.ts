@@ -23,7 +23,7 @@ import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
 import logger from '../services/logger';
 import { sendEmail } from '../services/emailService';
-import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
@@ -82,17 +82,6 @@ function scoreStandardized(type: string, responses: Array<{ questionId: string; 
     default: return { totalScore: null, severity: null };
   }
 }
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  return requestedPracticeId && requestedPracticeId !== userPracticeId ? userPracticeId : (requestedPracticeId || userPracticeId);
-};
 
 // Helper: get patient from portal token
 const getPatientFromPortalToken = async (req: any): Promise<{ patient: any; access: any } | null> => {
@@ -210,7 +199,7 @@ router.post('/assign', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    const userId = req.user?.id || req.userId;
+    const userId = req.user?.claims?.sub;
     const { surveyTemplateId, patientIds: rawPatientIds, dueDate } = req.body ?? {};
 
     if (!surveyTemplateId || !rawPatientIds || !Array.isArray(rawPatientIds) || rawPatientIds.length === 0) {

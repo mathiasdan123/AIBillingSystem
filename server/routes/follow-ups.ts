@@ -31,6 +31,7 @@ import {
 import { parseDateOnly } from '../utils/dateOnly';
 import { getBusinessTimeZone, zonedInstant } from '../utils/timezone';
 import logger from '../services/logger';
+import { userInPractice } from '../utils/practiceUser';
 
 const router = Router();
 
@@ -173,6 +174,11 @@ router.patch('/:id', isAuthenticated, async (req: any, res) => {
     // the date is resolved in the practice timezone in one place.
     if (snoozedUntil !== undefined && snoozedUntil !== null) {
       return res.status(400).json({ message: 'Use POST /:id/snooze to snooze; PATCH accepts snoozedUntil: null only' });
+    }
+
+    // An assignee must be a user of the caller's practice; null clears the assignment.
+    if (assignedTo !== undefined && assignedTo !== null && !(await userInPractice(assignedTo, practiceId))) {
+      return res.status(404).json({ message: 'Assignee not found' });
     }
 
     const updates: FollowUpUpdates = { status, notes, assignedTo, priority };

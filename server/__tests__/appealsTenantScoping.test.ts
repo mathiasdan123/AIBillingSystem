@@ -162,3 +162,39 @@ describe('an appeal draft withdrawn because its claim was voided', () => {
     expect(res.body.status).toBe('withdrawn');
   });
 });
+
+describe('appeals PATCH - tenant fields and claim re-pointing', () => {
+  it('never writes practiceId, patientId or id from the body', async () => {
+    storageStub.getAppealById.mockResolvedValue(OWN_APPEAL as any);
+    const res = await request(makeApp())
+      .patch('/api/appeals/42')
+      .send({ notes: 'edit', practiceId: 99, patientId: 5, id: 1 });
+    expect(res.status).toBe(200);
+    const written = storageStub.updateAppealRecord.mock.calls[0][1] as any;
+    expect(written.notes).toBe('edit');
+    expect(written).not.toHaveProperty('practiceId');
+    expect(written).not.toHaveProperty('patientId');
+    expect(written).not.toHaveProperty('id');
+  });
+
+  it('refuses a claimId in another practice exactly like a missing claim', async () => {
+    storageStub.getAppealById.mockResolvedValue(OWN_APPEAL as any);
+    storageStub.getClaim.mockImplementation((async (id: number) =>
+      id === 500 ? { id: 500, practiceId: 99, patientId: 9 } : undefined) as any);
+    const foreign = await request(makeApp()).patch('/api/appeals/42').send({ claimId: 500 });
+    const missing = await request(makeApp()).patch('/api/appeals/42').send({ claimId: 501 });
+    expect(foreign.status).toBe(404);
+    expect(foreign.status).toBe(missing.status);
+    expect(foreign.body).toEqual(missing.body);
+    expect(storageStub.updateAppealRecord).not.toHaveBeenCalled();
+  });
+
+  it('allows re-pointing at a claim in the caller\'s own practice', async () => {
+    storageStub.getAppealById.mockResolvedValue(OWN_APPEAL as any);
+    storageStub.getClaim.mockImplementation((async (id: number) =>
+      ({ id, practiceId: 7, patientId: 1 })) as any);
+    const res = await request(makeApp()).patch('/api/appeals/42').send({ claimId: 2 });
+    expect(res.status).toBe(200);
+    expect((storageStub.updateAppealRecord.mock.calls[0][1] as any).claimId).toBe(2);
+  });
+});

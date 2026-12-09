@@ -917,23 +917,27 @@ export async function getUniqueInsuranceProviders(practiceId?: number): Promise<
   return result.map((r: any) => r.provider);
 }
 
-export async function getRatesRankedByReimbursement(insuranceProvider: string): Promise<InsuranceRate[]> {
+export async function getRatesRankedByReimbursement(insuranceProvider: string, practiceId?: number): Promise<InsuranceRate[]> {
+  const conditions = [eq(insuranceRates.insuranceProvider, insuranceProvider)];
+  if (practiceId != null) conditions.push(insuranceRateScope(practiceId));
   return await db
     .select()
     .from(insuranceRates)
-    .where(eq(insuranceRates.insuranceProvider, insuranceProvider))
+    .where(and(...conditions))
     .orderBy(desc(insuranceRates.inNetworkRate));
 }
 
-export async function getBestPayingCode(insuranceProvider: string, cptCodeList: string[]): Promise<InsuranceRate | undefined> {
+export async function getBestPayingCode(insuranceProvider: string, cptCodeList: string[], practiceId?: number): Promise<InsuranceRate | undefined> {
   if (cptCodeList.length === 0) return undefined;
+  const conditions = [
+    eq(insuranceRates.insuranceProvider, insuranceProvider),
+    inArray(insuranceRates.cptCode, cptCodeList),
+  ];
+  if (practiceId != null) conditions.push(insuranceRateScope(practiceId));
   const rates = await db
     .select()
     .from(insuranceRates)
-    .where(and(
-      eq(insuranceRates.insuranceProvider, insuranceProvider),
-      inArray(insuranceRates.cptCode, cptCodeList)
-    ))
+    .where(and(...conditions))
     .orderBy(desc(insuranceRates.inNetworkRate))
     .limit(1);
   return rates[0];

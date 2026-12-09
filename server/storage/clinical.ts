@@ -1103,10 +1103,10 @@ export async function updateReferral(id: number, updates: Partial<InsertReferral
   return updated;
 }
 
-export async function updateReferralStatus(id: number, status: string, userId: string): Promise<Referral | undefined> {
-  const updates: any = { status, updatedAt: new Date() };
-  if (status === 'completed') updates.completedAt = new Date();
-  if (status === 'scheduled') updates.scheduledAt = new Date();
+export async function updateReferralStatus(id: number, status: string, userId?: string | null): Promise<Referral | undefined> {
+  const now = new Date();
+  const updates: any = { status, statusUpdatedAt: now, updatedAt: now };
+  if (userId) updates.statusUpdatedBy = userId;
 
   const [updated] = await db
     .update(referrals)

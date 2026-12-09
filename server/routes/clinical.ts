@@ -63,7 +63,9 @@ import { storage } from '../storage';
 import { db } from '../db';
 import { treatmentInterventions, treatmentPlans } from '@shared/schema';
 import { isAuthenticated } from '../replitAuth';
+import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
+import { userInPractice } from '../utils/practiceUser';
 import { assertPhiAiAllowed } from '../utils/phiAiGuard';
 import {
   goalBelongsToPlan,
@@ -74,20 +76,9 @@ import {
   sessionBelongsTo,
   treatmentPlanBelongsTo,
 } from '../utils/clinicalOwnership';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
-
-// Helper to get authorized practiceId
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) return userPracticeId;
-  return requestedPracticeId || userPracticeId;
-};
 
 // Treatment interventions have no practiceId of their own -- ownership is via
 // their treatment plan. No singular by-id getter exists in storage/clinical.ts
@@ -167,6 +158,9 @@ router.post('/treatment-plans', isAuthenticated, async (req: any, res) => {
     if (!patient || !isOwnedByCaller(req, patient.practiceId)) {
       return res.status(404).json({ message: 'Patient not found' });
     }
+    if (req.body?.therapistId != null && !(await userInPractice(req.body.therapistId, patient.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
+    }
     // The plan's practice is the verified patient's practice, so a plan can
     // never sit in one practice while pointing at another practice's patient.
     const plan = await storage.createTreatmentPlan({ ...req.body, patientId, practiceId: patient.practiceId });
@@ -183,6 +177,9 @@ router.patch('/treatment-plans/:id', isAuthenticated, async (req: any, res) => {
     const existing = await storage.getTreatmentPlan(id);
     if (!existing || !isOwnedByCaller(req, existing.practiceId)) {
       return res.status(404).json({ message: 'Treatment plan not found' });
+    }
+    if (req.body?.therapistId != null && !(await userInPractice(req.body.therapistId, existing.practiceId))) {
+      return res.status(404).json({ message: 'Therapist not found' });
     }
     const plan = await storage.updateTreatmentPlan(id, req.body);
     res.json(plan);
@@ -481,7 +478,7 @@ router.post('/goals/:goalId/progress', isAuthenticated, async (req: any, res) =>
     if (hasRef(req.body?.sessionId) && !(await sessionBelongsTo(req.body.sessionId, goal.practiceId, goal.patientId))) {
       return res.status(404).json({ message: 'Session not found' });
     }
-    const note = await storage.createGoalProgressNote({ ...req.body, goalId, therapistId: req.user?.id });
+    const note = await storage.createGoalProgressNote({ ...req.body, goalId, therapistId: callerUserId(req) ?? undefined });
     res.status(201).json(note);
   } catch (error) {
     logger.error('Error creating progress note', { error: error instanceof Error ? error.message : String(error) });

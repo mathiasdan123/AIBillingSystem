@@ -13,6 +13,7 @@ import { Router, type Response, type NextFunction } from 'express';
 import { eq, and, lte, gte, or, sql } from 'drizzle-orm';
 import { isAuthenticated } from '../replitAuth';
 import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { userInPractice } from '../utils/practiceUser';
 import { db, dbReady } from '../db';
 import { providerCredentials } from '@shared/schema';
 import logger from '../services/logger';
@@ -147,7 +148,11 @@ router.get('/at-risk', isAuthenticated, async (req: any, res: Response) => {
  * materials for a brand-new hire before that person has been added to
  * the Therapists tab.
  */
-async function resolveProviderForDraft(body: any): Promise<{
+/** A providerId that is missing, or belongs to another practice. */
+class ProviderNotFoundError extends Error {}
+const PROVIDER_NOT_FOUND = { message: 'Provider not found' };
+
+async function resolveProviderForDraft(body: any, practiceId: number): Promise<{
   firstName: string;
   lastName: string;
   credentials: string | null;
@@ -155,11 +160,10 @@ async function resolveProviderForDraft(body: any): Promise<{
   licenseNumber: string | null;
   taxonomyCode: string | null;
 } | null> {
-  const { storage } = await import('../storage');
-  // Path A — existing therapist by id.
+  // Path A — existing therapist by id, who must be a user of the caller's practice.
   if (body?.providerId) {
-    const p = await storage.getUser(body.providerId);
-    if (!p) return null;
+    const p = await userInPractice(body.providerId, practiceId);
+    if (!p) throw new ProviderNotFoundError();
     return {
       firstName: p.firstName ?? '',
       lastName: p.lastName ?? '',
@@ -194,7 +198,13 @@ router.post('/draft-packet', isAuthenticated, async (req: any, res: Response) =>
     if (!payerName) {
       return res.status(400).json({ message: 'payerName is required.' });
     }
-    const provider = await resolveProviderForDraft(req.body);
+    let provider: Awaited<ReturnType<typeof resolveProviderForDraft>>;
+    try {
+      provider = await resolveProviderForDraft(req.body, practiceId);
+    } catch (error) {
+      if (error instanceof ProviderNotFoundError) return res.status(404).json(PROVIDER_NOT_FOUND);
+      throw error;
+    }
     if (!provider) {
       return res.status(400).json({
         message: 'Either providerId (existing therapist) or providerName (freehand) is required.',
@@ -281,7 +291,11 @@ router.post('/bulk-draft-packet', isAuthenticated, async (req: any, res: Respons
 
     const results: any[] = [];
     for (const p of providers) {
-      const provider = await resolveProviderForDraft(p);
+      // A provider of another practice is reported exactly like one that does not exist.
+      const provider = await resolveProviderForDraft(p, practiceId).catch((error) => {
+        if (error instanceof ProviderNotFoundError) return null;
+        throw error;
+      });
       const providerLabel = provider
         ? `${provider.firstName} ${provider.lastName}`.trim() || 'Unknown provider'
         : 'Unknown provider';
@@ -331,7 +345,13 @@ router.post('/draft-application', isAuthenticated, async (req: any, res: Respons
     if (!payerName) {
       return res.status(400).json({ message: 'payerName is required.' });
     }
-    const provider = await resolveProviderForDraft(req.body);
+    let provider: Awaited<ReturnType<typeof resolveProviderForDraft>>;
+    try {
+      provider = await resolveProviderForDraft(req.body, practiceId);
+    } catch (error) {
+      if (error instanceof ProviderNotFoundError) return res.status(404).json(PROVIDER_NOT_FOUND);
+      throw error;
+    }
     if (!provider) {
       return res.status(400).json({
         message: 'Either providerId (existing therapist) or providerName (freehand) is required.',
@@ -456,6 +476,7 @@ router.post('/', isAuthenticated, isAdmin, async (req: any, res: Response) => {
     if (!providerId || !providerName || !payerName) {
       return res.status(400).json({ message: 'providerId, providerName, and payerName are required' });
     }
+    if (!(await userInPractice(providerId, practiceId))) return res.status(404).json(PROVIDER_NOT_FOUND);
 
     const [result] = await db
       .insert(providerCredentials)
@@ -510,6 +531,9 @@ router.patch('/:id', isAuthenticated, isAdmin, async (req: any, res: Response) =
 
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({ message: 'No valid fields to update' });
+    }
+    if (updates.providerId !== undefined && !(await userInPractice(updates.providerId, practiceId))) {
+      return res.status(404).json(PROVIDER_NOT_FOUND);
     }
 
     updates.updatedAt = new Date();

@@ -86,6 +86,8 @@ export async function estimatePatientCost(
   }
 
   const insuranceProvider = patient.insuranceProvider || "Unknown";
+  // Payer rates are read for the patient's own practice.
+  const practiceId = patient.practiceId;
   const notes: string[] = [];
   let confidence: 'high' | 'medium' | 'low' = 'high';
 
@@ -110,7 +112,7 @@ export async function estimatePatientCost(
       const billedAmount = baseRate * code.units;
 
       // Get insurance rate for this code
-      const insuranceRate = await storage.getInsuranceRateByCode(insuranceProvider, code.code);
+      const insuranceRate = await storage.getInsuranceRateByCode(insuranceProvider, code.code, practiceId);
 
       let expectedReimbursement = 0;
       let rateUsed: number | null = null;
@@ -141,7 +143,7 @@ export async function estimatePatientCost(
   let expectedInsurancePayment = codeEstimates.reduce((sum, c) => sum + c.expectedReimbursement, 0);
 
   // Get default coinsurance/copay from first rate found
-  const firstRate = await storage.getInsuranceRateByCode(insuranceProvider, cptCodes[0]?.code || '97110');
+  const firstRate = await storage.getInsuranceRateByCode(insuranceProvider, cptCodes[0]?.code || '97110', practiceId);
   const coinsurancePercent = firstRate?.coinsurancePercent
     ? parseFloat(firstRate.coinsurancePercent.toString())
     : 20;
@@ -471,9 +473,10 @@ export async function saveContractRates(
 
 /**
  * Get a quick estimate for a patient without detailed CPT codes
- * Uses average rates for the insurance
+ * Uses the practice's average rates for the insurance
  */
 export async function getQuickEstimate(
+  practiceId: number,
   insuranceProvider: string,
   sessionDurationMinutes: number = 45,
   sessionRate: number = STANDARD_SESSION_RATE
@@ -485,7 +488,7 @@ export async function getQuickEstimate(
 }> {
 
   // Get all rates for this insurance
-  const rates = await storage.getInsuranceRates(insuranceProvider);
+  const rates = await storage.getInsuranceRates(insuranceProvider, practiceId);
 
   if (rates.length === 0) {
     // No rates - use industry average (60% reimbursement)

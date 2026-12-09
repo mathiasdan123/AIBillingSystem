@@ -26,8 +26,9 @@ import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { weekdayOfDateString, formatDateOnlyLong } from '../utils/dateOnly';
 import { zonedInstant } from '../utils/timezone';
-import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
+import { coerceTimestamps, InvalidFieldError, pickAllowed } from '../utils/sanitizeUpdate';
 
 const router = Router();
 
@@ -44,33 +45,50 @@ async function ownWaitlistEntry(id: unknown, practiceId: number) {
   return entry && entry.practiceId === practiceId ? entry : undefined;
 }
 
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
+/**
+ * What a new waitlist entry or an update to one may carry: what the patient
+ * asked for and how staff rank it. The offer, notification and scheduling columns are
+ * written by the offer, notify, accept, decline and schedule routes only.
+ */
+const WAITLIST_UPDATABLE = [
+  'therapistId', 'preferredDays', 'preferredTimeStart', 'preferredTimeEnd', 'appointmentType',
+  'priority', 'status', 'reason', 'notes', 'expiresAt',
+] as const;
+/** The statuses staff set by hand. The others belong to the routes named above. */
+const WAITLIST_STAFF_STATUSES = ['waiting', 'cancelled'];
+
+type Refusal = { refuse: number; message: string };
+
+/**
+ * The update to apply for a request body, or the refusal to answer with.
+ * Fields outside the list are dropped, as the storage layer already dropped
+ * the id, practice and patient.
+ */
+async function waitlistUpdates(body: unknown, existing: { status: string | null }, practiceId: number): Promise<{ updates: Record<string, any> } | Refusal> {
+  const updates = pickAllowed(body, WAITLIST_UPDATABLE);
+  if ('status' in updates) {
+    if (updates.status === existing.status) delete updates.status;
+    else if (!WAITLIST_STAFF_STATUSES.includes(updates.status)) {
+      return { refuse: 400, message: 'That status is set by the offer, accept, decline and schedule actions.' };
+    }
   }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
+  if ('therapistId' in updates) {
+    if (updates.therapistId === null || updates.therapistId === '') updates.therapistId = null;
+    else {
+      // A preferred therapist is a member of the caller's practice. Anyone
+      // else reads exactly like a user that does not exist.
+      const therapist = typeof updates.therapistId === 'string' ? await storage.getUser(updates.therapistId) : undefined;
+      if (!therapist || therapist.practiceId !== practiceId) return { refuse: 404, message: 'Therapist not found' };
+    }
   }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
+  try {
+    coerceTimestamps(updates, ['expiresAt']);
+  } catch (error) {
+    if (error instanceof InvalidFieldError) return { refuse: 400, message: error.message };
+    throw error;
   }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
+  return { updates };
+}
 
 // Middleware to check if user has admin or billing role
 const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => {
@@ -176,12 +194,12 @@ router.post('/waitlist', isAuthenticated, async (req: any, res) => {
     if (!patient || patientId === null || patient.practiceId !== practiceId) {
       return res.status(404).json({ message: 'Patient not found' });
     }
-    const data = {
-      ...req.body,
-      patientId,
-      practiceId,
-    };
-    const entry = await storage.createWaitlistEntry(data);
+    // The same named fields an update may carry. A new entry starts as
+    // waiting, filed under the caller's practice and the patient checked above.
+    const allowed = await waitlistUpdates(req.body, { status: 'waiting' }, practiceId);
+    if ('refuse' in allowed) return res.status(allowed.refuse).json({ message: allowed.message });
+    if ('status' in allowed.updates) return res.status(400).json({ message: 'A new waitlist entry starts as waiting.' });
+    const entry = await storage.createWaitlistEntry({ ...allowed.updates, patientId, practiceId } as any);
     res.status(201).json(entry);
   } catch (error) {
     logger.error('Error creating waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -196,7 +214,9 @@ router.put('/waitlist/:id', isAuthenticated, async (req: any, res) => {
     if (practiceId === null) return;
     const existing = await ownWaitlistEntry(req.params.id, practiceId);
     if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
-    const entry = await storage.updateWaitlistEntry(existing.id, req.body);
+    const allowed = await waitlistUpdates(req.body, existing, practiceId);
+    if ('refuse' in allowed) return res.status(allowed.refuse).json({ message: allowed.message });
+    const entry = await storage.updateWaitlistEntry(existing.id, allowed.updates);
     res.json(entry);
   } catch (error) {
     logger.error('Error updating waitlist entry', { error: error instanceof Error ? error.message : String(error) });
@@ -211,7 +231,9 @@ router.patch('/waitlist/:id', isAuthenticated, async (req: any, res) => {
     if (practiceId === null) return;
     const existing = await ownWaitlistEntry(req.params.id, practiceId);
     if (!existing) return res.status(404).json(ENTRY_NOT_FOUND);
-    const entry = await storage.updateWaitlistEntry(existing.id, req.body);
+    const allowed = await waitlistUpdates(req.body, existing, practiceId);
+    if ('refuse' in allowed) return res.status(allowed.refuse).json({ message: allowed.message });
+    const entry = await storage.updateWaitlistEntry(existing.id, allowed.updates);
     res.json(entry);
   } catch (error) {
     logger.error('Error updating waitlist entry', { error: error instanceof Error ? error.message : String(error) });

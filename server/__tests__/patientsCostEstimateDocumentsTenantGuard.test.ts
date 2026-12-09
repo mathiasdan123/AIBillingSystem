@@ -43,6 +43,7 @@ vi.mock('../services/emailTemplates', () => ({ portalWelcome: vi.fn(), intakeSub
 vi.mock('../services/insuranceCostEstimator', () => ({ getQuickEstimate: vi.fn(async () => ({ estimatedCost: 100 })) }));
 
 import patientsRouter from '../routes/patients';
+import { getQuickEstimate } from '../services/insuranceCostEstimator';
 
 function buildApp(): Express {
   const app = express();
@@ -71,6 +72,8 @@ describe('patients tenant guard — cost-estimate and documents (F1/F2)', () => 
       const res = await request(buildApp()).get('/api/patients/11/cost-estimate');
       expect(res.status).toBe(200);
       expect(res.body.patient.id).toBe(11);
+      // The estimate uses the rates of the patient's own practice.
+      expect(getQuickEstimate).toHaveBeenCalledWith(2, 'Cigna', 45, 300);
     });
 
     it('lets a platform admin reach a patient in another practice', async () => {

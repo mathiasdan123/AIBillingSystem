@@ -689,7 +689,15 @@ describe('edi835Parser', () => {
       expect(getReasonCodeDescription('2')).toBe('Coinsurance amount');
       expect(getReasonCodeDescription('3')).toBe('Copayment amount');
       expect(getReasonCodeDescription('45')).toContain('fee schedule');
-      expect(getReasonCodeDescription('97')).toContain('not provided');
+      // The four that once carried a different code's meaning, as published by X12.
+      expect(getReasonCodeDescription('22')).toBe('This care may be covered by another payer per coordination of benefits');
+      expect(getReasonCodeDescription('23')).toContain('prior payer(s) adjudication');
+      expect(getReasonCodeDescription('24')).toContain('capitation');
+      expect(getReasonCodeDescription('50')).toContain('medical necessity');
+      expect(getReasonCodeDescription('97')).toContain('included in the payment/allowance for another service');
+      expect(getReasonCodeDescription('97')).not.toContain('not provided');
+      expect(getReasonCodeDescription('11')).toContain('diagnosis is inconsistent');
+      expect(getReasonCodeDescription('27')).toBe('Expenses incurred after coverage terminated');
       expect(getReasonCodeDescription('109')).toContain('not covered');
       expect(getReasonCodeDescription('253')).toContain('Sequestration');
       expect(getReasonCodeDescription('9999')).toBe('Reason code 9999');

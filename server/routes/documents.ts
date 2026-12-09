@@ -11,38 +11,13 @@
 
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { DOCUMENT_FILE_TYPES } from '@shared/schema';
 import * as documentService from '../services/documentService';
 import logger from '../services/logger';
+import { storage } from '../storage';
 
 const router = Router();
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
 
 /**
  * GET /api/documents/stats
@@ -121,6 +96,12 @@ router.post('/patient/:patientId', isAuthenticated, async (req: any, res) => {
 
     if (isNaN(patientId)) {
       return res.status(400).json({ message: 'Invalid patient ID' });
+    }
+
+    // The patient must be a patient of the caller's practice. Anyone else reads like a missing one.
+    const patient = await storage.getPatient(patientId);
+    if (!patient || patient.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Patient not found' });
     }
 
     const { fileName, fileType, fileSize, mimeType, storagePath, notes } = req.body;

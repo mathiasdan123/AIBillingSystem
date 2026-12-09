@@ -18,12 +18,13 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { stripImmutable } from '../utils/sanitizeUpdate';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
 import { telehealthJoinLimiter } from '../middleware/rate-limiter';
-import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
 
 const router = Router();
@@ -47,34 +48,6 @@ const isAdminOrBilling = async (req: any, res: Response, next: NextFunction) => 
   }
 };
 
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
-
 // ==================== AUTHENTICATED TELEHEALTH ROUTES ====================
 
 // Get telehealth settings
@@ -92,7 +65,7 @@ router.get('/telehealth/settings', isAuthenticated, async (req: any, res) => {
 // Save telehealth settings
 router.post('/telehealth/settings', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
   try {
-    const data = { ...req.body, practiceId: getAuthorizedPracticeId(req) };
+    const data = { ...stripImmutable(req.body ?? {}), practiceId: getAuthorizedPracticeId(req) };
     const settings = await storage.upsertTelehealthSettings(data);
     res.json(settings);
   } catch (error) {

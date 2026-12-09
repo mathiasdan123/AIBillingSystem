@@ -8,11 +8,13 @@
  */
 
 import { Router } from 'express';
+import { z } from 'zod';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
-import { callerPracticeOrRefuse } from '../utils/practiceScope';
+import { callerPracticeOrRefuse, getAuthorizedPracticeId } from '../utils/practiceScope';
 import { parseRefId } from '../utils/clinicalOwnership';
+import { coerceTimestamps, InvalidFieldError, pickAllowed } from '../utils/sanitizeUpdate';
 
 const router = Router();
 
@@ -35,6 +37,58 @@ async function ownReferral(id: unknown, practiceId: number) {
   const referral = await storage.getReferral(referralId);
   return referral && referral.practiceId === practiceId ? referral : undefined;
 }
+
+/** What an update to a referral source may change: its descriptive fields. */
+const SOURCE_UPDATABLE = [
+  'type', 'name', 'organization', 'specialty', 'email', 'phone', 'fax', 'address', 'npi', 'credentials', 'notes', 'isActive',
+] as const;
+/**
+ * What an update to a referral may change. Not the patient, and not who last
+ * changed the status or when: those are not taken from a request body.
+ */
+const REFERRAL_UPDATABLE = [
+  'direction', 'referralSourceId', 'externalProviderName', 'externalProviderOrg', 'externalProviderPhone',
+  'externalProviderFax', 'externalProviderEmail', 'referralDate', 'receivedDate', 'reason', 'diagnosisCodes',
+  'urgency', 'status', 'referredToSpecialty', 'referralLetterSent', 'referralLetterSentAt', 'firstContactDate',
+  'firstAppointmentDate', 'appointmentId', 'authorizationRequired', 'authorizationNumber', 'authorizationStatus',
+  'followUpRequired', 'followUpDate', 'followUpCompleted', 'followUpNotes', 'notes', 'internalNotes',
+] as const;
+/** What a new referral may carry: the same fields, and the patient it is for. */
+const REFERRAL_CREATABLE = [...REFERRAL_UPDATABLE, 'patientId'] as const;
+/** What a new communication on a referral may carry. Not its referral, and not who filed it. */
+const COMMUNICATION_FIELDS = ['type', 'direction', 'subject', 'content', 'sentAt', 'receivedAt', 'attachments'] as const;
+
+/** Non-empty text (after trimming). */
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+
+const isHttpUrl = (value: string) => {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * What a communication's free fields may hold. The subject fits its column
+ * (255 characters). Attachments are a short list of {name, url, type}; other
+ * keys are dropped and the url must be http or https.
+ */
+const communicationExtrasSchema = z.object({
+  subject: z.string().max(255).nullable().optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(255),
+        url: z.string().max(2048).refine(isHttpUrl, 'url must be http or https'),
+        type: z.string().max(100).optional(),
+      }),
+    )
+    .max(20)
+    .nullable()
+    .optional(),
+});
 
 const named = (value: unknown) => value !== undefined && value !== null && value !== '';
 
@@ -59,17 +113,6 @@ async function foreignReference(body: any, practiceId: number): Promise<string |
   }
   return null;
 }
-
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) return userPracticeId;
-  return requestedPracticeId || userPracticeId;
-};
 
 // ==================== REFERRAL SOURCES ====================
 
@@ -105,8 +148,13 @@ router.post('/referral-sources', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    // Filed under the caller's practice, whatever the body says.
-    const source = await storage.createReferralSource({ ...req.body, practiceId });
+    // The same named fields an update may carry, filed under the caller's practice.
+    const fields = pickAllowed(req.body, SOURCE_UPDATABLE);
+    // type and name are required columns; name fits its 255-character column.
+    if (!isText(fields.type) || !isText(fields.name) || fields.name.length > 255) {
+      return res.status(400).json({ message: 'type and name are required, and name is at most 255 characters' });
+    }
+    const source = await storage.createReferralSource({ ...fields, practiceId } as any);
     res.status(201).json(source);
   } catch (error) {
     logger.error('Error creating referral source', { error: error instanceof Error ? error.message : String(error) });
@@ -120,7 +168,7 @@ router.patch('/referral-sources/:id', isAuthenticated, async (req: any, res) => 
     if (practiceId === null) return;
     const existing = await ownReferralSource(req.params.id, practiceId);
     if (!existing) return res.status(404).json(SOURCE_NOT_FOUND);
-    const source = await storage.updateReferralSource(existing.id, req.body);
+    const source = await storage.updateReferralSource(existing.id, pickAllowed(req.body, SOURCE_UPDATABLE));
     if (!source) return res.status(404).json(SOURCE_NOT_FOUND);
     res.json(source);
   } catch (error) {
@@ -222,10 +270,26 @@ router.post('/referrals', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;
-    const foreign = await foreignReference(req.body, practiceId);
+    // The fields an update may carry, and the patient. Who last changed the
+    // status, and when, is not taken from a request body here either.
+    const fields = pickAllowed(req.body, REFERRAL_CREATABLE);
+    // direction, referralDate and reason are required columns; the date column takes a calendar date.
+    if (!isText(fields.direction) || !isText(fields.reason) || !isText(fields.referralDate)) {
+      return res.status(400).json({ message: 'direction, referralDate and reason are required' });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}/.test(fields.referralDate) || Number.isNaN(new Date(fields.referralDate).getTime())) {
+      return res.status(400).json({ message: 'referralDate is not a valid date' });
+    }
+    const foreign = await foreignReference(fields, practiceId);
     if (foreign) return res.status(404).json({ message: foreign });
+    try {
+      coerceTimestamps(fields, ['referralLetterSentAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
     // Filed under the caller's practice, whatever the body says.
-    const referral = await storage.createReferral({ ...req.body, practiceId });
+    const referral = await storage.createReferral({ ...fields, practiceId } as any);
     res.status(201).json(referral);
   } catch (error) {
     logger.error('Error creating referral', { error: error instanceof Error ? error.message : String(error) });
@@ -239,11 +303,17 @@ router.patch('/referrals/:id', isAuthenticated, async (req: any, res) => {
     if (practiceId === null) return;
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
-    // The patient cannot be changed here; a source or appointment can, but
-    // only to one of the same practice.
-    const { patientId: _ignored, ...updates } = req.body ?? {};
+    // Only the listed fields can be changed here. The patient is not one of
+    // them; a source or appointment is, but only to one of the same practice.
+    const updates = pickAllowed(req.body, REFERRAL_UPDATABLE);
     const foreign = await foreignReference(updates, practiceId);
     if (foreign) return res.status(404).json({ message: foreign });
+    try {
+      coerceTimestamps(updates, ['referralLetterSentAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
     const referral = await storage.updateReferral(existing.id, updates);
     if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
@@ -260,8 +330,8 @@ router.post('/referrals/:id/status', isAuthenticated, async (req: any, res) => {
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
     const { status } = req.body ?? {};
-    const userId = req.user?.id || 'system';
-    const referral = await storage.updateReferralStatus(existing.id, status, userId);
+    // Who changed it is the signed-in user, never a value from the body.
+    const referral = await storage.updateReferralStatus(existing.id, status, req.user?.claims?.sub);
     if (!referral) return res.status(404).json(REFERRAL_NOT_FOUND);
     res.json(referral);
   } catch (error) {
@@ -292,11 +362,28 @@ router.post('/referrals/:id/communications', isAuthenticated, async (req: any, r
     if (practiceId === null) return;
     const existing = await ownReferral(req.params.id, practiceId);
     if (!existing) return res.status(404).json(REFERRAL_NOT_FOUND);
+    const fields = pickAllowed(req.body, COMMUNICATION_FIELDS);
+    if (!named(fields.type) || !named(fields.direction)) {
+      return res.status(400).json({ message: 'type and direction are required' });
+    }
+    const extras = communicationExtrasSchema.safeParse({ subject: fields.subject, attachments: fields.attachments });
+    if (!extras.success) {
+      return res.status(400).json({ message: 'subject must be at most 255 characters and attachments a list of at most 20 {name, url, type} with an http(s) url', error: 'invalid_communication' });
+    }
+    if (extras.data.subject !== undefined) fields.subject = extras.data.subject;
+    if (extras.data.attachments !== undefined) fields.attachments = extras.data.attachments;
+    try {
+      coerceTimestamps(fields, ['sentAt', 'receivedAt']);
+    } catch (error) {
+      if (error instanceof InvalidFieldError) return res.status(400).json({ message: error.message });
+      throw error;
+    }
+    // Filed on the referral in the path, by the signed-in user.
     const communication = await storage.createReferralCommunication({
-      ...req.body,
+      ...fields,
       referralId: existing.id,
-      sentBy: req.user?.id,
-    });
+      sentBy: req.user?.claims?.sub,
+    } as any);
     res.status(201).json(communication);
   } catch (error) {
     logger.error('Error creating referral communication', { error: error instanceof Error ? error.message : String(error) });

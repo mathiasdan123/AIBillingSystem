@@ -13,8 +13,9 @@ import request from 'supertest';
 vi.mock('../replitAuth', () => ({
   setupAuth: vi.fn(),
   isAuthenticated: (req: any, _res: any, next: any) => {
-    req.user = { id: 'test-user-1', claims: { sub: 'test-user-1' } };
-    req.userId = 'test-user-1';
+    // The shape a real signed-in session has: the user id is in claims.sub
+    // and nowhere else.
+    req.user = { claims: { sub: 'test-user-1' } };
     req.userPracticeId = 1;
     req.userRole = 'admin';
     req.authorizedPracticeId = 1;
@@ -46,6 +47,7 @@ vi.mock('../services/logger', () => ({
 //  - update(table).set({...}).where(...) → no-op
 const selectQueueByTable = new Map<string, any[][]>();
 const insertReturnByTable = new Map<string, any[]>();
+const insertedValuesByTable = new Map<string, any[]>();
 
 function thenable(rows: any[]) {
   // Drizzle queries are PromiseLike — `await q` resolves to rows; chained
@@ -76,7 +78,8 @@ function insertBuilder(table: any) {
   const key = table?._key || 'unknown';
   const rows = insertReturnByTable.get(key) || [];
   return {
-    values: (_v: any) => {
+    values: (v: any) => {
+      insertedValuesByTable.set(key, Array.isArray(v) ? v : [v]);
       const builder: any = {
         returning: () => Promise.resolve(rows),
         then: (resolve: any, reject: any) => Promise.resolve(rows).then(resolve, reject),
@@ -136,6 +139,7 @@ describe('POST /api/surveys/assign — email notification', () => {
     vi.clearAllMocks();
     selectQueueByTable.clear();
     insertReturnByTable.clear();
+    insertedValuesByTable.clear();
 
     // POST /assign performs a single SELECT against surveyTemplates to look up
     // the template by id (ensureBuiltInTemplates is only called by GET).
@@ -227,5 +231,19 @@ describe('POST /api/surveys/assign — email notification', () => {
       emailSent: false,
       reason: 'SMTP not configured',
     });
+  });
+
+  it('records the signed-in user as the one who assigned it', async () => {
+    mockGetPatient.mockResolvedValue({ id: 7, practiceId: 1, firstName: 'Jane', lastName: 'Doe', email: null });
+
+    const res = await request(makeApp())
+      .post('/api/surveys/assign')
+      .send({ surveyTemplateId: 42, patientIds: [7], assignedBy: 'someone-else' });
+
+    expect(res.status).toBe(201);
+    // assigned_by is a required column: an empty value here fails the save.
+    expect(insertedValuesByTable.get('surveyAssignments')).toEqual([
+      expect.objectContaining({ patientId: 7, practiceId: 1, assignedBy: 'test-user-1' }),
+    ]);
   });
 });

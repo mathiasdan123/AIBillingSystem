@@ -113,22 +113,27 @@ const ADJUSTMENT_GROUP_CODES: Record<string, string> = {
   'CR': 'Corrections/Reversals',
 };
 
-// Common adjustment reason codes (subset)
+// Common adjustment reason codes (subset). Short forms of the published X12
+// claim adjustment reason code descriptions; keep the meaning of each as
+// published, because this text is written into a claim's denial reason.
 const COMMON_REASON_CODES: Record<string, string> = {
   '1': 'Deductible amount',
   '2': 'Coinsurance amount',
   '3': 'Copayment amount',
   '4': 'The procedure code is inconsistent with the modifier used',
   '5': 'The procedure code/bill type is inconsistent with the place of service',
+  '11': 'The diagnosis is inconsistent with the procedure',
   '16': 'Claim/service lacks information needed for adjudication',
   '18': 'Duplicate claim/service',
-  '22': 'Payment adjusted - care may not have been covered',
-  '23': 'Payment adjusted - charges covered under capitation agreement',
+  '22': 'This care may be covered by another payer per coordination of benefits',
+  '23': 'The impact of prior payer(s) adjudication including payments and/or adjustments',
+  '24': 'Charges are covered under a capitation agreement/managed care plan',
+  '27': 'Expenses incurred after coverage terminated',
   '29': 'The time limit for filing has expired',
   '45': 'Charge exceeds fee schedule/maximum allowable/contracted/legislated amount',
-  '50': 'Non-covered services',
+  '50': 'Non-covered services because this is not deemed a medical necessity by the payer',
   '96': 'Non-covered charges',
-  '97': 'Payment adjusted - benefit for this service not provided',
+  '97': 'The benefit for this service is included in the payment/allowance for another service/procedure that has already been adjudicated',
   '109': 'Claim not covered by this payer',
   '119': 'Benefit maximum for this time period has been reached',
   '197': 'Precertification/authorization/notification absent',

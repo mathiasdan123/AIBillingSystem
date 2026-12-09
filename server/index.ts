@@ -74,6 +74,7 @@ import cors from "cors";
 import rateLimit, { type Store } from "express-rate-limit";
 import { registerRoutes } from "./routes";
 import { serveStatic, log } from "./static";
+import { isRenderHostedOrigin } from "./utils/renderOrigin";
 import { generalRateLimitKey, generalRateLimitMax } from "./middleware/generalRateLimitKey";
 import { requestTimeout } from "./middleware/requestTimeout";
 import { accessLogLine, safeResponseCode } from "./utils/accessLog";
@@ -169,6 +170,8 @@ if (isProduction && !isDemoMode) {
 }
 
 const app = express();
+// Do not name the framework in every response.
+app.disable('x-powered-by');
 
 // Request ID middleware for distributed tracing
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -194,7 +197,7 @@ app.use(cors({
     }
 
     // Allow Render domains (same-origin requests from deployed app)
-    if (isRenderDemo && origin?.includes('.onrender.com')) {
+    if (isRenderDemo && isRenderHostedOrigin(origin)) {
       return callback(null, true);
     }
 

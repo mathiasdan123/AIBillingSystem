@@ -326,3 +326,28 @@ describe('posting confirmed / denial pending / needs review (in-flow markers onl
     expect(isLineNeedingReview(unmatched)).toBe(false);
   });
 });
+
+describe('a line from the clearinghouse report', () => {
+  it('gives the denial reason and the posting the group and the description, like a line from an 835 file', async () => {
+    const { normalizeStedi835 } = await import('../services/stedi835Normalizer');
+    const [line] = normalizeStedi835({
+      transactions: [{
+        detailInfo: [{
+          paymentInfo: [{
+            patientName: { firstName: 'Rowan', lastName: 'Example', memberId: 'W1' },
+            claimPaymentInfo: { patientControlNumber: 'CLM-SYN-3', claimStatusCode: '4', totalClaimChargeAmount: 100, claimPaymentAmount: 0 },
+            serviceLines: [{
+              serviceDate: '20270104',
+              servicePaymentInformation: { adjudicatedProcedureCode: '97140', lineItemChargeAmount: 100, lineItemProviderPaymentAmount: 0 },
+              serviceAdjustments: [{ claimAdjustmentGroupCode: 'CO', adjustmentReasonCode1: '197', adjustmentAmount1: 100 }],
+            }],
+          }],
+        }],
+      }],
+    }).lineItems;
+    const expected = 'CO-197: Contractual Obligations: Precertification/authorization/notification absent';
+    expect(isDeniedRemittanceLine(line)).toBe(true);
+    expect(denialReasonForLine(line)).toBe(expected);
+    expect(postingReasonFields(line).adjustmentReason).toBe(expected);
+  });
+});

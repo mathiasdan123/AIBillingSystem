@@ -614,6 +614,14 @@ export default function SoapNotes() {
   // explicitly wiped on logout, idle-timeout, and successful submit via
   // clearSensitiveStorage. Keep it that way — do not move this to localStorage
   // (survives tab close) without a PHI review.
+  //
+  // Static analysis flags this write as clear-text storage of sensitive data.
+  // It is an accepted trade-off: the draft holds only what the clinician has
+  // typed so far, it is per-tab, and every exit clears it (sign-out, the
+  // session-expired redirect, idle timeout, successful save). The server-side
+  // draft (useSoapDraft) is the encrypted copy. The clearing paths are pinned
+  // by client/src/__tests__/soapDraftStorageClearing.test.ts; changing any of
+  // them should be a deliberate decision, not a side effect.
   useEffect(() => {
     const data = {
       selectedPatient,

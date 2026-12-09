@@ -102,7 +102,9 @@ describe('normalizeStedi835 carries CLP02', () => {
   it('on a service line', () => {
     const r = normalizeStedi835(report('4'));
     expect(r.lineItems[0].claimStatusCode).toBe('4');
-    expect(r.lineItems[0].adjustmentReasonCodes).toEqual(['197']);
+    expect(r.lineItems[0].adjustmentReasonCodes).toEqual([
+      { code: 'CO-197', description: 'Contractual Obligations: Precertification/authorization/notification absent', amount: 100 },
+    ]);
   });
 
   it('on a claim-level-only line, and as a string when Stedi sends a number', () => {
