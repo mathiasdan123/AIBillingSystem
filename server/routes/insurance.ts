@@ -251,7 +251,7 @@ router.post('/insurance-rates', isAuthenticated, requireFinancialRole, async (re
     const practiceId = getAuthorizedPracticeId(req);
     // New writes always carry the caller-practice's id — the client cannot
     // stamp a rate onto another practice.
-    const rate = await storage.upsertInsuranceRate({ ...req.body, practiceId });
+    const rate = await storage.upsertInsuranceRate({ ...stripImmutable(req.body ?? {}), practiceId } as any);
     res.json(rate);
   } catch (error) {
     logger.error('Error saving insurance rate', { error: error instanceof Error ? error.message : String(error) });
@@ -1087,7 +1087,18 @@ router.patch('/patients/:patientId/plan-benefits/:benefitsId', isAuthenticated, 
     if (!existingBenefits.some((b: any) => b.id === benefitsId)) {
       return res.status(404).json({ error: 'Plan benefits record not found for this patient' });
     }
-    const updated = await storage.updatePlanBenefits(benefitsId, stripImmutable(req.body ?? {}));
+    const changes: Record<string, any> = stripImmutable(req.body ?? {});
+    // A source document must be one of this patient's own; a foreign or
+    // missing document answers the same way.
+    if (changes.documentId != null) {
+      const docId = Number(changes.documentId);
+      const doc = Number.isInteger(docId) && docId > 0 ? await storage.getPlanDocument(docId) : undefined;
+      if (!doc || doc.patientId !== patientId) {
+        return res.status(404).json({ error: 'Plan document not found for this patient' });
+      }
+      changes.documentId = docId;
+    }
+    const updated = await storage.updatePlanBenefits(benefitsId, changes);
     res.json({ success: true, benefits: updated });
   } catch (error) {
     logger.error('Error updating plan benefits', { error: error instanceof Error ? error.message : String(error) });
