@@ -177,4 +177,19 @@ describe('F3 — plan-documents/plan-benefits/oon-predict tenant guard', () => {
       expect(written).not.toHaveProperty('id');
     });
   });
+
+  it('PATCH plan-benefits/:benefitsId: never writes patientId, practiceId or id from the body', async () => {
+    mockStorage.getPatient.mockResolvedValue(PATIENT_IN_PRACTICE_1);
+    mockStorage.getAllPatientPlanBenefits.mockResolvedValue([{ id: 5 }]);
+    mockStorage.updatePlanBenefits.mockResolvedValue({ id: 5 });
+    const res = await request(buildApp())
+      .patch('/api/patients/11/plan-benefits/5')
+      .send({ planName: 'x', patientId: 50, practiceId: 2, id: 9 });
+    expect(res.status).toBe(200);
+    const written = mockStorage.updatePlanBenefits.mock.calls[0][1];
+    expect(written.planName).toBe('x');
+    expect(written).not.toHaveProperty('patientId');
+    expect(written).not.toHaveProperty('practiceId');
+    expect(written).not.toHaveProperty('id');
+  });
 });
