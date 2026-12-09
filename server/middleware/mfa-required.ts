@@ -88,6 +88,9 @@ const PHI_ROUTE_PATTERNS = [
   // PDMS-2 structured assessments: per-child motor scores, clinical notes
   // and AI narratives — PHI on par with evaluations (role-gating audit).
   /^\/api\/pdms2-assessments/,
+  // Revenue at Risk: the action queue lists claims by patient name and claim
+  // number, the same data /api/claims and /api/appeals already gate.
+  /^\/api\/revenue-at-risk/,
 ];
 
 // Export route patterns require MFA

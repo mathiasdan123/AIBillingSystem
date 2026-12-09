@@ -69,6 +69,13 @@ describe('MFA Required Middleware', () => {
     expect(requiresMfaEnforcement('/api/pdms2-assessments/5')).toBe(true);
   });
 
+  it('should require MFA for the revenue-at-risk queue, for every role', () => {
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      expect(requiresMfaEnforcement('/api/revenue-at-risk/summary', role)).toBe(true);
+      expect(requiresMfaEnforcement('/api/revenue-at-risk/summary?queue=completed', role)).toBe(true);
+    }
+  });
+
   it('should require MFA for export routes', () => {
     expect(requiresMfaEnforcement('/api/export-training-data')).toBe(true);
     expect(requiresMfaEnforcement('/api/patients/1/documents')).toBe(true);
