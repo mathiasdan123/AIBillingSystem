@@ -92,11 +92,20 @@ router.get('/active', isAuthenticated, async (req: any, res: Response) => {
 });
 
 // GET / — list all windows (admin only)
-router.get('/', isAuthenticated, requireAdmin, async (_req: any, res: Response) => {
+router.get('/', isAuthenticated, requireAdmin, async (req: any, res: Response) => {
   try {
+    // A practice admin sees their own practice's windows and the system-wide
+    // ones; only a platform admin sees every practice's.
+    const own: number | null = typeof req.userPracticeId === 'number' ? req.userPracticeId : null;
+    const scope = req.isPlatformAdmin
+      ? undefined
+      : own !== null
+        ? or(isNull(maintenanceWindows.practiceId), eq(maintenanceWindows.practiceId, own))
+        : isNull(maintenanceWindows.practiceId);
     const rows = await db
       .select()
       .from(maintenanceWindows)
+      .where(scope)
       .orderBy(desc(maintenanceWindows.startsAt));
     res.json(rows);
   } catch (error) {
@@ -109,8 +118,21 @@ router.post('/', isAuthenticated, requireAdmin, async (req: any, res: Response) 
   try {
     const userId: string | undefined = req.user?.claims?.sub;
 
+    // The practice comes from the session. Only a platform admin may name a
+    // practice, or leave it empty for a system-wide banner; any other admin
+    // creates windows for their own practice and no other.
+    let practiceId: number | null;
+    if (req.isPlatformAdmin) {
+      practiceId = req.body?.practiceId ?? null;
+    } else if (typeof req.userPracticeId === 'number') {
+      practiceId = req.userPracticeId;
+    } else {
+      return res.status(403).json({ message: 'Your account is not assigned to a practice.', code: 'NO_PRACTICE' });
+    }
+
     const parsed = insertMaintenanceWindowSchema.safeParse({
       ...req.body,
+      practiceId,
       // Coerce ISO date strings to Date for timestamp columns
       startsAt: req.body?.startsAt ? new Date(req.body.startsAt) : undefined,
       endsAt: req.body?.endsAt ? new Date(req.body.endsAt) : undefined,

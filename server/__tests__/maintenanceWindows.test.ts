@@ -25,6 +25,7 @@ const dbState = vi.hoisted(() => ({
   lastInsertValues: undefined as any,
   lastUpdateValues: undefined as any,
   lastDeleteId: undefined as any,
+  lastWhere: undefined as any,
 }));
 
 const mockDb = vi.hoisted(() => {
@@ -33,7 +34,10 @@ const mockDb = vi.hoisted(() => {
     const obj: any = {};
     const finalize = () => Promise.resolve(resolveTo());
     obj.from = vi.fn(() => obj);
-    obj.where = vi.fn(() => obj);
+    obj.where = vi.fn((cond: any) => {
+      dbState.lastWhere = cond;
+      return obj;
+    });
     obj.orderBy = vi.fn(() => obj);
     obj.values = vi.fn((vals: any) => {
       dbState.lastInsertValues = vals;
@@ -63,12 +67,14 @@ vi.mock('../db', () => ({ db: mockDb }));
 // ---------------------------------------------------------------------------
 let currentUserRole = 'admin';
 let currentUserPracticeId: number | undefined = 1;
+let currentPlatformAdmin = false;
 
 vi.mock('../replitAuth', () => ({
   isAuthenticated: (req: any, _res: any, next: any) => {
     req.user = { claims: { sub: 'test-user-1' } };
     req.userPracticeId = currentUserPracticeId;
     req.userRole = currentUserRole;
+    req.isPlatformAdmin = currentPlatformAdmin;
     next();
   },
   setupAuth: vi.fn(),
@@ -91,6 +97,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   currentUserRole = 'admin';
   currentUserPracticeId = 1;
+  currentPlatformAdmin = false;
+  dbState.lastWhere = undefined;
   dbState.selectResult = [];
   dbState.insertResult = [];
   dbState.updateResult = [];
@@ -348,6 +356,59 @@ describe('Maintenance Windows Routes', () => {
       dbState.deleteResult = [{ id: 7 }];
       await request(buildApp()).patch('/api/maintenance-windows/7').send({ message: 'x' }).expect(200);
       await request(buildApp()).delete('/api/maintenance-windows/7').expect(200);
+    });
+  });
+
+  describe('scope of the list and of creation', () => {
+    const payload = () => ({
+      message: 'Scheduled maintenance',
+      severity: 'info',
+      startsAt: new Date(Date.now() + 60_000).toISOString(),
+      endsAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+
+    it('the list is limited to the caller\'s practice and system-wide windows', async () => {
+      await request(buildApp()).get('/api/maintenance-windows').expect(200);
+      expect(dbState.lastWhere).toBeDefined();
+    });
+
+    it('the list is limited even for an admin with no practice', async () => {
+      currentUserPracticeId = undefined;
+      await request(buildApp()).get('/api/maintenance-windows').expect(200);
+      expect(dbState.lastWhere).toBeDefined();
+    });
+
+    it('a platform admin sees every window', async () => {
+      currentPlatformAdmin = true;
+      await request(buildApp()).get('/api/maintenance-windows').expect(200);
+      expect(dbState.lastWhere).toBeUndefined();
+    });
+
+    it('a practice admin\'s window is created in their own practice whatever the body says', async () => {
+      dbState.insertResult = [{ id: 1 }];
+      await request(buildApp()).post('/api/maintenance-windows').send({ ...payload(), practiceId: 2 }).expect(201);
+      expect(dbState.lastInsertValues.practiceId).toBe(1);
+    });
+
+    it('a practice admin cannot create a system-wide window', async () => {
+      dbState.insertResult = [{ id: 1 }];
+      await request(buildApp()).post('/api/maintenance-windows').send({ ...payload(), practiceId: null }).expect(201);
+      expect(dbState.lastInsertValues.practiceId).toBe(1);
+    });
+
+    it('an admin with no practice creates nothing', async () => {
+      currentUserPracticeId = undefined;
+      await request(buildApp()).post('/api/maintenance-windows').send({ ...payload(), practiceId: null }).expect(403);
+      expect(mockDb.insert).not.toHaveBeenCalled();
+    });
+
+    it('a platform admin may create a system-wide window or name a practice', async () => {
+      currentPlatformAdmin = true;
+      dbState.insertResult = [{ id: 1 }];
+      await request(buildApp()).post('/api/maintenance-windows').send({ ...payload(), practiceId: null }).expect(201);
+      expect(dbState.lastInsertValues.practiceId).toBeNull();
+      await request(buildApp()).post('/api/maintenance-windows').send({ ...payload(), practiceId: 2 }).expect(201);
+      expect(dbState.lastInsertValues.practiceId).toBe(2);
     });
   });
 });
