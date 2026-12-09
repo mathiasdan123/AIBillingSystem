@@ -523,6 +523,34 @@ router.post('/ai/generate-soap-billing', isAuthenticated, async (req: any, res) 
   if (!soapUser?.practiceId) {
     return res.status(403).json({ error: 'No practice context for this user' });
   }
+
+  // Per-practice daily limit, the same one the assistant uses: one counter
+  // per practice per day, with the allowance set by the practice's plan.
+  // Checked before any headers are sent so a refusal is a plain 429. A
+  // failure to read the plan or the counter never blocks note generation.
+  try {
+    const { checkPracticeRateLimit, incrementPracticeUsage } = await import('./ai-assistant');
+    let billingPlan: string | null = null;
+    try {
+      billingPlan = (await storage.getPractice(soapUser.practiceId))?.billingPlan || null;
+    } catch {
+      // Plan unknown: the default allowance applies.
+    }
+    const rateCheck = await checkPracticeRateLimit(soapUser.practiceId, billingPlan);
+    if (!rateCheck.allowed) {
+      logger.warn('SOAP generation refused: practice daily limit reached', {
+        practiceId: soapUser.practiceId, limit: rateCheck.limit, used: rateCheck.used,
+      });
+      const message = "Your practice has reached today's limit for AI requests. Please try again tomorrow.";
+      return res.status(429).json({ error: message, message, rateLimited: true });
+    }
+    incrementPracticeUsage(soapUser.practiceId);
+  } catch (error) {
+    logger.warn('SOAP generation limit check skipped', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
   // Demo-only test fixture (therapybill-qa #2): `forceFallback: true` runs the
   // rule-based fallback generator instead of the model, so the outage path can
   // be exercised in the demo. Silently ignored for every non-demo practice; a

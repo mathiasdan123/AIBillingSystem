@@ -914,7 +914,15 @@ const DEMO_ACCOUNTS: Record<string, { password: string; firstName: string; lastN
 // (practices.isDemo = true), provisioned + seeded by ensureDemoPractice(). This
 // endpoint can NEVER land on a real practice — the earlier prod exposure was
 // caused by defaulting to the first practice in the DB; that is now impossible.
-router.post('/demo-login', async (req: any, res) => {
+// Applied only while the demo sign-in is switched on; when it is off the route
+// answers 404 below and there is nothing to limit.
+const demoLoginRateLimit = async (req: any, res: any, next: any) => {
+  if (!isDemoLoginEnabled()) return next();
+  const { demoLoginLimiter } = await import('../middleware/rate-limiter');
+  return demoLoginLimiter(req, res, next);
+};
+
+router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
   // Off unless DEMO_LOGIN_ENABLED=true (server/services/demoLoginGate.ts):
   // a public, credential-free login is not something to leave reachable by
   // default. 404, as if the route did not exist.

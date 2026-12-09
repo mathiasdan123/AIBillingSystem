@@ -345,6 +345,22 @@ export const authLimiter = createRateLimiter('auth', {
 });
 
 /**
+ * Rate limiter for the public demo sign-in (/api/demo-login)
+ *
+ * The route needs no credentials and each call can create a session, so it
+ * gets its own small budget per IP address, separate from the login budget.
+ *
+ * Apply to: /api/demo-login
+ */
+export const demoLoginLimiter = createRateLimiter('demo-login', {
+  maxRequests: 10,
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  description: 'Demo sign-in rate limiter',
+  keyGenerator: authKeyGenerator,
+  message: 'Too many demo sign-ins. Please try again in 15 minutes.',
+});
+
+/**
  * Rate limiter for the second factor (/api/mfa/challenge)
  *
  * Deliberately separate from authLimiter, for two reasons:
