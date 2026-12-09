@@ -32,6 +32,7 @@ import { parseDateOnly } from '../utils/dateOnly';
 import { getBusinessTimeZone, zonedInstant } from '../utils/timezone';
 import logger from '../services/logger';
 import { userInPractice } from '../utils/practiceUser';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -57,32 +58,6 @@ function parseDueDateInput(value: unknown): Date | null | undefined | { error: s
   if (!parsed) return { error: 'dueDate must be a valid YYYY-MM-DD date' };
   return parsed;
 }
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
 
 // Safe error response
 const safeErrorResponse = (res: Response, statusCode: number, publicMessage: string, error?: any) => {

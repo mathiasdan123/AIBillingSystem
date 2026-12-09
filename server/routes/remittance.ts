@@ -46,6 +46,7 @@ import { eq, and, desc, count, sql, ilike, or, lte, gte, inArray } from 'drizzle
 import { storage } from '../storage';
 import logger from '../services/logger';
 import { encryptRemittanceLineItem, decryptRemittanceLineItem, decryptField } from '../services/phiEncryptionService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -58,32 +59,6 @@ const safeErrorResponse = (res: Response, statusCode: number, publicMessage: str
     });
   }
   return res.status(statusCode).json({ message: publicMessage });
-};
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return userPracticeId;
 };
 
 // ==================== POST /upload ====================

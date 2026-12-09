@@ -33,6 +33,7 @@ import {
 import { eq, and, gte, lte, sql, count, sum, avg, desc } from 'drizzle-orm';
 import { FINANCIAL_ROLES } from '../middleware/financial-access';
 import logger from '../services/logger';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -60,34 +61,6 @@ async function deniedFinancialReport(req: any, res: any, reportType: string | un
   });
   return true;
 }
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
-};
 
 // Helper to parse date range from filters
 const parseDateRange = (filters: any): { startDate: Date; endDate: Date } => {

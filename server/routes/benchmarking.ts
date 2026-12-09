@@ -18,28 +18,13 @@ import { getDb } from '../db';
 import { users, appointments, claims, treatmentSessions, patients } from '@shared/schema';
 import { eq, and, gte, lte, sql, count } from 'drizzle-orm';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requestedPracticeId || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice. Contact administrator.');
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-  return requestedPracticeId || userPracticeId;
-};
 
 /** Parse a period string like "1m", "3m", "6m", "12m" into months. */
 const parsePeriodMonths = (period: string | undefined): number => {

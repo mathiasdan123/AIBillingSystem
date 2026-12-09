@@ -212,6 +212,10 @@ describe('Maintenance Windows Routes', () => {
   });
 
   describe('PATCH /api/maintenance-windows/:id', () => {
+    beforeEach(() => {
+      dbState.selectResult = [{ id: 7, practiceId: 1 }];
+    });
+
     it('updates a window for admin', async () => {
       dbState.updateResult = [{ id: 7, message: 'updated', severity: 'warning' }];
 
@@ -227,6 +231,7 @@ describe('Maintenance Windows Routes', () => {
     });
 
     it('returns 404 when window does not exist', async () => {
+      dbState.selectResult = [];
       dbState.updateResult = [];
       await request(buildApp())
         .patch('/api/maintenance-windows/999')
@@ -258,6 +263,10 @@ describe('Maintenance Windows Routes', () => {
   });
 
   describe('DELETE /api/maintenance-windows/:id', () => {
+    beforeEach(() => {
+      dbState.selectResult = [{ id: 7, practiceId: 1 }];
+    });
+
     it('deletes a window for admin', async () => {
       dbState.deleteResult = [{ id: 7 }];
 
@@ -270,6 +279,7 @@ describe('Maintenance Windows Routes', () => {
     });
 
     it('returns 404 when nothing was deleted', async () => {
+      dbState.selectResult = [];
       dbState.deleteResult = [];
       await request(buildApp())
         .delete('/api/maintenance-windows/999')
@@ -288,6 +298,56 @@ describe('Maintenance Windows Routes', () => {
       await request(buildApp())
         .delete('/api/maintenance-windows/abc')
         .expect(400);
+    });
+  });
+
+  describe('ownership of a window (PATCH and DELETE)', () => {
+    const foreign = { id: 7, practiceId: 2 };
+    const systemWide = { id: 8, practiceId: null };
+
+    it('PATCH of another practice\'s window answers like a missing one and writes nothing', async () => {
+      dbState.selectResult = [foreign];
+      const a = await request(buildApp()).patch('/api/maintenance-windows/7').send({ message: 'x' });
+      dbState.selectResult = [];
+      const b = await request(buildApp()).patch('/api/maintenance-windows/7').send({ message: 'x' });
+      expect(a.status).toBe(404);
+      expect(a.status).toBe(b.status);
+      expect(a.body).toEqual(b.body);
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
+    it('DELETE of another practice\'s window answers like a missing one and deletes nothing', async () => {
+      dbState.selectResult = [foreign];
+      const a = await request(buildApp()).delete('/api/maintenance-windows/7');
+      dbState.selectResult = [];
+      const b = await request(buildApp()).delete('/api/maintenance-windows/7');
+      expect(a.status).toBe(404);
+      expect(a.body).toEqual(b.body);
+      expect(mockDb.delete).not.toHaveBeenCalled();
+    });
+
+    it('a practice admin cannot change or delete a system-wide window', async () => {
+      dbState.selectResult = [systemWide];
+      await request(buildApp()).patch('/api/maintenance-windows/8').send({ message: 'x' }).expect(404);
+      await request(buildApp()).delete('/api/maintenance-windows/8').expect(404);
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockDb.delete).not.toHaveBeenCalled();
+    });
+
+    it('PATCH never moves a window to another practice', async () => {
+      dbState.selectResult = [{ id: 7, practiceId: 1 }];
+      dbState.updateResult = [{ id: 7, practiceId: 1, message: 'x' }];
+      await request(buildApp()).patch('/api/maintenance-windows/7').send({ message: 'x', practiceId: 2 }).expect(200);
+      expect(dbState.lastUpdateValues).not.toHaveProperty('practiceId');
+      expect(dbState.lastUpdateValues.message).toBe('x');
+    });
+
+    it('a window of the caller\'s own practice can still be changed and deleted', async () => {
+      dbState.selectResult = [{ id: 7, practiceId: 1 }];
+      dbState.updateResult = [{ id: 7 }];
+      dbState.deleteResult = [{ id: 7 }];
+      await request(buildApp()).patch('/api/maintenance-windows/7').send({ message: 'x' }).expect(200);
+      await request(buildApp()).delete('/api/maintenance-windows/7').expect(200);
     });
   });
 });

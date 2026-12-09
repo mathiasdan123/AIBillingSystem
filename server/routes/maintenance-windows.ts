@@ -40,6 +40,22 @@ const requireAdmin = (req: any, res: Response, next: () => void) => {
   next();
 };
 
+const WINDOW_NOT_FOUND = { message: 'Maintenance window not found' };
+
+// A window may be changed or deleted by an admin of the practice it belongs
+// to, or by a platform admin. A system-wide window (no practice) is a platform
+// banner, so only a platform admin changes it. Anything else answers exactly
+// like a missing window.
+async function loadMutableWindow(req: any, res: Response, id: number) {
+  const [row] = await db.select().from(maintenanceWindows).where(eq(maintenanceWindows.id, id));
+  const own = typeof req.userPracticeId === 'number' ? req.userPracticeId : null;
+  if (!row || (!req.isPlatformAdmin && (row.practiceId == null || row.practiceId !== own))) {
+    res.status(404).json(WINDOW_NOT_FOUND);
+    return undefined;
+  }
+  return row;
+}
+
 // GET /active — currently-active windows for the user's practice
 // Returns system-wide windows (practiceId IS NULL) plus windows scoped to
 // the user's practice, where NOW() is between startsAt and endsAt.
@@ -131,9 +147,10 @@ router.patch('/:id', isAuthenticated, requireAdmin, async (req: any, res: Respon
     if (isNaN(id)) {
       return res.status(400).json({ message: 'Invalid maintenance window ID' });
     }
+    if (!(await loadMutableWindow(req, res, id))) return;
 
     const updates: Record<string, unknown> = {};
-    const allowed = ['practiceId', 'message', 'severity', 'startsAt', 'endsAt', 'dismissible'];
+    const allowed = ['message', 'severity', 'startsAt', 'endsAt', 'dismissible'];
     for (const key of allowed) {
       if (key in (req.body ?? {})) {
         if (key === 'startsAt' || key === 'endsAt') {
@@ -188,6 +205,7 @@ router.delete('/:id', isAuthenticated, requireAdmin, async (req: any, res: Respo
     if (isNaN(id)) {
       return res.status(400).json({ message: 'Invalid maintenance window ID' });
     }
+    if (!(await loadMutableWindow(req, res, id))) return;
 
     const [deleted] = await db
       .delete(maintenanceWindows)
