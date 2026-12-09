@@ -45,7 +45,13 @@ describe('encryptSoapDraftRecord / decryptSoapDraftRecord: billing column', () =
     const onDisk = JSON.stringify(encrypted.billing);
     expect(onDisk).not.toContain('Trampoline');
     expect(onDisk).not.toContain('jumps');
-    expect(onDisk).not.toContain('97110');
+    // Ciphertext is random, so a short code such as 97110 can appear in it by
+    // chance: check the structure instead. The stored field is only the
+    // envelope, and decrypting it gives the code back.
+    expect(encrypted.billing).not.toHaveProperty('cptCodes');
+    expect(encrypted.billing).not.toHaveProperty('billingRationale');
+    const decrypted = decryptSoapDraftRecord(JSON.parse(JSON.stringify({ id: 7, ...encrypted })))!;
+    expect((decrypted.billing as typeof BILLING).cptCodes[0].code).toBe('97110');
     // The prose columns are still encrypted exactly as before.
     expect(JSON.stringify(encrypted.objective)).not.toContain('jumps');
   });
