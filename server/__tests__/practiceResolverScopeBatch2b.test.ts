@@ -265,7 +265,8 @@ describe('session, clinical and intervention template route files on the shared 
   });
 
   describe('the session lists hold only the caller\'s own practice\'s sessions, whatever practice the request names', () => {
-    // These two read every session and keep the caller's practice's; the practice is not handed to storage for that.
+    // These two ask storage for one practice's sessions. The stand-in ignores the
+    // practice it is asked for, so the row check in the route is exercised too.
     const everySession = [OWN, OTHER, 1].map((practiceId, i) => ({ id: 40 + i, practiceId, patientId: PATIENT, status: 'completed', cptCodeId: CODE }));
     for (const url of ['/api/sessions', '/api/sessions/unbilled']) {
       it(`GET ${url}`, async () => {
@@ -273,18 +274,21 @@ describe('session, clinical and intervention template route files on the shared 
           for (const named of [OTHER, 1]) {
             resetMocks();
             as(role, OWN, platform);
-            storageImpl.getAllSessions = async () => everySession;
+            storageImpl.getTreatmentSessions = async () => everySession;
             const res = await request(app).get(`${url}?${q(named)}`);
             const label = `${who} naming ${named}`;
             expect(res.status, label).toBe(200);
             expect(res.body.map((s: any) => s.practiceId), label).toEqual([OWN]);
+            expect(storageFns.getTreatmentSessions.mock.calls.map((c: any[]) => c[0]), label).toEqual([OWN]);
+            expect(storageFns.getAllSessions?.mock.calls.length ?? 0, label).toBe(0);
 
             resetMocks();
             as(role, null, platform);
-            storageImpl.getAllSessions = async () => everySession;
+            storageImpl.getTreatmentSessions = async () => everySession;
             const none = await request(app).get(`${url}?${q(named)}`);
             expect(none.status, `${label}, no practice`).toBeGreaterThanOrEqual(400);
             expect(JSON.stringify(none.body), `${label}, no practice`).not.toContain('practiceId');
+            expect(storageFns.getTreatmentSessions?.mock.calls.length ?? 0, `${label}, no practice`).toBe(0);
           }
         }
       });

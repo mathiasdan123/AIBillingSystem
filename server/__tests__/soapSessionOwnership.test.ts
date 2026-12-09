@@ -31,7 +31,7 @@ import * as path from 'path';
 const { mockStorage, mockReview } = vi.hoisted(() => {
   const names = [
     'getTreatmentSession', 'getPatient', 'hasRequiredTreatmentConsents', 'createSoapNote',
-    'getUser', 'upsertUser', 'createSession', 'getAllSessions', 'getClaims', 'getCptCodes',
+    'getUser', 'upsertUser', 'createSession', 'getAllSessions', 'getTreatmentSessions', 'getClaims', 'getCptCodes',
     'getIcd10Codes', 'getPatients', 'createClaim', 'createClaimLineItem', 'createClaimWithLineItems',
     'resolvePracticeCptRate', 'recalculateClaimTotal', 'getSoapNoteBySession',
   ];
@@ -118,6 +118,7 @@ beforeEach(() => {
   // Only the unpatched handlers scan every session; kept answerable so a run
   // against them fails on the missing ownership check, not on the mock.
   mockStorage.getAllSessions.mockImplementation(async () => Object.values(sessions));
+  mockStorage.getTreatmentSessions.mockImplementation(async (practiceId: number) => Object.values(sessions).filter((x: any) => x.practiceId === practiceId));
   mockStorage.getPatient.mockImplementation(async (id: number) => patients[id]);
   mockStorage.hasRequiredTreatmentConsents.mockResolvedValue({ hasConsent: true, missingConsents: [] });
   mockStorage.createSoapNote.mockImplementation(async (n: any) => ({ id: 700, ...n }));
