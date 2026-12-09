@@ -660,6 +660,26 @@ export interface ClaimSubmissionResponse {
   warnings?: string[];
 }
 
+/**
+ * The only fields of a claim-submission failure that are written to the log:
+ * status, code and message. The error object itself is never logged.
+ */
+export function claimSubmissionErrorFields(
+  error: unknown,
+  httpStatus?: number,
+): { status?: number; code?: string; message?: string } {
+  const e = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
+  const scalar = (v: unknown): string | undefined =>
+    typeof v === 'string' || typeof v === 'number' ? String(v).slice(0, 500) : undefined;
+  const status =
+    httpStatus ?? (typeof e.status === 'number' ? e.status : typeof e.statusCode === 'number' ? e.statusCode : undefined);
+  return {
+    status,
+    code: scalar(e.code) ?? scalar(e.name),
+    message: typeof error === 'string' ? error.slice(0, 500) : scalar(e.message),
+  };
+}
+
 export async function submitClaim(
   claim: ClaimSubmission,
   practiceId?: number,
@@ -726,7 +746,7 @@ export async function submitClaim(
 
     if (!response.ok) {
       const error = await response.json();
-      console.error('Stedi claim submission error:', error);
+      logger.error('Stedi claim submission error', claimSubmissionErrorFields(error, response.status));
       return {
         success: false,
         claimId: claim.claimId,
@@ -830,7 +850,7 @@ export async function submitClaim(
     };
   } catch (error: any) {
     const timedOut = error?.name === 'AbortError';
-    console.error('Stedi claim submission error:', error);
+    logger.error('Stedi claim submission error', claimSubmissionErrorFields(error));
     return {
       success: false,
       claimId: claim.claimId,

@@ -275,6 +275,54 @@ describe('stediService', () => {
       expect(result.status).toBe('rejected');
       expect(result.errors).toContain('Connection refused');
     });
+
+    it('logs only status, code and message when the clearinghouse refuses a claim', async () => {
+      const refusal = {
+        message: 'Invalid NPI',
+        code: 'INVALID_REQUEST',
+        errors: [{ path: 'subscriber.memberId', value: 'MEM123' }],
+        request: { subscriber: { firstName: 'Jane', lastName: 'Doe' } },
+      };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: vi.fn().mockResolvedValue(refusal),
+      }));
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logger = (await import('../services/logger')).default;
+      const logSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
+
+      const { submitClaim } = await import('../services/stediService');
+      await submitClaim(sampleClaim, 1);
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy.mock.calls[0][1]).toEqual({ status: 400, code: 'INVALID_REQUEST', message: 'Invalid NPI' });
+      const everything = JSON.stringify([logSpy.mock.calls, consoleSpy.mock.calls]);
+      expect(everything).not.toContain('MEM123');
+      expect(everything).not.toContain('Jane');
+    });
+
+    it('logs only the name and message of a transport failure', async () => {
+      const failure: any = new Error('Connection refused');
+      failure.request = { body: JSON.stringify({ subscriber: { memberId: 'MEM123' } }) };
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(failure));
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logger = (await import('../services/logger')).default;
+      const logSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
+
+      const { submitClaim } = await import('../services/stediService');
+      await submitClaim(sampleClaim, 1);
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy.mock.calls[0][1]).toEqual({ status: undefined, code: 'Error', message: 'Connection refused' });
+      expect(JSON.stringify([logSpy.mock.calls, consoleSpy.mock.calls])).not.toContain('MEM123');
+    });
+
+    it('never passes nested values through as the code or message', async () => {
+      const { claimSubmissionErrorFields } = await import('../services/stediService');
+      const fields = claimSubmissionErrorFields({ message: { memberId: 'MEM123' }, code: ['x'] }, 422);
+      expect(fields).toEqual({ status: 422, code: undefined, message: undefined });
+    });
   });
 
   describe('checkClaimStatus', () => {
