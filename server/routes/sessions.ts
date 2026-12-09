@@ -360,12 +360,20 @@ router.delete('/exercise-bank/:id', isAuthenticated, async (req: any, res) => {
 
 // ==================== SESSIONS ====================
 
+/**
+ * One practice's sessions, read by practice, newest record first. The
+ * practice check on each row is kept as a second guard.
+ */
+async function practiceSessionsNewestFirst(practiceId: number): Promise<any[]> {
+  const rows: any[] = await storage.getTreatmentSessions(practiceId);
+  const at = (s: any) => (s.createdAt ? new Date(s.createdAt).getTime() : 0);
+  return rows.filter((s) => s.practiceId === practiceId).sort((a, b) => at(b) - at(a));
+}
+
 router.get('/sessions', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = getAuthorizedPracticeId(req);
-    const sessions = await storage.getAllSessions();
-    const practiceSessions = sessions.filter((s: any) => s.practiceId === practiceId);
-    res.json(practiceSessions);
+    res.json(await practiceSessionsNewestFirst(practiceId));
   } catch (error) {
     logger.error('Error fetching sessions', { error: error instanceof Error ? error.message : String(error) });
     res.status(500).json({ message: 'Failed to fetch sessions' });
@@ -416,7 +424,7 @@ router.post('/sessions', isAuthenticated, async (req: any, res) => {
 router.get('/sessions/unbilled', isAuthenticated, async (req: any, res) => {
   try {
     const practiceId = getAuthorizedPracticeId(req);
-    const sessions = await storage.getAllSessions();
+    const sessions = await practiceSessionsNewestFirst(practiceId);
     const claims = await storage.getClaims(practiceId);
 
     const billedSessionIds = claims.filter((c: any) => c.sessionId).map((c: any) => c.sessionId);
