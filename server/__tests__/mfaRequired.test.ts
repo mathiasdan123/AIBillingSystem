@@ -69,6 +69,64 @@ describe('MFA Required Middleware', () => {
     expect(requiresMfaEnforcement('/api/pdms2-assessments/5')).toBe(true);
   });
 
+  it('should require MFA for analytics, reports and payer lookups, for every role', () => {
+    const paths = [
+      '/api/analytics',
+      '/api/analytics/dashboard',
+      '/api/analytics/patient-ar-aging',
+      '/api/analytics/cancellations/by-patient?start=2026-01-01',
+      '/api/analytics/biller-cockpit',
+      '/api/analytics/reports/daily-insights',
+      '/api/reports',
+      '/api/reports/timely-filing',
+      '/api/reports/patient-credits?start=2026-01-01',
+      '/api/reports/custom/generate',
+      '/api/reports/custom/saved/3/run',
+      '/api/payer-intel/cob',
+      '/api/payer-intel/discovery',
+    ];
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      for (const path of paths) {
+        expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(true);
+      }
+    }
+  });
+
+  it('should require MFA for deposit reconciliation, for every role', () => {
+    const paths = [
+      '/api/reconciliation',
+      '/api/reconciliation/link-token',
+      '/api/reconciliation/exchange',
+      '/api/reconciliation/items',
+      '/api/reconciliation/run',
+      '/api/reconciliation/exceptions',
+      '/api/reconciliation/exceptions/12',
+      '/api/reconciliation/statement?from=2026-01-01&to=2026-01-31',
+    ];
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      for (const path of paths) {
+        expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(true);
+      }
+    }
+  });
+
+  it('those patterns stop at the path boundary and leave other prefixes alone', () => {
+    const paths = [
+      '/api/practice-analytics',
+      '/api/practice-analytics/summary',
+      '/api/analytics-events',
+      '/api/reportsx',
+      '/api/payer-intelligence',
+      '/api/reconciliation-export-log',
+      '/api/reconciliations',
+    ];
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      for (const path of paths) {
+        expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(false);
+      }
+    }
+  });
+
   it('should require MFA for the revenue-at-risk queue, for every role', () => {
     for (const role of [undefined, 'admin', 'billing', 'therapist']) {
       expect(requiresMfaEnforcement('/api/revenue-at-risk/summary', role)).toBe(true);
