@@ -24,6 +24,7 @@ import { Router, type Response } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import { isValidNpi, lookupNpi } from '../services/npiValidation';
 import { computeReadiness } from '../services/enrollmentReadiness';
 import { decryptField } from '../services/phiEncryptionService';
@@ -32,15 +33,6 @@ import { ensureStediProvider } from '../services/stediEnrollmentService';
 import { sanitizeExternalError } from '../services/errorSanitizer';
 
 const router = Router();
-
-// Resolve the caller's practice. Returns null when no practice context is
-// present — callers MUST 400 rather than silently fall back to a real
-// practice. (A `?? 1` default here would route identity edits and live
-// enrollment submissions onto practice 1, the real billing entity.)
-const getPracticeId = (req: any): number | null =>
-  req.authorizedPracticeId ?? req.userPracticeId ?? null;
-
-const NO_PRACTICE = { message: 'No practice context for this user' };
 
 const US_STATE = /^[A-Za-z]{2}$/;
 const ZIP = /^\d{5}(-\d{4})?$/;
@@ -131,8 +123,8 @@ export async function tryCreateStediProvider(practiceId: number): Promise<StediP
 // GET /api/provider-profile
 router.get('/', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const p = await storage.getPractice(practiceId);
     if (!p) return res.status(404).json({ message: 'Practice not found' });
 
@@ -176,8 +168,8 @@ router.get('/', isAuthenticated, async (req: any, res: Response) => {
 // PUT /api/provider-profile
 router.put('/', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const b = req.body || {};
     const update: Record<string, any> = {};
 
@@ -285,8 +277,8 @@ router.get('/npi-lookup', isAuthenticated, async (req: any, res: Response) => {
 // POST /api/provider-profile/authorize
 router.post('/authorize', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { ownerName, ownerTitle, ownerSignature } = req.body || {};
     if (!ownerName || !ownerSignature) {
       return res
@@ -321,8 +313,8 @@ router.post('/authorize', isAuthenticated, async (req: any, res: Response) => {
 // Stedi failure). Same preconditions: complete profile + authorization.
 router.post('/stedi-provider', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const p = await storage.getPractice(practiceId);
     if (!p) return res.status(404).json({ message: 'Practice not found' });
 

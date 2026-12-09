@@ -16,6 +16,7 @@ import { Router, type Response } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import { db } from '../db';
 import { payerEnrollments } from '@shared/schema';
 import { and, eq } from 'drizzle-orm';
@@ -28,14 +29,6 @@ import { sanitizeExternalError } from '../services/errorSanitizer';
 import { submitEnrollmentForPractice } from '../services/payerEnrollmentSubmitService';
 
 const router = Router();
-
-// Resolve the caller's practice — null when there is no practice context.
-// No `?? 1` fallback: practice 1 is a real billing entity, and a fallback
-// here would let a practice-less account read practice 1's enrollment
-// status or submit live enrollments in its name (same rule as
-// provider-profile.ts).
-const getAuthorizedPracticeId = (req: any): number | null =>
-  req.authorizedPracticeId ?? req.userPracticeId ?? null;
 
 /**
  * Known-payer catalog. Source of truth for which payers appear on the
@@ -71,10 +64,8 @@ type TransactionType = (typeof TRANSACTION_TYPES)[number];
 // GET /api/payer-enrollments — catalog + statuses merged
 router.get('/', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No practice context for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     // Fetch all enrollment rows for this practice.
     const rows = await db
@@ -165,10 +156,8 @@ router.get('/', isAuthenticated, async (req: any, res: Response) => {
 // POST /api/payer-enrollments — upsert by (practice, payerName, txType)
 router.post('/', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No practice context for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { payerName, payerId, transactionType, status, notes, rejectionReason } = req.body || {};
 
     if (!payerName || typeof payerName !== 'string') {
@@ -356,10 +345,8 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
 // change.
 router.get('/plan', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No practice context for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const { buildEnrollmentPlan } = await import('../services/enrollmentAutopilotService');
     const plan = await buildEnrollmentPlan(practiceId);
@@ -392,10 +379,8 @@ router.get('/plan', isAuthenticated, async (req: any, res: Response) => {
 // not approving it.
 router.post('/plan/approve', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No practice context for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const approvals = Array.isArray(req.body?.approvals) ? req.body.approvals : null;
     if (!approvals || approvals.length === 0) {
@@ -456,10 +441,8 @@ router.post('/plan/approve', isAuthenticated, async (req: any, res: Response) =>
 
 router.post('/submit', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No practice context for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { payerName, payerId, transactionType } = req.body || {};
 
     if (!payerName || typeof payerName !== 'string') {

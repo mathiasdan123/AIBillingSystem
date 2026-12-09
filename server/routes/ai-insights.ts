@@ -18,29 +18,14 @@ import { isAuthenticated } from "../replitAuth";
 import { storage } from "../storage";
 import { generateInsights, getRecommendationsForClaim } from "../services/aiLearningService";
 import logger from "../services/logger";
+import { getAuthorizedPracticeId, NoPracticeError, NO_PRACTICE_RESPONSE } from "../utils/practiceScope";
 
 const router = Router();
-
-/** Raised when the caller belongs to no practice; answered as 403. */
-class NoPracticeError extends Error {}
-
-/**
- * The practice these routes act in: always the caller's own. A practice
- * named in the request is not read, for any caller, and there is no default
- * practice for a caller who belongs to none.
- */
-const getAuthorizedPracticeId = (req: any): number => {
-  const userPracticeId = req.userPracticeId;
-  if (!userPracticeId) {
-    throw new NoPracticeError("User not assigned to a practice. Contact administrator.");
-  }
-  return userPracticeId;
-};
 
 /** Answers a NoPracticeError; returns false for any other error. */
 function refusedForNoPractice(error: unknown, res: Response): boolean {
   if (!(error instanceof NoPracticeError)) return false;
-  res.status(403).json({ message: error.message });
+  res.status(403).json(NO_PRACTICE_RESPONSE);
   return true;
 }
 

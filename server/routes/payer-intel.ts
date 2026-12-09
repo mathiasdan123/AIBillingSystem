@@ -13,17 +13,11 @@ import { Router, type Response } from 'express';
 import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import { getStediApiKeyForPractice, isStediConfigured } from '../services/stediService';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
 
 const router = Router();
-
-const getPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  if (!userPracticeId) throw new Error('User not assigned to a practice. Contact administrator.');
-  return userPracticeId;
-};
 
 // ------------------------------------------------------------
 // Coordination of Benefits Check
@@ -33,7 +27,8 @@ router.post('/cob', isAuthenticated, async (req: any, res: Response) => {
     if (!isStediConfigured()) {
       return res.status(503).json({ message: 'Stedi is not configured for this environment.' });
     }
-    const practiceId = getPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { patientId } = req.body as { patientId?: number };
     if (!patientId) return res.status(400).json({ message: 'patientId is required' });
 

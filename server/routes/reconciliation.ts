@@ -28,6 +28,7 @@ import {
 } from '../services/reconciliation/plaidService';
 import { depositStatement, reconcilePractice } from '../services/reconciliation/reconciliationService';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -38,15 +39,6 @@ const safeErrorResponse = (res: Response, statusCode: number, publicMessage: str
   return res.status(statusCode).json({ message: publicMessage });
 };
 
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-  return userPracticeId;
-};
-
 const today = () => new Date().toISOString().slice(0, 10);
 
 router.post('/link-token', isAuthenticated, async (req: any, res) => {
@@ -54,7 +46,8 @@ router.post('/link-token', isAuthenticated, async (req: any, res) => {
     if (!isPlaidConfigured()) {
       return res.status(503).json({ message: 'Bank connections are not configured yet.' });
     }
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const linkToken = await createLinkToken(practiceId);
     res.json({ linkToken });
   } catch (error) {
@@ -64,7 +57,8 @@ router.post('/link-token', isAuthenticated, async (req: any, res) => {
 
 router.post('/exchange', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { publicToken } = req.body ?? {};
     if (!publicToken) return res.status(400).json({ message: 'publicToken is required' });
     const result = await exchangePublicToken(practiceId, publicToken);
@@ -76,7 +70,8 @@ router.post('/exchange', isAuthenticated, async (req: any, res) => {
 
 router.get('/items', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const items = await db.select().from(bankItems).where(eq(bankItems.practiceId, practiceId));
     const result = [];
     for (const item of items) {
@@ -99,7 +94,8 @@ router.get('/items', isAuthenticated, async (req: any, res) => {
 
 router.post('/run', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const result = await reconcilePractice(practiceId, today());
     res.json({ matches: result.matches.length, newExceptions: result.newExceptions });
   } catch (error) {
@@ -109,7 +105,8 @@ router.post('/run', isAuthenticated, async (req: any, res) => {
 
 router.get('/exceptions', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const rows: DepositException[] = await db
       .select()
       .from(depositExceptions)
@@ -123,7 +120,8 @@ router.get('/exceptions', isAuthenticated, async (req: any, res) => {
 
 router.patch('/exceptions/:id', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const id = parseInt(req.params.id, 10);
     const { status, assignee, notes } = req.body ?? {};
     if (status && !['open', 'in_progress', 'resolved'].includes(status)) {
@@ -152,7 +150,8 @@ router.patch('/exceptions/:id', isAuthenticated, async (req: any, res) => {
 
 router.get('/statement', isAuthenticated, async (req: any, res) => {
   try {
-    const practiceId = getAuthorizedPracticeId(req);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const { from, to } = req.query as { from?: string; to?: string };
     if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
       return res.status(400).json({ message: 'from and to (YYYY-MM-DD) are required' });
