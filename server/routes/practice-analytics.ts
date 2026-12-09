@@ -19,6 +19,7 @@ import {
   getPayerPerformance,
   getTrendData,
 } from '../services/practiceAnalyticsService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -28,33 +29,6 @@ const validateDate = (value: string | undefined): Date | null => {
   const date = new Date(value);
   if (isNaN(date.getTime())) return null;
   return date;
-};
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
 };
 
 // Helper to get default date range (last 3 months)

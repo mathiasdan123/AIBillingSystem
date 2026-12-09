@@ -131,10 +131,19 @@ router.get("/claim/:id", isAuthenticated, async (req: any, res) => {
       return res.status(400).json({ message: "Invalid claim ID" });
     }
 
+    // The claim must be the caller's own; another practice's claim answers
+    // exactly like a missing one.
+    const practiceId = getAuthorizedPracticeId(req);
+    const claim = await storage.getClaim(claimId);
+    if (!claim || claim.practiceId !== practiceId) {
+      return res.status(404).json({ message: "Claim not found" });
+    }
+
     const recommendations = await getRecommendationsForClaim(claimId);
 
     res.json({ insights: recommendations });
   } catch (error) {
+    if (refusedForNoPractice(error, res)) return;
     logger.error("Error fetching claim insights", {
       error: error instanceof Error ? error.message : String(error),
     });

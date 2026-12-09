@@ -29,6 +29,7 @@ import { eq, and, gte, lte, sql, count, sum, avg } from 'drizzle-orm';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { generateDailyReport, generateWeeklyReport } from '../services/insightsReportService';
 import { sendEmail, isSmtpConfigured } from '../services/emailService';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -38,34 +39,6 @@ const validateDate = (value: string | undefined): Date | null => {
   const date = new Date(value);
   if (isNaN(date.getTime())) return null;
   return date;
-};
-
-// Helper to get authorized practiceId from request
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) {
-    return req.authorizedPracticeId;
-  }
-
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requestedPracticeId = req.query.practiceId
-    ? parseInt(req.query.practiceId as string)
-    : undefined;
-
-  if (userRole === 'admin' && req.isPlatformAdmin) {
-    return requestedPracticeId || userPracticeId || 1;
-  }
-
-  if (!userPracticeId) {
-    throw new Error('User not assigned to a practice. Contact administrator.');
-  }
-
-  if (requestedPracticeId && requestedPracticeId !== userPracticeId) {
-    logger.warn(`Practice access restricted: User requested practice ${requestedPracticeId} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-
-  return requestedPracticeId || userPracticeId;
 };
 
 // ==================== DASHBOARD ANALYTICS ====================

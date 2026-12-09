@@ -11,7 +11,9 @@
  * Entries marked KEEP are deliberate and stay:
  *  - auth.ts compares a practice named in a request body with the caller's
  *    own, in order to refuse it;
- *  - baaRoutes.ts serves a platform function.
+ *  - baaRoutes.ts serves a platform function;
+ *  - maintenance-windows.ts lets a platform admin (only) name the practice of a
+ *    window, or leave it empty for a system-wide banner.
  */
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync } from 'fs';
@@ -26,32 +28,31 @@ const filesMatching = (pattern: RegExp) => [...sources].filter(([, source]) => p
 /** Defines its own practice resolver. */
 const LOCAL_RESOLVER = /(const|function)\s+(getAuthorizedPracticeId|getPracticeId)\b/;
 const MAY_DEFINE_LOCAL_RESOLVER = [
-  'ai-insights.ts', 'analytics.ts', 'appeals.ts', 'audit-reports.ts', 'baaRoutes.ts' /* KEEP */, 'benchmarking.ts', 'billing.ts', 'canned-reports.ts', 'claim-corrections.ts',
-  'claim-status-reaper.ts', 'claims.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts',
-  'patient-statements.ts', 'payer-enrollments.ts', 'payer-intel.ts', 'payer-mapping.ts',
-  'payment-postings.ts', 'payments.ts', 'practice-analytics.ts', 'provider-profile.ts',
-  'reconciliation.ts', 'remittance.ts', 'reports.ts', 'revenue-at-risk.ts', 'reviews.ts',
-  'stedi-readiness.ts', 'superbills.ts',
+  'ai-insights.ts',
+  'audit-reports.ts',
+  'baaRoutes.ts' /* KEEP */,
+  'canned-reports.ts',
+  'payer-enrollments.ts',
+  'payer-intel.ts',
+  'payer-mapping.ts',
+  'provider-profile.ts',
+  'reconciliation.ts',
+  'stedi-readiness.ts',
 ];
 
 /** Falls back to a fixed practice id when none is known. */
 const DEFAULT_PRACTICE = /(practiceId|PracticeId)\)?\s*(\|\||\?\?)\s*1\b/;
 const MAY_DEFAULT_A_PRACTICE = [
-  'analytics.ts', 'appeals.ts', 'benchmarking.ts', 'billing.ts',
-  'canned-reports.ts', 'claim-corrections.ts', 'claim-status-reaper.ts', 'claims.ts', 'expenses.ts', 'export.ts', 'fee-schedules.ts',
-  'follow-ups.ts', 'patient-statements.ts', 'payment-postings.ts', 'payments.ts', 'practice-analytics.ts', 'remittance.ts', 'reports.ts',
-  'revenue-at-risk.ts', 'reviews.ts', 'superbills.ts',
+  'canned-reports.ts',
 ];
 
 /** Reads a practice id out of the request query or body. */
 const PRACTICE_FROM_REQUEST = /req\.(query|body)\??\.practiceId/;
 const MAY_READ_PRACTICE_FROM_REQUEST = [
-  'analytics.ts', 'appeals.ts', 'auth.ts' /* KEEP */, 'baaRoutes.ts' /* KEEP */,
-  'benchmarking.ts', 'billing.ts', 'canned-reports.ts',
-  'claim-corrections.ts', 'claim-status-reaper.ts', 'claims.ts',
-  'expenses.ts', 'export.ts', 'fee-schedules.ts', 'follow-ups.ts', 'patient-statements.ts', 'payment-postings.ts', 'payments.ts',
-  'practice-analytics.ts', 'remittance.ts', 'reports.ts', 'revenue-at-risk.ts',
-  'reviews.ts', 'superbills.ts',
+  'analytics.ts',
+  'auth.ts' /* KEEP */,
+  'baaRoutes.ts' /* KEEP */, 'maintenance-windows.ts' /* KEEP */,
+  'canned-reports.ts',
 ];
 
 describe('practice resolution in server/routes (ratchet)', () => {
