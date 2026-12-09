@@ -82,7 +82,10 @@ vi.mock('../middleware/mfa-required', () => ({
   MFA_CONFIG: { sessionTimeout: 1_800_000, sessionTimeoutMinutes: 30 },
 }));
 
+const demoLoginLimiterSpy = vi.hoisted(() => ({ fn: vi.fn((_req: any, _res: any, next: any) => next()) }));
+
 vi.mock('../middleware/rate-limiter', () => ({
+  demoLoginLimiter: (req: any, res: any, next: any) => demoLoginLimiterSpy.fn(req, res, next),
   authLimiter: (_req: any, _res: any, next: any) => next(),
   mfaChallengeLimiter: (_req: any, _res: any, next: any) => next(),
   passwordResetLimiter: (_req: any, _res: any, next: any) => next(),
@@ -477,6 +480,35 @@ describe('auth routes (server/routes/auth.ts)', () => {
     });
     afterEach(() => {
       delete process.env.DEMO_LOGIN_ENABLED;
+    });
+
+    it('passes through the demo sign-in limiter while the demo sign-in is on', async () => {
+      demoLoginLimiterSpy.fn.mockClear();
+      mockStorage.getUserByEmail.mockResolvedValue({
+        id: 'demo-user-1', email: 'demo@therapybill.com', firstName: 'Demo', lastName: 'Admin', role: 'admin', practiceId: 99,
+      });
+      await request(app).post('/api/demo-login').send({ email: 'demo@therapybill.com' });
+      expect(demoLoginLimiterSpy.fn).toHaveBeenCalledTimes(1);
+    });
+
+    it('does nothing further once the limiter refuses the request', async () => {
+      demoLoginLimiterSpy.fn.mockImplementationOnce((_req: any, res: any) => {
+        res.status(429).json({ message: 'Too many demo sign-ins. Please try again in 15 minutes.', error: 'RATE_LIMIT_EXCEEDED' });
+      });
+      mockStorage.getUserByEmail.mockClear();
+      mockStorage.getDemoPractice.mockClear();
+      const res = await request(app).post('/api/demo-login').send({ email: 'demo@therapybill.com' });
+      expect(res.status).toBe(429);
+      expect(res.body.error).toBe('RATE_LIMIT_EXCEEDED');
+      expect(mockStorage.getDemoPractice).not.toHaveBeenCalled();
+      expect(mockStorage.getUserByEmail).not.toHaveBeenCalled();
+    });
+
+    it('does not consult the limiter while the demo sign-in is off', async () => {
+      delete process.env.DEMO_LOGIN_ENABLED;
+      demoLoginLimiterSpy.fn.mockClear();
+      expect((await request(app).post('/api/demo-login').send({})).status).toBe(404);
+      expect(demoLoginLimiterSpy.fn).not.toHaveBeenCalled();
     });
 
     it('answers 404 and touches nothing when DEMO_LOGIN_ENABLED is not set (the default)', async () => {

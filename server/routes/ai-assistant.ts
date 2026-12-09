@@ -720,7 +720,7 @@ function getPlanLimit(billingPlan: string | null | undefined): number {
 }
 
 /** Check if a practice has exceeded its daily message limit. Returns the limit and current count. */
-async function checkPracticeRateLimit(practiceId: number, billingPlan: string | null | undefined): Promise<{ allowed: boolean; limit: number; used: number }> {
+export async function checkPracticeRateLimit(practiceId: number, billingPlan: string | null | undefined): Promise<{ allowed: boolean; limit: number; used: number }> {
   const limit = getPlanLimit(billingPlan);
   const { getDailyUsage } = await import('../services/blancheUsageService');
   const used = await getDailyUsage(practiceId);
@@ -731,7 +731,7 @@ async function checkPracticeRateLimit(practiceId: number, billingPlan: string | 
  * Count one assistant message. Fire-and-forget by design: accounting must
  * never add latency to (or fail) the user's turn.
  */
-function incrementPracticeUsage(practiceId: number): void {
+export function incrementPracticeUsage(practiceId: number): void {
   import('../services/blancheUsageService')
     .then(({ incrementDailyUsage }) => incrementDailyUsage(practiceId))
     .catch(() => { /* accounting never breaks the turn */ });
