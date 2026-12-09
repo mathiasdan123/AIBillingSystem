@@ -98,6 +98,8 @@ const PHI_ROUTE_PATTERNS = [
   /^\/api\/analytics(\/|\?|$)/,
   /^\/api\/reports(\/|\?|$)/,
   /^\/api\/payer-intel(\/|\?|$)/,
+  // Deposit reconciliation: connected bank details and free-text notes.
+  /^\/api\/reconciliation(\/|\?|$)/,
 ];
 
 // Export route patterns require MFA

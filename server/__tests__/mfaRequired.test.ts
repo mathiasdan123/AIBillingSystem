@@ -92,6 +92,24 @@ describe('MFA Required Middleware', () => {
     }
   });
 
+  it('should require MFA for deposit reconciliation, for every role', () => {
+    const paths = [
+      '/api/reconciliation',
+      '/api/reconciliation/link-token',
+      '/api/reconciliation/exchange',
+      '/api/reconciliation/items',
+      '/api/reconciliation/run',
+      '/api/reconciliation/exceptions',
+      '/api/reconciliation/exceptions/12',
+      '/api/reconciliation/statement?from=2026-01-01&to=2026-01-31',
+    ];
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      for (const path of paths) {
+        expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(true);
+      }
+    }
+  });
+
   it('those patterns stop at the path boundary and leave other prefixes alone', () => {
     const paths = [
       '/api/practice-analytics',
@@ -99,12 +117,10 @@ describe('MFA Required Middleware', () => {
       '/api/analytics-events',
       '/api/reportsx',
       '/api/payer-intelligence',
-      // Deposit matching: payer names, amounts and bank descriptors only.
-      '/api/reconciliation/items',
-      '/api/reconciliation/exceptions',
-      '/api/reconciliation/statement?from=2026-01-01&to=2026-01-31',
+      '/api/reconciliation-export-log',
+      '/api/reconciliations',
     ];
-    for (const role of [undefined, 'billing', 'therapist']) {
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
       for (const path of paths) {
         expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(false);
       }
