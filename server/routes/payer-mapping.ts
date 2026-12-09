@@ -21,6 +21,7 @@ import { Router, type Response } from 'express';
 import { isAuthenticated } from '../replitAuth';
 import { adminMfaRequired } from '../middleware/mfa-required';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import { db } from '../db';
 import { practicePayerMap, patients, payerEnrollments } from '@shared/schema';
 import { and, eq, ne } from 'drizzle-orm';
@@ -29,11 +30,6 @@ import { searchPayers } from '../services/stediService';
 import { decryptField } from '../services/phiEncryptionService';
 
 const router = Router();
-
-const getPracticeId = (req: any): number | null =>
-  req.authorizedPracticeId ?? req.userPracticeId ?? null;
-
-const NO_PRACTICE = { message: 'No practice context for this user' };
 
 // Caps on POST /scan to bound live Stedi calls: a scan can resolve at most this
 // many distinct payers, and the caller-supplied `payerNames` array (and each
@@ -88,8 +84,8 @@ async function seedEnrollments(practiceId: number, payerName: string, payerId: s
 // GET /api/payer-mapping — list this practice's mappings.
 router.get('/', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const rows = await db
       .select()
       .from(practicePayerMap)
@@ -108,8 +104,8 @@ router.get('/', isAuthenticated, async (req: any, res: Response) => {
 // extra names in the body) and resolve each. Persists drafts into the map.
 router.post('/scan', isAuthenticated, adminMfaRequired, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     // patients.insuranceProvider is PHI-encrypted at rest, and each row uses a
     // random IV — so a SQL SELECT DISTINCT on the raw column returns ciphertext
@@ -184,8 +180,8 @@ router.post('/scan', isAuthenticated, adminMfaRequired, async (req: any, res: Re
 // GET /api/payer-mapping/search?q= — live Stedi payer search for the override picker.
 router.get('/search', isAuthenticated, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const q = String(req.query.q || '').trim();
     if (!q) return res.status(400).json({ message: 'q query param required' });
     const results = await searchPayers(q, { practiceId, pageSize: 10 });
@@ -203,8 +199,8 @@ router.get('/search', isAuthenticated, async (req: any, res: Response) => {
 // the payer shows up on the enrollment tracker.
 router.put('/:id', isAuthenticated, adminMfaRequired, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) return res.status(400).json({ message: 'Invalid mapping id' });
 
@@ -262,8 +258,8 @@ router.put('/:id', isAuthenticated, adminMfaRequired, async (req: any, res: Resp
 // same name updates rather than duplicates.
 router.post('/', isAuthenticated, adminMfaRequired, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) return res.status(400).json(NO_PRACTICE);
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const b = req.body || {};
     const rawName = typeof b.rawName === 'string' ? b.rawName.trim() : '';

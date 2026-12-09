@@ -24,6 +24,7 @@ import {
   getSecurityEvents,
 } from '../services/auditReportService';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -49,11 +50,6 @@ const requireAdmin = async (req: Request, res: Response, next: NextFunction) => 
   }
 };
 
-// Helper to resolve practice id from the authenticated request
-const getPracticeId = (req: Request): number | null => {
-  return (req as any).authorizedPracticeId || (req as any).userPracticeId || null;
-};
-
 // Apply admin guard to all routes
 router.use(requireAdmin);
 
@@ -61,10 +57,8 @@ router.use(requireAdmin);
 
 router.get('/logs', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const filters = {
       userId: req.query.userId as string | undefined,
@@ -91,10 +85,8 @@ router.get('/logs', async (req: Request, res: Response) => {
 
 router.get('/summary', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const { startDate, endDate } = req.query;
     if (!startDate || !endDate) {
@@ -119,10 +111,8 @@ router.get('/summary', async (req: Request, res: Response) => {
 
 router.get('/user-activity', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const { userId, startDate, endDate } = req.query;
     if (!userId || !startDate || !endDate) {
@@ -148,10 +138,8 @@ router.get('/user-activity', async (req: Request, res: Response) => {
 
 router.get('/phi-access', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const { startDate, endDate } = req.query;
     if (!startDate || !endDate) {
@@ -176,10 +164,8 @@ router.get('/phi-access', async (req: Request, res: Response) => {
 
 router.get('/export', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const format = (req.query.format as 'csv' | 'json') || 'csv';
 
@@ -215,10 +201,8 @@ router.get('/export', async (req: Request, res: Response) => {
 
 router.get('/security', async (req: Request, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'Practice ID required' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const { startDate, endDate } = req.query;
     if (!startDate || !endDate) {

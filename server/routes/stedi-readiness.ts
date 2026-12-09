@@ -24,6 +24,7 @@ import { storage } from '../storage';
 import { db } from '../db';
 import { isAuthenticated } from '../replitAuth';
 import logger from '../services/logger';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 import {
   payerEnrollments,
   eligibilityChecks,
@@ -52,14 +53,6 @@ const isAdmin = async (req: any, res: Response, next: NextFunction) => {
   }
 };
 
-const getPracticeId = (req: any): number => {
-  return (
-    req.authorizedPracticeId ??
-    req.userPracticeId ??
-    (req as any).currentUser?.practiceId
-  );
-};
-
 /**
  * Classify a Stedi key string into 'production' / 'test' / 'unknown'.
  * Stedi test keys start with "test_". Anything else with content is
@@ -79,10 +72,8 @@ function emptyBucket(): EnrollmentBucket {
 
 router.get('/', isAuthenticated, isAdmin, async (req: any, res: Response) => {
   try {
-    const practiceId = getPracticeId(req);
-    if (!practiceId) {
-      return res.status(400).json({ message: 'No authorized practice for this user' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const practice = await storage.getPractice(practiceId);
 

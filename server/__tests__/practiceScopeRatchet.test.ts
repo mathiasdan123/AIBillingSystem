@@ -28,15 +28,7 @@ const filesMatching = (pattern: RegExp) => [...sources].filter(([, source]) => p
 /** Defines its own practice resolver. */
 const LOCAL_RESOLVER = /(const|function)\s+(getAuthorizedPracticeId|getPracticeId)\b/;
 const MAY_DEFINE_LOCAL_RESOLVER = [
-  'ai-insights.ts',
-  'audit-reports.ts',
   'baaRoutes.ts' /* KEEP */,
-  'payer-enrollments.ts',
-  'payer-intel.ts',
-  'payer-mapping.ts',
-  'provider-profile.ts',
-  'reconciliation.ts',
-  'stedi-readiness.ts',
 ];
 
 /** Falls back to a fixed practice id when none is known. */
