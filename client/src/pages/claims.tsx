@@ -101,6 +101,7 @@ const CLAIM_EVENT_LOOK: Record<string, { label: string; bg: string; fg: string; 
   submitted: { label: 'Submitted', bg: 'bg-indigo-100', fg: 'text-indigo-600', Icon: Send },
   denied: { label: 'Denied', bg: 'bg-red-100', fg: 'text-red-600', Icon: XCircle },
   reopened: { label: 'Reopened to draft', bg: 'bg-amber-100', fg: 'text-amber-700', Icon: RefreshCw },
+  voided: { label: 'Voided', bg: 'bg-slate-200', fg: 'text-slate-700', Icon: Ban },
   appeal_created: { label: 'Appeal created', bg: 'bg-blue-100', fg: 'text-blue-600', Icon: Scale },
   appeal_submitted: { label: 'Appeal submitted', bg: 'bg-blue-100', fg: 'text-blue-600', Icon: Mail },
   appeal_resolved: { label: 'Appeal resolved', bg: 'bg-green-100', fg: 'text-green-700', Icon: CheckCircle },
@@ -1226,6 +1227,9 @@ export default function Claims() {
   // Reopen & Resubmit dialog state
   const [reopeningClaim, setReopeningClaim] = useState<Claim | null>(null);
   const [reopenReason, setReopenReason] = useState("");
+  // Void dialog state
+  const [voidingClaim, setVoidingClaim] = useState<Claim | null>(null);
+  const [voidReason, setVoidReason] = useState("");
   const [selectedInsuranceForSession, setSelectedInsuranceForSession] = useState("");
   const [claimAppeals, setClaimAppeals] = useState<any[]>([]);
   const [loadingAppeals, setLoadingAppeals] = useState(false);
@@ -1413,7 +1417,7 @@ export default function Claims() {
 
   // Status counts + sums for the stat tiles, across ALL claims (not just this page).
   const { data: claimsSummary } = useQuery<{
-    total: number; draft: number; submitted: number; paid: number; denied: number; held: number;
+    total: number; draft: number; submitted: number; paid: number; denied: number; held: number; voided?: number;
     // The shared rate cohort (sent at least once, demo rows excluded).
     transmitted?: number; transmittedPaid?: number; transmittedDenied?: number;
     totalAmount: number; paidAmount: number; pendingAmount: number;
@@ -2107,6 +2111,31 @@ export default function Claims() {
     },
   });
 
+  // Void: close a sent claim that should no longer be worked. A status in
+  // this system only; nothing goes to the payer.
+  const voidClaimMutation = useMutation({
+    mutationFn: async ({ claimId, reason }: { claimId: number; reason: string }) => {
+      const response = await apiRequest("POST", `/api/claims/${claimId}/void`, { reason });
+      return response.json();
+    },
+    onSuccess: () => {
+      invalidateClaims();
+      toast({
+        title: "Claim voided",
+        description: "It no longer counts toward open balances or rates. Nothing was sent to the payer.",
+      });
+      setVoidingClaim(null);
+      setVoidReason('');
+    },
+    onError: (err: any) => {
+      toast({
+        title: "Couldn't void claim",
+        description: err?.message || "Please try again.",
+        variant: "destructive",
+      });
+    },
+  });
+
   const denyClaimMutation = useMutation({
     mutationFn: async ({ claimId, denialReason }: { claimId: number; denialReason: string }) => {
       const response = await apiRequest("POST", `/api/claims/${claimId}/deny`, { denialReason });
@@ -2314,6 +2343,8 @@ export default function Claims() {
         return <ShieldAlert className="w-4 h-4 text-orange-500" />;
       case 'denied':
         return <XCircle className="w-4 h-4 text-red-500" />;
+      case 'voided':
+        return <Ban className="w-4 h-4 text-slate-400" />;
       default:
         return <AlertCircle className="w-4 h-4 text-slate-500" />;
     }
@@ -2327,6 +2358,7 @@ export default function Claims() {
       paid: 'bg-green-100 text-green-700 hover:bg-green-100',
       denied: 'bg-red-100 text-red-700 hover:bg-red-100',
       rejected: 'bg-amber-100 text-amber-800 hover:bg-amber-100',
+      voided: 'bg-slate-200 text-slate-600 hover:bg-slate-200',
     };
     return styles[status] || styles.draft;
   };
@@ -3311,6 +3343,9 @@ export default function Claims() {
             <SelectItem value="submitted">Submitted ({stats.submitted})</SelectItem>
             <SelectItem value="paid">Paid ({stats.paid})</SelectItem>
             <SelectItem value="denied">Denied ({stats.denied})</SelectItem>
+            {(claimsSummary?.voided || 0) > 0 && (
+              <SelectItem value="voided">Voided ({claimsSummary?.voided})</SelectItem>
+            )}
           </SelectContent>
         </Select>
         </div>
@@ -3676,6 +3711,21 @@ export default function Claims() {
                               </DropdownMenuItem>
                             </>
                           )}
+                          {['submitted', 'denied', 'rejected'].includes(claim.status || '') && canManageClaims && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setVoidingClaim(claim);
+                                  setVoidReason('');
+                                }}
+                                data-testid={`menu-void-${claim.id}`}
+                              >
+                                <Ban className="w-4 h-4 mr-2 text-slate-600" />
+                                Void Claim
+                              </DropdownMenuItem>
+                            </>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>
@@ -3902,6 +3952,75 @@ export default function Claims() {
                 disabled={denyClaimMutation.isPending || !denialReason}
               >
                 {denyClaimMutation.isPending ? "Saving..." : "Deny Claim"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Void Dialog — closes a sent claim with a required reason. */}
+      <Dialog
+        open={voidingClaim !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setVoidingClaim(null);
+            setVoidReason('');
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-[500px]">
+          <DialogHeader>
+            <DialogTitle>Void Claim</DialogTitle>
+            <DialogDescription>
+              {voidingClaim?.claimNumber
+                ? `Close ${voidingClaim.claimNumber} so it is no longer worked or counted.`
+                : 'Close this claim so it is no longer worked or counted.'}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm text-amber-900 dark:text-amber-100" data-testid="text-void-notice">
+              Voiding changes this claim in TherapyBill only. <strong>Nothing is sent to the payer.</strong> The
+              claim leaves open balances and rates, its open tasks are dismissed and any unsent appeal
+              draft is withdrawn. A voided claim cannot be reopened.
+              <p className="mt-2" data-testid="text-void-payer-notice">
+                The payer still has this claim. It must also be cancelled with the payer separately.
+              </p>
+            </div>
+            <div>
+              <Label htmlFor="void-reason">Why is this claim being voided?</Label>
+              <Input
+                id="void-reason"
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value)}
+                placeholder="e.g. Duplicate of a claim already paid"
+                maxLength={500}
+                data-testid="input-void-reason"
+              />
+              <p className="text-xs text-muted-foreground mt-1">
+                Saved on the claim's history for your records.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setVoidingClaim(null);
+                  setVoidReason('');
+                }}
+                disabled={voidClaimMutation.isPending}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() =>
+                  voidingClaim &&
+                  voidClaimMutation.mutate({ claimId: voidingClaim.id, reason: voidReason })
+                }
+                disabled={voidClaimMutation.isPending || voidReason.trim().length < 3}
+                data-testid="button-confirm-void"
+              >
+                {voidClaimMutation.isPending ? "Voiding..." : "Void Claim"}
               </Button>
             </div>
           </div>

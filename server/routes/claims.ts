@@ -33,6 +33,8 @@ import type { ClaimSubmission } from '../services/stediService';
 import { checkClaimUnderpayment } from './payerContracts';
 import { recordClaimEvent, clip } from '../services/claimEventService';
 import { reclassifyDenialAppealFollowUps } from '../services/claimFollowUpService';
+import { voidClaim, voidRefusalFor } from '../services/claimVoidService';
+import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
 /**
  * Phase 6 Slice 2 — resolve the rendering therapist's taxonomy for a claim.
@@ -2364,6 +2366,83 @@ router.patch('/:id/authorization', isAuthenticated, async (req: any, res) => {
 });
 
 /**
+ * POST /api/claims/:id/void — close a claim that was sent and should no
+ * longer be worked (for example a duplicate sent in error). Admin or billing
+ * only, and a reason is required. This is a status in this system only:
+ * nothing is sent to the payer. See services/claimVoidService.ts for what a
+ * voided claim is left out of and when voiding is refused.
+ *
+ * Body: { reason: string }
+ */
+router.post('/:id/void', isAuthenticated, isAdminOrBilling, async (req: any, res) => {
+  try {
+    const claimId = parseInt(req.params.id, 10);
+    const reason = String(req.body?.reason ?? '').trim();
+    if (reason.length < 3) {
+      return res.status(400).json({ message: 'A short reason is required (why is this claim being voided?).' });
+    }
+    if (reason.length > 500) {
+      return res.status(400).json({ message: 'The reason is too long (limit 500 characters).' });
+    }
+
+    // The caller's own practice only: no practice can be named on this route.
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
+    const claim = await storage.getClaim(claimId);
+    if (!claim || claim.practiceId !== practiceId) {
+      return res.status(404).json({ message: 'Claim not found' });
+    }
+
+    const claimAppeals = await storage.getAppealsByClaimId(claimId);
+    const refusal = voidRefusalFor(claim as any, claimAppeals as any);
+    if (refusal) {
+      return res.status(400).json({ message: refusal.message, code: refusal.code });
+    }
+
+    const result = await voidClaim({
+      claim: claim as any,
+      claimAppeals: claimAppeals as any,
+      practiceId,
+      reason,
+      userId: req.user?.claims?.sub ?? null,
+    });
+
+    try {
+      await storage.createAuditLog?.({
+        userId: req.user?.claims?.sub || 'unknown',
+        eventType: 'update',
+        eventCategory: 'claim',
+        resourceType: 'claim',
+        resourceId: String(claimId),
+        details: { action: 'void', reason, fromStatus: result.previousStatus },
+        ipAddress: req.ip || '0.0.0.0',
+      });
+    } catch {
+      // Audit log is best-effort; never block a void on log failure.
+    }
+
+    logger.info('Claim voided', {
+      claimId,
+      practiceId,
+      previousStatus: result.previousStatus,
+      followUpsDismissed: result.followUpsDismissed,
+      appealsWithdrawn: result.appealsWithdrawn.length,
+      by: req.user?.claims?.sub,
+    });
+
+    res.json({
+      success: true,
+      message: 'Claim voided. Nothing was sent to the payer.',
+      claim: result.claim,
+      followUpsDismissed: result.followUpsDismissed,
+      appealsWithdrawn: result.appealsWithdrawn,
+    });
+  } catch (error: any) {
+    safeErrorResponse(res, 500, 'Failed to void claim', error);
+  }
+});
+
+/**
  * POST /api/claims/:id/reopen — move a denied or rejected claim back to
  * draft so the biller can fix what was wrong (most common: missing prior
  * auth, bad modifier, wrong diagnosis) and resubmit. On the next
@@ -2905,6 +2984,9 @@ router.post('/:id/deny', isAuthenticated, isAdminOrBilling, async (req: any, res
     // given. Same rule as /reopen.
     if (claim.practiceId !== practiceId) {
       return res.status(403).json({ message: 'Access denied' });
+    }
+    if (claim.status === 'voided') {
+      return res.status(400).json({ message: 'This claim is voided and cannot be marked denied.', code: 'voided' });
     }
 
     const updatedClaim = await storage.updateClaim(claimId, {

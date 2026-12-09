@@ -16,6 +16,14 @@ import {
 } from '@shared/schema';
 import { eq, and, gte, lte, sql, count, sum, avg, isNotNull } from 'drizzle-orm';
 
+/**
+ * A voided claim was closed on purpose with a recorded reason. It is not
+ * billed work anyone expects to be paid for, so it stays out of the billed
+ * totals, claim counts and rates here, as it does on the dashboard and the
+ * Claims page.
+ */
+const notVoided = () => sql`${claims.status} IS DISTINCT FROM 'voided'`;
+
 export interface DateRange {
   startDate: Date;
   endDate: Date;
@@ -111,6 +119,7 @@ export async function getRevenueBreakdown(
     .innerJoin(insurances, eq(claims.insuranceId, insurances.id))
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
       lte(claims.createdAt, endDate),
     ))
@@ -140,6 +149,7 @@ export async function getRevenueBreakdown(
     .innerJoin(cptCodes, eq(claimLineItems.cptCodeId, cptCodes.id))
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
       lte(claims.createdAt, endDate),
     ))
@@ -168,6 +178,7 @@ export async function getRevenueBreakdown(
     .innerJoin(users, eq(treatmentSessions.therapistId, users.id))
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
       lte(claims.createdAt, endDate),
     ))
@@ -202,7 +213,7 @@ export async function getClaimMetrics(
   // Overall counts by status
   const statusRows = await db
     .select({
-      totalSubmitted: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} != 'draft')`,
+      totalSubmitted: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} NOT IN ('draft', 'voided'))`,
       totalPaid: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} = 'paid')`,
       totalDenied: sql<number>`COUNT(*) FILTER (WHERE ${claims.status} = 'denied')`,
       // Clean claims: paid without denial (no denial reason, paid on first pass)
@@ -213,6 +224,7 @@ export async function getClaimMetrics(
     .from(claims)
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
       lte(claims.createdAt, endDate),
     ));
@@ -314,6 +326,7 @@ export async function getProviderProductivity(
       .where(and(
         eq(treatmentSessions.therapistId, provider.id),
         eq(claims.practiceId, practiceId),
+        notVoided(),
         gte(claims.createdAt, startDate),
         lte(claims.createdAt, endDate),
       ));
@@ -368,6 +381,7 @@ export async function getPayerPerformance(
     .innerJoin(insurances, eq(claims.insuranceId, insurances.id))
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
       lte(claims.createdAt, endDate),
     ))
@@ -411,6 +425,7 @@ export async function getTrendData(
     .from(claims)
     .where(and(
       eq(claims.practiceId, practiceId),
+      notVoided(),
       gte(claims.createdAt, startDate),
     ))
     .groupBy(sql`TO_CHAR(${claims.createdAt}, 'YYYY-MM')`)

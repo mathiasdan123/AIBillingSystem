@@ -163,6 +163,21 @@ async function loadAppealForCaller(req: any, res: any, appealId: number) {
   return appeal;
 }
 
+/**
+ * The same, for routes that change an appeal. A draft that was withdrawn
+ * because its claim was voided stays readable but can no longer be edited,
+ * sent, resolved or escalated.
+ */
+async function loadChangeableAppealForCaller(req: any, res: any, appealId: number) {
+  const loaded = await loadAppealForCaller(req, res, appealId);
+  if (!loaded) return null;
+  if (loaded.status === 'withdrawn') {
+    res.status(400).json({ message: 'This appeal was withdrawn when its claim was voided.', code: 'withdrawn' });
+    return null;
+  }
+  return loaded;
+}
+
 // Get appeals dashboard
 router.get('/appeals/dashboard', isAuthenticated, async (req: any, res) => {
   try {
@@ -449,7 +464,7 @@ router.patch('/appeals/:id', isAuthenticated, async (req: any, res) => {
       }
     }
 
-    const existingAppeal = await loadAppealForCaller(req, res, appealId);
+    const existingAppeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!existingAppeal) return;
 
     // Re-pointing an appeal at another claim needs that claim to be the
@@ -551,7 +566,7 @@ router.post('/appeals/:id/submit', isAuthenticated, async (req: any, res) => {
   try {
     const appealId = parseInt(req.params.id);
 
-    const appeal = await loadAppealForCaller(req, res, appealId);
+    const appeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!appeal) return;
 
     if (!appeal.appealLetter) {
@@ -592,7 +607,7 @@ router.post('/appeals/:id/resolve', isAuthenticated, async (req: any, res) => {
       return res.status(400).json({ message: 'Invalid outcome. Must be won, lost, or partial' });
     }
 
-    const appeal = await loadAppealForCaller(req, res, appealId);
+    const appeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!appeal) return;
 
     const updatedAppeal = await storage.updateAppealRecord(appealId, {
@@ -647,7 +662,7 @@ router.post('/appeals/:id/escalate', isAuthenticated, async (req: any, res) => {
     const appealId = parseInt(req.params.id);
     const { newDeadlineDate, notes } = req.body;
 
-    const appeal = await loadAppealForCaller(req, res, appealId);
+    const appeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!appeal) return;
 
     // Determine next level
@@ -726,7 +741,7 @@ router.post('/appeals/:id/regenerate-letter', isAuthenticated, async (req: any, 
     const appealId = parseInt(req.params.id);
     const { additionalContext } = req.body;
 
-    const appeal = await loadAppealForCaller(req, res, appealId);
+    const appeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!appeal) return;
 
     const claim = await storage.getClaim(appeal.claimId);

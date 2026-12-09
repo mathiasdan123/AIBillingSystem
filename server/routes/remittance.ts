@@ -458,6 +458,9 @@ function describeDenialOutcome(
   if (denial.skippedReason === 'claim_reopened') {
     return { message: `${lead} The payer denied the earlier submission (${denial.denialReason}); claim ${claimLabel} stays a draft while you correct it.`, partial: false, denialBlock };
   }
+  if (denial.skippedReason === 'claim_voided') {
+    return { message: `${lead} The payer denied this line (${denial.denialReason}); claim ${claimLabel} is voided, so its status is unchanged and no appeal was drafted.`, partial: false, denialBlock };
+  }
   if (!denial.pipeline.ran && denial.claimStatus === 'appeal') {
     return {
       message: `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); the claim is already under appeal, so the appeal draft and follow-up steps did not run.`,
@@ -648,6 +651,22 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
 
     if (!claim) {
       return res.status(404).json({ message: 'Claim not found in this practice' });
+    }
+
+    // A voided claim is closed for good, and posting money sets a claim to
+    // paid or partial. A line that carries a payment is therefore not
+    // matched to a voided claim: nothing is written and the line stays
+    // unmatched for a person to sort out with the payer. A zero-dollar
+    // denial line is still accepted below; it leaves the claim voided.
+    if (claim.status === 'voided' && Math.round(parseFloat(String(lineItem.paidAmount || '0')) * 100) !== 0) {
+      return res.status(409).json({
+        message:
+          `Claim ${claim.claimNumber || claim.id} is voided, so this payment was not matched to it and nothing was posted. ` +
+          'A voided claim cannot be reopened. The line stays unmatched for review: check with the payer why a voided claim ' +
+          'was paid before recording this money anywhere.',
+        code: 'claim_voided',
+        claimStatus: claim.status,
+      });
     }
 
     // A payer cannot have adjudicated a claim that was never sent. Auto-match

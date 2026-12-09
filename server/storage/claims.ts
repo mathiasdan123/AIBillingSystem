@@ -151,6 +151,8 @@ export async function getClaimsStatusSummary(practiceId: number): Promise<{
   paid: number;
   denied: number;
   held: number;
+  /** Closed on purpose with a recorded reason; outside the cohort and the amounts below. */
+  voided: number;
   /** Transmitted cohort (storage/claimCohort.ts), excluding demo-tagged rows: the base for the paid rate. */
   transmitted: number;
   transmittedPaid: number;
@@ -167,9 +169,10 @@ export async function getClaimsStatusSummary(practiceId: number): Promise<{
       paid: sql<number>`count(*) FILTER (WHERE ${claims.status} = 'paid')::int`,
       denied: sql<number>`count(*) FILTER (WHERE ${claims.status} = 'denied')::int`,
       held: sql<number>`count(*) FILTER (WHERE ${claims.status} = 'held')::int`,
+      voided: sql<number>`count(*) FILTER (WHERE ${claims.status} = 'voided')::int`,
       // Same cohort and demo exclusion as the dashboard rate (claimCohort.ts).
       ...claimCohortAggregates(),
-      totalAmount: sql<string>`COALESCE(SUM(${claims.totalAmount}::numeric), 0)`,
+      totalAmount: sql<string>`COALESCE(SUM(${claims.totalAmount}::numeric) FILTER (WHERE ${claims.status} IS DISTINCT FROM 'voided'), 0)`,
       paidAmount: sql<string>`COALESCE(SUM(${claims.paidAmount}::numeric) FILTER (WHERE ${claims.status} = 'paid'), 0)`,
       pendingAmount: sql<string>`COALESCE(SUM(${claims.totalAmount}::numeric) FILTER (WHERE ${claims.status} = 'submitted'), 0)`,
     })
@@ -182,6 +185,7 @@ export async function getClaimsStatusSummary(practiceId: number): Promise<{
     paid: row?.paid ?? 0,
     denied: row?.denied ?? 0,
     held: row?.held ?? 0,
+    voided: row?.voided ?? 0,
     transmitted: row?.transmitted ?? 0,
     transmittedPaid: row?.transmittedPaid ?? 0,
     transmittedDenied: row?.transmittedDenied ?? 0,
@@ -1073,7 +1077,7 @@ export async function getAppealsDashboard(practiceId: number): Promise<{
 
   const pastDeadline = allAppeals.filter((a: Appeal) =>
     a.deadlineDate && new Date(a.deadlineDate) < now &&
-    !['won', 'lost', 'partial'].includes(a.status)
+    !['won', 'lost', 'partial', 'withdrawn'].includes(a.status)
   ).length;
 
   const recentAppeals = allAppeals.filter((a: Appeal) =>
@@ -1112,7 +1116,7 @@ export async function getUpcomingDeadlines(practiceId: number, days: number): Pr
     .where(and(
       eq(appeals.practiceId, practiceId),
       lte(appeals.deadlineDate, futureDate.toISOString().split('T')[0]),
-      sql`${appeals.status} NOT IN ('won', 'lost', 'partial')`
+      sql`${appeals.status} NOT IN ('won', 'lost', 'partial', 'withdrawn')`
     ))
     .orderBy(appeals.deadlineDate);
 }

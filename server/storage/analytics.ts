@@ -18,6 +18,11 @@ import { claimCohortAggregates, notDemoClaim } from "./claimCohort";
 // and must not contaminate dashboards or reports. The helpers below produce
 // the per-table filter — apply them inside the WHERE clause of each query.
 const NOT_DEMO_CLAIM = notDemoClaim();
+/**
+ * A voided claim was closed on purpose and is not money anyone expects to
+ * collect, so it is left out of billed totals (see storage/claimCohort.ts).
+ */
+const NOT_VOIDED_CLAIM = sql`${claims.status} IS DISTINCT FROM 'voided'`;
 const NOT_DEMO_PATIENT = eq(patients.isDemo, false);
 const NOT_DEMO_APPOINTMENT = eq(appointments.isDemo, false);
 
@@ -171,7 +176,7 @@ export async function getCollectionRate(practiceId: number): Promise<{
       totalCollected: sum(claims.paidAmount),
     })
     .from(claims)
-    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM));
+    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, NOT_VOIDED_CLAIM));
 
   const totalBilled = Number(totals[0]?.totalBilled) || 0;
   const totalCollected = Number(totals[0]?.totalCollected) || 0;
@@ -185,7 +190,7 @@ export async function getCollectionRate(practiceId: number): Promise<{
     })
     .from(claims)
     .leftJoin(insurances, eq(claims.insuranceId, insurances.id))
-    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM))
+    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, NOT_VOIDED_CLAIM))
     .groupBy(insurances.name);
 
   const byInsurance = byInsuranceResult.map((row: any) => {
@@ -776,7 +781,7 @@ export async function getClaimsAnalyticsRollup(practiceId: number): Promise<Clai
       paidCount: sql<number>`count(*) FILTER (WHERE ${claims.status} = 'paid')::int`,
     })
     .from(claims)
-    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM))
+    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, NOT_VOIDED_CLAIM))
     .groupBy(claims.patientId);
 
   const byTherapistRows = await db
@@ -788,7 +793,7 @@ export async function getClaimsAnalyticsRollup(practiceId: number): Promise<Clai
     })
     .from(claims)
     .innerJoin(treatmentSessions, eq(claims.sessionId, treatmentSessions.id))
-    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM))
+    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, NOT_VOIDED_CLAIM))
     .groupBy(treatmentSessions.therapistId);
 
   // Patients with any claim in the last 3 months (the "active patients" count).
@@ -797,7 +802,7 @@ export async function getClaimsAnalyticsRollup(practiceId: number): Promise<Clai
   const activeRows = await db
     .selectDistinct({ patientId: claims.patientId })
     .from(claims)
-    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, gte(claims.createdAt, threeMonthsAgo)));
+    .where(and(eq(claims.practiceId, practiceId), NOT_DEMO_CLAIM, NOT_VOIDED_CLAIM, gte(claims.createdAt, threeMonthsAgo)));
 
   return {
     byPatient: byPatientRows.map((r: any) => ({
