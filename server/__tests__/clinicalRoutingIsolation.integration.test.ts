@@ -420,14 +420,14 @@ run('clinical routes in registration order: tenant isolation against real Postgr
       await q('DELETE FROM treatment_plans WHERE id = $1', [ok.body.id]);
     });
 
-    it("a platform admin keeps cross-practice access, and what it creates stays in the patient's own practice", async () => {
-      expect((await asPlatform.get(`/api/treatment-plans/${planA}`)).status).toBe(200);
-      expect((await asPlatform.get(`/api/treatment-plans/${planA}/goals/${goalA}/progress`)).status).toBe(200);
+    it("a platform admin has no cross-practice access: another practice's plan and patient are refused, and nothing changes", async () => {
+      const before = await snapshot();
+      expect((await asPlatform.get(`/api/treatment-plans/${planA}`)).status).toBe(404);
+      expect((await asPlatform.get(`/api/treatment-plans/${planA}/goals/${goalA}/progress`)).status).toBe(404);
 
       const created = await asPlatform.post(`/api/patients/${PATIENT_A}/treatment-plans`).send({ title: 'by platform admin' });
-      expect(created.status).toBe(201);
-      expect(created.body.practiceId).toBe(PRACTICE_A); // not the admin's own practice B
-      await q('DELETE FROM treatment_plans WHERE id = $1', [created.body.id]);
+      expect(created.status).toBe(404);
+      expect(await snapshot()).toEqual(before);
     });
   });
 
@@ -632,17 +632,13 @@ run('clinical routes in registration order: tenant isolation against real Postgr
       expect(own.body).toMatchObject({ templateId: templateA, frequency: 'monthly', practiceId: PRACTICE_A });
     });
 
-    it("a platform admin's assessment for another practice's patient is bound to that patient's practice and templates", async () => {
+    it("a platform admin's assessment for another practice's patient is refused, with either template, and nothing is written", async () => {
       const before = await snapshot();
-      // The admin's own practice (B) template is not one practice A may use.
-      const refused = await asPlatform.post('/api/outcome-measures/assessments').send({ patientId: PATIENT_A, templateId: templateB, responses });
-      expect(refused.status).toBe(404);
+      for (const templateId of [templateB, templateShared]) {
+        const refused = await asPlatform.post('/api/outcome-measures/assessments').send({ patientId: PATIENT_A, templateId, responses });
+        expect(refused.status).toBe(404);
+      }
       expect(await snapshot()).toEqual(before);
-
-      const ok = await asPlatform.post('/api/outcome-measures/assessments').send({ patientId: PATIENT_A, templateId: templateShared, responses });
-      expect(ok.status).toBe(201);
-      expect(ok.body.practiceId).toBe(PRACTICE_A);
-      await q('DELETE FROM patient_assessments WHERE id = $1', [ok.body.id]);
     });
   });
 });
