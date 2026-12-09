@@ -570,6 +570,19 @@ router.post('/appeals/:id/submit', isAuthenticated, async (req: any, res) => {
   }
 });
 
+/**
+ * A dollar amount ("216", "216.5", 216.5) as whole cents. Undefined when it
+ * is not a non-negative amount with at most two decimal places.
+ */
+function parseAmountToCents(value: unknown): number | undefined {
+  const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
+  const m = /^(\d{1,8})(?:\.(\d{1,2}))?$/.exec(text);
+  if (!m) return undefined;
+  return Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0'));
+}
+
+const centsToAmount = (cents: number): string => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`;
+
 // Resolve appeal (won/lost/partial)
 router.post('/appeals/:id/resolve', isAuthenticated, async (req: any, res) => {
   try {
@@ -580,27 +593,43 @@ router.post('/appeals/:id/resolve', isAuthenticated, async (req: any, res) => {
       return res.status(400).json({ message: 'Invalid outcome. Must be won, lost, or partial' });
     }
 
+    // The amount the appeal brought in, in cents. Optional for a win (the
+    // unpaid balance is assumed), required for a partial result.
+    const given = recoveredAmount == null || recoveredAmount === '' ? null : parseAmountToCents(recoveredAmount);
+    if (given === undefined) {
+      return res.status(400).json({ message: 'recoveredAmount must be a non-negative dollar amount' });
+    }
+    if (outcome === 'partial' && !given) {
+      return res.status(400).json({ message: 'recoveredAmount is required for a partial outcome' });
+    }
+
     const appeal = await loadChangeableAppealForCaller(req, res, appealId);
     if (!appeal) return;
+
+    // Resolving adds to what the claim has been paid, so it happens once.
+    if (['won', 'lost', 'partial'].includes(appeal.status)) {
+      return res.status(400).json({ message: 'This appeal is already resolved' });
+    }
+
+    // What the payer had already paid stays; the appeal adds to it.
+    const claim = await storage.getClaim(appeal.claimId);
+    const alreadyPaidCents = parseAmountToCents(claim?.paidAmount ?? '0') ?? 0;
+    const totalCents = parseAmountToCents(claim?.totalAmount ?? appeal.appealedAmount ?? '0') ?? 0;
+    const recoveredCents =
+      outcome === 'lost' ? 0 : given ?? Math.max(totalCents - alreadyPaidCents, 0);
+    const recovered = centsToAmount(recoveredCents);
 
     const updatedAppeal = await storage.updateAppealRecord(appealId, {
       status: outcome,
       resolvedDate: new Date(),
-      recoveredAmount: recoveredAmount || (outcome === 'won' ? appeal.appealedAmount : '0'),
+      recoveredAmount: recovered,
       insurerResponse,
     });
 
-    // Update claim status based on outcome
-    if (outcome === 'won') {
+    if (outcome === 'won' || outcome === 'partial') {
       await storage.updateClaim(appeal.claimId, {
         status: 'paid',
-        paidAmount: recoveredAmount || appeal.appealedAmount,
-        paidAt: new Date(),
-      });
-    } else if (outcome === 'partial') {
-      await storage.updateClaim(appeal.claimId, {
-        status: 'paid',
-        paidAmount: recoveredAmount,
+        paidAmount: centsToAmount(alreadyPaidCents + recoveredCents),
         paidAt: new Date(),
       });
     }
@@ -614,8 +643,8 @@ router.post('/appeals/:id/resolve', isAuthenticated, async (req: any, res) => {
       claimId: appeal.claimId,
       practiceId: appeal.practiceId,
       eventType: 'appeal_resolved',
-      summary: `Appeal #${appealId} resolved: ${outcome}${recoveredAmount ? ` — $${recoveredAmount} recovered` : ''}`,
-      metadata: { appealId, outcome, recoveredAmount: recoveredAmount ?? null },
+      summary: `Appeal #${appealId} resolved: ${outcome}${recoveredCents ? ` — $${recovered} recovered` : ''}`,
+      metadata: { appealId, outcome, recoveredAmount: recoveredCents ? recovered : null },
       createdBy: req.user?.claims?.sub,
     });
 
