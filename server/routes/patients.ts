@@ -54,14 +54,9 @@ export const verifyPatientAccess = async (req: any, patientId: number): Promise<
 
     const userPracticeId = req.userPracticeId;
 
-    // Platform (founder) admin may reach any patient. A practice's own admin
-    // is NOT a platform admin and is scoped to their practice below — the
-    // previous `userRole === 'admin'` bypass let any practice admin read any
-    // patient by id (cross-tenant IDOR).
-    if (req.isPlatformAdmin) {
-      return { patient, authorized: true };
-    }
-
+    // Every caller, a platform admin included, reaches only their own
+    // practice's patients. (A role check is not a tenant check: every
+    // practice's own admin has role 'admin'.)
     if (!userPracticeId) {
       logger.warn('User has no practice assigned', { userId: req.user?.claims?.sub });
       return { patient: null, authorized: false, error: 'User not assigned to a practice' };

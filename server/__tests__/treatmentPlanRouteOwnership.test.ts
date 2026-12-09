@@ -192,9 +192,9 @@ describe('treatment-plan routes, in registration order', () => {
     expect(mockStorage.deleteTreatmentGoal).toHaveBeenCalledWith(31);
   });
 
-  it('a platform admin may read another practice\'s plan', async () => {
+  it('a platform admin is refused another practice\'s plan, like any other caller', async () => {
     caller = { practiceId: MINE, isPlatformAdmin: true };
-    expect((await request(app).get('/api/treatment-plans/10')).status).toBe(200);
+    expect((await request(app).get('/api/treatment-plans/10')).status).toBe(404);
   });
 
   it('a new goal takes its plan, patient and practice from the plan, not the body', async () => {

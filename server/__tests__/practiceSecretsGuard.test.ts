@@ -89,11 +89,10 @@ describe('GET /api/practices/:id', () => {
     expect(res.body.taxId).toBe('123456789');
   });
 
-  it('lets a platform admin read another practice (support/ops)', async () => {
+  it('refuses a platform admin another practice, like any other caller', async () => {
     const res = await request(app).get('/api/practices/2').set({ 'x-platform': '1' });
 
-    expect(res.status).toBe(200);
-    // Still no credential, even for the operator.
+    expect(res.status).toBe(404);
     expect(res.body.stediApiKey).toBeUndefined();
   });
 });

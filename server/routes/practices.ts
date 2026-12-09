@@ -38,7 +38,7 @@ router.get('/:id/patients-missing-plan-documents', isAuthenticated, async (req: 
       return res.status(400).json({ message: 'Invalid practice ID' });
     }
     // Fail closed: a missing practice context is a deny for non-admins.
-    if (!req.isPlatformAdmin && (!req.userPracticeId || req.userPracticeId !== practiceId)) {
+    if (!req.userPracticeId || req.userPracticeId !== practiceId) {
       return res.status(403).json({ message: 'Cannot view another practice' });
     }
     if (!['admin', 'billing', 'therapist'].includes(req.userRole || '')) {
@@ -105,7 +105,7 @@ router.get('/:id', isAuthenticated, async (req: any, res) => {
     // stediApiKey — so a user at one practice could read another practice's
     // EIN and its live clearinghouse credential, and file claims as them.
     const callerPracticeId = req.authorizedPracticeId ?? req.userPracticeId ?? null;
-    if (!req.isPlatformAdmin && practiceId !== callerPracticeId) {
+    if (practiceId !== callerPracticeId) {
       return res.status(404).json({ message: "Practice not found" });
     }
 

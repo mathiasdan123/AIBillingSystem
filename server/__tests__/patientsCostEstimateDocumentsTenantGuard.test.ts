@@ -76,12 +76,12 @@ describe('patients tenant guard — cost-estimate and documents (F1/F2)', () => 
       expect(getQuickEstimate).toHaveBeenCalledWith(2, 'Cigna', 45, 300);
     });
 
-    it('lets a platform admin reach a patient in another practice', async () => {
+    it('refuses a platform admin a patient in another practice, like any other caller', async () => {
       authCtx.role = 'admin';
       authCtx.platformAdmin = true;
       mockStorage.getPatient.mockResolvedValue({ id: 99, practiceId: 1, firstName: 'Other', lastName: 'Practice', insuranceProvider: 'Aetna' });
       const res = await request(buildApp()).get('/api/patients/99/cost-estimate');
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
     });
   });
 

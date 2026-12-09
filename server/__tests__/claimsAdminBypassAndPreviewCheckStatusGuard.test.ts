@@ -91,11 +91,11 @@ describe('admin-bypass fix — a practice admin (not platform admin) is still te
     expect(mockStorage.getClaimLineItems).not.toHaveBeenCalled();
   });
 
-  it('a platform admin can still reach another practice\'s claim', async () => {
+  it('a platform admin is refused another practice\'s claim, like any other caller', async () => {
     authCtx.platformAdmin = true;
     mockStorage.getClaim.mockResolvedValue({ id: 99, practiceId: 1, status: 'draft' });
     const res = await request(buildApp()).get('/api/claims/99/line-items');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
   });
 
   it('an admin can still reach their own practice\'s claim', async () => {

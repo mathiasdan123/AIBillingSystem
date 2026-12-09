@@ -256,10 +256,13 @@ run('clinical routes: tenant isolation against real Postgres', () => {
       await q('DELETE FROM treatment_plans WHERE id = $1', [ok.body.id]);
     });
 
-    it('a platform admin can read and edit plan A while acting as practice B', async () => {
+    it('a platform admin acting as practice B can neither read nor edit plan A', async () => {
       asPlatformAdmin(PRACTICE_B);
-      expect((await request(app).get(`/api/treatment-plans/${planA}`)).status).toBe(200);
-      expect((await request(app).patch(`/api/treatment-plans/${planA}`).send({ title: 'Updated A' })).status).toBe(200);
+      const before = (await q('SELECT title FROM treatment_plans WHERE id = $1', [planA]))[0];
+      expect((await request(app).get(`/api/treatment-plans/${planA}`)).status).toBe(404);
+      expect((await request(app).patch(`/api/treatment-plans/${planA}`).send({ title: 'Platform edit' })).status).toBe(404);
+      const row = (await q('SELECT title FROM treatment_plans WHERE id = $1', [planA]))[0];
+      expect(row.title).toBe(before.title);
     });
   });
 

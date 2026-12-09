@@ -329,11 +329,11 @@ run('admin review routes: practice scope against real Postgres', () => {
   });
 
   describe('platform admin', () => {
-    it("may review another practice's request, as on the other record routes", async () => {
+    it("cannot review another practice's request, like any other caller, and nothing changes", async () => {
+      const before = await requestRow(reqA3);
       const res = await review(asPlatform, reqA3);
-      expect(res.status).toBe(200);
-      expect(res.body.id).toBe(reqA3);
-      expect(await requestRow(reqA3)).toMatchObject({ practice_id: PRACTICE_A, status: 'approved' });
+      expect(res.status).toBe(404);
+      expect(await requestRow(reqA3)).toEqual(before);
     });
   });
 

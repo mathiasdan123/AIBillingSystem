@@ -310,17 +310,15 @@ router.use('/:id', isAuthenticated, async (req: any, res: Response, next: NextFu
   try {
     const appt = await storage.getAppointment(id);
     if (!appt) return res.status(404).json({ message: 'Appointment not found' });
-    // Tenant check for everyone except the platform admin. Every practice's
-    // own admin has role 'admin', so a role check here is not a tenant check
-    // (same rule as the patients and claims guards).
-    if (!req.isPlatformAdmin) {
-      const userPracticeId = req.userPracticeId ?? req.user?.practiceId;
-      if (!userPracticeId || appt.practiceId !== userPracticeId) {
-        logger.warn('Unauthorized appointment access attempt', {
-          userId: req.user?.claims?.sub, userPracticeId, apptPracticeId: appt.practiceId, id,
-        });
-        return res.status(404).json({ message: 'Appointment not found' });
-      }
+    // Tenant check for every caller. Every practice's own admin has role
+    // 'admin', so a role check here is not a tenant check (same rule as the
+    // patients and claims guards).
+    const userPracticeId = req.userPracticeId ?? req.user?.practiceId;
+    if (!userPracticeId || appt.practiceId !== userPracticeId) {
+      logger.warn('Unauthorized appointment access attempt', {
+        userId: req.user?.claims?.sub, userPracticeId, apptPracticeId: appt.practiceId, id,
+      });
+      return res.status(404).json({ message: 'Appointment not found' });
     }
     req.appointment = appt;
     next();
@@ -454,7 +452,7 @@ router.post('/:id/self-pay-invoice', isAuthenticated, async (req: any, res) => {
     if (!appt) return res.status(404).json({ error: 'Appointment not found' });
     const userPracticeId = req.userPracticeId ?? req.user?.practiceId;
     // Fail closed: a missing practice context is a deny for non-admins.
-    if (!req.isPlatformAdmin && (!userPracticeId || appt.practiceId !== userPracticeId)) {
+    if (!userPracticeId || appt.practiceId !== userPracticeId) {
       return res.status(403).json({ error: 'Appointment is not in your practice' });
     }
     const patient = appt.patientId ? await storage.getPatient(appt.patientId) : null;
@@ -1201,15 +1199,13 @@ router.use('/series/:seriesId', isAuthenticated, async (req: any, res: Response,
     if (series.length === 0) {
       return res.status(404).json({ message: 'Series not found' });
     }
-    // Tenant check for everyone except the platform admin (see the /:id guard).
-    if (!req.isPlatformAdmin) {
-      const userPracticeId = req.userPracticeId ?? req.user?.practiceId;
-      if (!userPracticeId || series.some((a: any) => a.practiceId !== userPracticeId)) {
-        logger.warn('Unauthorized appointment-series access attempt', {
-          userId: req.user?.claims?.sub, userPracticeId, seriesId,
-        });
-        return res.status(404).json({ message: 'Series not found' });
-      }
+    // Tenant check for every caller (see the /:id guard).
+    const userPracticeId = req.userPracticeId ?? req.user?.practiceId;
+    if (!userPracticeId || series.some((a: any) => a.practiceId !== userPracticeId)) {
+      logger.warn('Unauthorized appointment-series access attempt', {
+        userId: req.user?.claims?.sub, userPracticeId, seriesId,
+      });
+      return res.status(404).json({ message: 'Series not found' });
     }
     req.series = series;
     next();

@@ -287,12 +287,12 @@ describe('incident record routes: practice scope', () => {
   });
 
   describe('platform admin', () => {
-    it("reaches another practice's incident on the record routes", async () => {
+    it("is refused another practice's incident on the record routes, like any other caller", async () => {
       asPlatform();
-      expect((await request(app).get(`/api/breach-management/incidents/${INCIDENT_A}`)).body.id).toBe(INCIDENT_A);
-      expect((await request(app).get(`/api/admin/breach-incidents/${INCIDENT_A}`)).body.id).toBe(INCIDENT_A);
-      expect((await request(app).patch(`/api/admin/breach-incidents/${INCIDENT_A}`).send({ status: 'investigating' })).status).toBe(200);
-      expect((await request(app).put(`/api/compliance/breach-incidents/${INCIDENT_A}`).send({ status: 'investigating' })).status).toBe(200);
+      expect((await request(app).get(`/api/breach-management/incidents/${INCIDENT_A}`)).status).toBe(404);
+      expect((await request(app).get(`/api/admin/breach-incidents/${INCIDENT_A}`)).status).toBe(404);
+      expect((await request(app).patch(`/api/admin/breach-incidents/${INCIDENT_A}`).send({ status: 'investigating' })).status).toBe(404);
+      expect((await request(app).put(`/api/compliance/breach-incidents/${INCIDENT_A}`).send({ status: 'investigating' })).status).toBe(404);
     });
 
     it('lists and creates in their own practice, whatever practice the request names', async () => {

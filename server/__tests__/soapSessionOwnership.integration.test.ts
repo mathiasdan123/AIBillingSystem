@@ -459,14 +459,11 @@ run('SOAP save routes in registration order: practice ownership against real Pos
       });
     });
 
-    it('existing platform-admin rule: a platform admin may document a session of another practice, filed under that practice', async () => {
+    it('a platform admin cannot document a session of another practice, like any other caller, and nothing is written', async () => {
       const theirs = await newSession(PRACTICE_A, PATIENT_A, userA);
       const res = await asPlatform.post('/api/soap-notes').send({ ...NOTE, sessionId: theirs });
-      expect(res.status).toBe(200);
-      expect(consentSpy.mock.calls).toEqual([[PATIENT_A]]);
-      expect(await q('SELECT practice_id, patient_id FROM claims WHERE session_id = $1', [theirs])).toEqual([
-        { practice_id: PRACTICE_A, patient_id: PATIENT_A },
-      ]);
+      expect(res.status).toBe(404);
+      expect(await q('SELECT practice_id FROM claims WHERE session_id = $1', [theirs])).toEqual([]);
     });
   });
 

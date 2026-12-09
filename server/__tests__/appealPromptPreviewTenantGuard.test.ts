@@ -91,10 +91,10 @@ describe('GET /api/ai/appeal-prompt-preview/:claimId tenant guard', () => {
     expect(res.body.systemPrompt).toBe('SYSTEM');
   });
 
-  it('a platform admin can preview another practice\'s claim', async () => {
+  it('a platform admin is refused another practice\'s claim, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get('/api/ai/appeal-prompt-preview/47');
-    expect(res.status).toBe(200);
-    expect(res.body.systemPrompt).toBe('SYSTEM');
+    expect(res.status).toBe(404);
+    expect(res.body.systemPrompt).toBeUndefined();
   });
 });

@@ -403,16 +403,12 @@ run('incident record routes: practice scope against real Postgres', () => {
   });
 
   describe('platform admin', () => {
-    it("reaches another practice's incident on the record routes, as on the other record routes", async () => {
-      const bm = await asPlatform.get(`/api/breach-management/incidents/${incA2}`);
-      expect(bm.status).toBe(200);
-      expect(bm.body.id).toBe(incA2);
-      const ad = await asPlatform.get(`/api/admin/breach-incidents/${incA2}`);
-      expect(ad.status).toBe(200);
-      expect(ad.body.id).toBe(incA2);
-      const put = await asPlatform.put(`/api/compliance/breach-incidents/${incA2}`).send({ status: 'resolved' });
-      expect(put.status).toBe(200);
-      expect((await incidentRow(incA2))).toMatchObject({ status: 'resolved', practice_id: PRACTICE_A });
+    it("is refused another practice's incident on the record routes, like any other caller, and nothing changes", async () => {
+      const before = await incidentRow(incA2);
+      expect((await asPlatform.get(`/api/breach-management/incidents/${incA2}`)).status).toBe(404);
+      expect((await asPlatform.get(`/api/admin/breach-incidents/${incA2}`)).status).toBe(404);
+      expect((await asPlatform.put(`/api/compliance/breach-incidents/${incA2}`).send({ status: 'resolved' })).status).toBe(404);
+      expect(await incidentRow(incA2)).toEqual(before);
     });
 
     it('lists and creates in their own practice, whatever practice the request names', async () => {

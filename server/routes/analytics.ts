@@ -998,9 +998,9 @@ router.get('/recovery-ledger', isAuthenticated, async (req: any, res) => {
         message: 'No practice specified. Pass ?practiceId or use an account assigned to a practice.',
       });
     }
-    // Practice check for every caller except the platform admin. A caller
-    // with no practice assignment may not pick one by query parameter.
-    if (!req.isPlatformAdmin && practiceId !== req.userPracticeId) {
+    // Practice check for every caller. A caller with no practice assignment,
+    // or one naming another practice, is refused.
+    if (practiceId !== req.userPracticeId) {
       return res.status(403).json({ message: 'Access denied for the requested practice.' });
     }
 
@@ -1043,8 +1043,8 @@ router.get('/biller-cockpit', isAuthenticated, async (req: any, res) => {
         message: 'No practice specified. Pass ?practiceId or use an account assigned to a practice.',
       });
     }
-    // Practice check for every caller except the platform admin.
-    if (!req.isPlatformAdmin && practiceId !== req.userPracticeId) {
+    // Practice check for every caller.
+    if (practiceId !== req.userPracticeId) {
       return res.status(403).json({ message: 'Access denied for the requested practice.' });
     }
 

@@ -416,10 +416,11 @@ run('staff messaging routes: practice ownership against real Postgres', () => {
   });
 
   describe('platform admin', () => {
-    it("can open another practice's conversation, as on the other record routes", async () => {
-      const res = await asPlatform.get(`/api/messages/conversations/${convAArchive}`);
-      expect(res.status).toBe(200);
-      expect(res.body.conversation.id).toBe(convAArchive);
+    it("cannot open another practice's conversation, like any other caller", async () => {
+      await expectNoChange(async () => {
+        const res = await asPlatform.get(`/api/messages/conversations/${convAArchive}`);
+        expect(res.status).toBe(404);
+      });
     });
 
     it('cannot start a conversation in a practice the request names: the patient there reads as not found', async () => {
