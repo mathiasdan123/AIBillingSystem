@@ -128,6 +128,78 @@ describe('POST /api/appeals/:id/submit and /resolve', () => {
   });
 });
 
+describe('POST /api/appeals/:id/resolve — what the claim is recorded as paid', () => {
+  const resolve = (body: any) => request(makeApp()).post('/api/appeals/5/resolve').send(body);
+  const withClaim = (claim: any, appeal: any = {}) => {
+    storageStub.getAppealById.mockResolvedValue(ownAppeal({ status: 'submitted', ...appeal }));
+    storageStub.getClaim.mockResolvedValue({ id: 42, practiceId: 7, status: 'appeal', totalAmount: '600.00', paidAmount: null, ...claim });
+  };
+  const claimUpdate = () => storageStub.updateClaim.mock.calls[0]?.[1];
+  const appealUpdate = () => storageStub.updateAppealRecord.mock.calls[0]?.[1];
+
+  it('a partial result adds to what was already paid instead of replacing it', async () => {
+    withClaim({ paidAmount: '400.00' });
+    expect((await resolve({ outcome: 'partial', recoveredAmount: '100.00' })).status).toBe(200);
+    expect(claimUpdate()).toMatchObject({ status: 'paid', paidAmount: '500.00' });
+    expect(appealUpdate()).toMatchObject({ status: 'partial', recoveredAmount: '100.00' });
+  });
+
+  it('a win with an amount adds that amount', async () => {
+    withClaim({ paidAmount: '400.00' });
+    await resolve({ outcome: 'won', recoveredAmount: 150.5 });
+    expect(claimUpdate()).toMatchObject({ paidAmount: '550.50' });
+    expect(appealUpdate()).toMatchObject({ recoveredAmount: '150.50' });
+  });
+
+  it('a win with no amount recovers the unpaid balance, not the whole charge again', async () => {
+    withClaim({ paidAmount: '400.00' });
+    await resolve({ outcome: 'won' });
+    expect(claimUpdate()).toMatchObject({ paidAmount: '600.00' });
+    expect(appealUpdate()).toMatchObject({ recoveredAmount: '200.00' });
+  });
+
+  it('a win on a claim never paid records the full charge', async () => {
+    withClaim({ paidAmount: null });
+    await resolve({ outcome: 'won' });
+    expect(claimUpdate()).toMatchObject({ paidAmount: '600.00' });
+    expect(appealUpdate()).toMatchObject({ recoveredAmount: '600.00' });
+  });
+
+  it('a loss leaves the claim alone and recovers nothing, whatever amount is sent', async () => {
+    withClaim({ paidAmount: '400.00' });
+    expect((await resolve({ outcome: 'lost', recoveredAmount: '50.00' })).status).toBe(200);
+    expect(storageStub.updateClaim).not.toHaveBeenCalled();
+    expect(appealUpdate()).toMatchObject({ status: 'lost', recoveredAmount: '0.00' });
+  });
+
+  it('a partial result needs an amount above zero', async () => {
+    withClaim({ paidAmount: '400.00' });
+    for (const body of [{ outcome: 'partial' }, { outcome: 'partial', recoveredAmount: '' }, { outcome: 'partial', recoveredAmount: '0' }]) {
+      expect((await resolve(body)).status).toBe(400);
+    }
+    expect(storageStub.updateClaim).not.toHaveBeenCalled();
+    expect(storageStub.updateAppealRecord).not.toHaveBeenCalled();
+  });
+
+  it('refuses an amount that is not a plain non-negative dollar figure', async () => {
+    withClaim({});
+    for (const recoveredAmount of ['-5', 'abc', '1e3', '10.999', '$20', {}, true]) {
+      expect((await resolve({ outcome: 'won', recoveredAmount })).status, String(recoveredAmount)).toBe(400);
+    }
+    expect(storageStub.updateClaim).not.toHaveBeenCalled();
+    expect(storageStub.updateAppealRecord).not.toHaveBeenCalled();
+  });
+
+  it('an appeal already resolved cannot be resolved again', async () => {
+    for (const status of ['won', 'lost', 'partial']) {
+      withClaim({ paidAmount: '500.00' }, { status });
+      expect((await resolve({ outcome: 'partial', recoveredAmount: '100.00' })).status, status).toBe(400);
+    }
+    expect(storageStub.updateClaim).not.toHaveBeenCalled();
+    expect(storageStub.updateAppealRecord).not.toHaveBeenCalled();
+  });
+});
+
 describe('GET /api/appeals?claimId=', () => {
   it('passes the claim filter to storage, scoped to the caller practice', async () => {
     const res = await request(makeApp()).get('/api/appeals?claimId=42');
