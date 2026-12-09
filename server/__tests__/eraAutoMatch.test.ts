@@ -712,3 +712,35 @@ describe('autoMatchRemittance — denials and reason codes (demo billing test 20
     expect(H.state.remitUpdates.at(-1).status).toBe('pending');
   });
 });
+
+describe('autoMatchRemittance — a takeback (CLP02 22) is never posted automatically', () => {
+  it('matches the line but records no payment, leaves it needing review, and the remittance stays pending', async () => {
+    H.state.claims = [claim()];
+    H.state.remittance.lineItems = [
+      line({ claimReference: 'CLM-1001', claimStatusCode: '22', paidAmount: '-160.00', adjustmentAmount: '0.00', patientResponsibility: '0.00' }),
+    ];
+
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(result!.matched).toBe(1);
+    expect(result!.posted).toBe(0);
+    expect(H.postPayment).not.toHaveBeenCalled();
+    expect(H.state.remittance.lineItems[0].autoPostedAt).toBeNull();
+    expect(result!.linesNeedingReview).toEqual([{ claimId: 7, lineItemId: 1 }]);
+    expect(H.state.remitUpdates.at(-1).status).toBe('pending');
+  });
+
+  it('a normal line in the same remittance is still posted', async () => {
+    H.state.claims = [claim(), claim({ claimId: 8, claimNumber: 'CLM-1002' })];
+    H.state.remittance.lineItems = [
+      line({ id: 1, claimReference: 'CLM-1001', claimStatusCode: '22', paidAmount: '-160.00' }),
+      line({ id: 2, claimReference: 'CLM-1002', claimStatusCode: '1' }),
+    ];
+
+    const result = await autoMatchRemittance(1, 500, 'user-1');
+
+    expect(result!.posted).toBe(1);
+    expect(H.postPayment).toHaveBeenCalledTimes(1);
+    expect(H.postPayment.mock.calls[0][1].claimId).toBe(8);
+  });
+});

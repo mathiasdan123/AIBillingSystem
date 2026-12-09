@@ -18,6 +18,8 @@ export { default as soapNotesRouter } from './soap-notes';
 export { default as soapDraftsRouter } from './soap-drafts';
 export { default as patientsRouter } from './patients';
 export { default as claimsRouter } from './claims';
+export { default as claimTriageRouter } from './claim-triage';
+export { default as claimContractualBillRouter } from './claim-contractual-bill';
 export { default as appointmentsRouter } from './appointments';
 
 export { default as payerContractsRouter } from './payerContracts';

@@ -64,6 +64,12 @@ interface RemittanceLineItem {
   needsReview?: boolean;
   /** Server-computed: denied, posting confirmed, denial step not completed — safe to retry. */
   denialPending?: boolean;
+  /** Server-computed for a takeback (CLP02 22): nothing is posted; the claim's existing payments are listed for comparison. */
+  reversal?: {
+    text: string;
+    reversalAmount: string | null;
+    originalPayments: Array<{ id: number; paymentDate: string; paymentAmount: string; checkNumber: string | null; payerName: string; reversed: boolean }> | null;
+  } | null;
 }
 
 const NEEDS_REVIEW_TEXT = "Could not confirm this line's posting. Reconcile existing payments before adding or re-matching anything.";
@@ -770,7 +776,31 @@ export default function Remittance() {
                         <td className="p-2 text-right font-medium text-green-600">{formatCurrency(item.paidAmount)}</td>
                         <td className="p-2 text-right text-red-600">{formatCurrency(item.adjustmentAmount)}</td>
                         <td className="p-2">
-                          {item.status === 'unmatched' && item.matchReviewReason ? (
+                          {item.reversal ? (
+                            <div data-testid={`takeback-review-${item.id}`}>
+                              <Badge className="bg-red-100 text-red-800 hover:bg-red-100">
+                                <AlertCircle className="w-3 h-3 mr-1" /> Takeback: manual review
+                              </Badge>
+                              <div className="text-xs text-red-700 mt-1 max-w-[220px]">{item.reversal.text}</div>
+                              <div className="text-xs mt-1 max-w-[220px]" data-testid={`takeback-amount-${item.id}`}>
+                                Taken back: {formatCurrency(item.reversal.reversalAmount)}
+                              </div>
+                              {item.reversal.originalPayments == null ? (
+                                <div className="text-xs text-slate-500 mt-1">Match this line to a claim to see the original payment.</div>
+                              ) : item.reversal.originalPayments.length === 0 ? (
+                                <div className="text-xs text-slate-500 mt-1">No payment is posted on this claim.</div>
+                              ) : (
+                                <ul className="text-xs mt-1 max-w-[220px] space-y-0.5" data-testid={`takeback-original-${item.id}`}>
+                                  {item.reversal.originalPayments.map((p) => (
+                                    <li key={p.id}>
+                                      Original: {formatCurrency(p.paymentAmount)} on {formatDate(p.paymentDate)}
+                                      {p.checkNumber ? `, check ${p.checkNumber}` : ''}{p.reversed ? ' (already reversed)' : ''}
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          ) : item.status === 'unmatched' && item.matchReviewReason ? (
                             <div>
                               <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
                                 <AlertCircle className="w-3 h-3 mr-1" /> Needs review

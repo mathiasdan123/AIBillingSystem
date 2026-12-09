@@ -26,7 +26,9 @@ import {
   isDeniedRemittanceLine,
   isLineNeedingReview,
   isPostingConfirmed,
+  isReversalRemittanceLine,
   NEEDS_REVIEW_TEXT,
+  REVERSAL_REVIEW_TEXT,
   postingReasonFields,
   type ApplyDenialResult,
 } from '../services/eraDenialService';
@@ -41,6 +43,7 @@ import {
   cptCodes,
   patients,
   feeSchedules,
+  paymentPostings,
 } from '@shared/schema';
 import { eq, and, desc, count, sql, ilike, or, lte, gte, inArray } from 'drizzle-orm';
 import { storage } from '../storage';
@@ -265,6 +268,30 @@ router.get('/', isAuthenticated, async (req: any, res: Response) => {
   }
 });
 
+/**
+ * The payments already posted on a claim, for a person to compare with a
+ * takeback line. Reversed postings are listed too and marked, so the history
+ * is complete. The practice is always part of the query.
+ */
+async function originalPaymentsForClaim(practiceId: number, claimId: number) {
+  const rows = (await db
+    .select()
+    .from(paymentPostings)
+    .where(and(eq(paymentPostings.practiceId, practiceId), eq(paymentPostings.claimId, claimId)))
+    .orderBy(desc(paymentPostings.paymentDate))) as any[];
+  return rows.map((p) => ({
+    id: p.id,
+    paymentDate: p.paymentDate,
+    paymentAmount: p.paymentAmount,
+    adjustmentAmount: p.adjustmentAmount,
+    patientResponsibility: p.patientResponsibility,
+    checkNumber: p.checkNumber ?? null,
+    payerName: p.payerName,
+    source: p.source ?? null,
+    reversed: p.reversed === true,
+  }));
+}
+
 // ==================== GET /:id ====================
 // Get remittance detail with line items
 router.get('/:id', isAuthenticated, async (req: any, res: Response) => {
@@ -294,12 +321,23 @@ router.get('/:id', isAuthenticated, async (req: any, res: Response) => {
       // whether it needs manual review (never inferred from amounts or other
       // postings), so the page can show "Denial pending" apart from "Needs
       // manual review".
-      result.lineItems = (result.lineItems.map(decryptRemittanceLineItem) as any[]).map((li: any) => ({
-        ...li,
-        postingConfirmed: li.status === 'matched' ? isPostingConfirmed(li) : null,
-        needsReview: isLineNeedingReview(li),
-        denialPending: isDenialPending(li),
-      })) as any;
+      // A takeback (CLP02 22) carries the claim's existing payments beside it,
+      // so the reviewer sees what is being taken back.
+      result.lineItems = (await Promise.all(
+        (result.lineItems.map(decryptRemittanceLineItem) as any[]).map(async (li: any) => ({
+          ...li,
+          postingConfirmed: li.status === 'matched' ? isPostingConfirmed(li) : null,
+          needsReview: isLineNeedingReview(li),
+          denialPending: isDenialPending(li),
+          reversal: isReversalRemittanceLine(li)
+            ? {
+                text: REVERSAL_REVIEW_TEXT,
+                reversalAmount: li.paidAmount ?? null,
+                originalPayments: li.claimId != null ? await originalPaymentsForClaim(practiceId, li.claimId) : null,
+              }
+            : null,
+        })),
+      )) as any;
     }
     res.json(result);
   } catch (error) {
@@ -394,6 +432,9 @@ function describeDenialOutcome(
     appealReused: denial.pipeline.appealReused,
     appealId: denial.pipeline.appealId ?? null,
     followUpCreated: denial.pipeline.followUpCreated,
+    triageVerdict: denial.pipeline.triage?.verdict ?? null,
+    triageLabel: denial.pipeline.triage?.label ?? null,
+    triageNextStep: denial.pipeline.triage?.nextStep ?? null,
     error: denial.pipeline.error ?? null,
     persistenceError: denial.persistenceError ?? null,
   };
@@ -431,14 +472,18 @@ function describeDenialOutcome(
     ? `an appeal was drafted${denial.pipeline.appealId ? ` (#${denial.pipeline.appealId})` : ''}`
     : denial.pipeline.appealReused
       ? `the existing appeal${denial.pipeline.appealId ? ` #${denial.pipeline.appealId}` : ''} was kept`
-      : 'no appeal was drafted';
+      : denial.pipeline.triage && !denial.pipeline.triage.draftAppeal
+        ? `no appeal was drafted because triage reads it as "${denial.pipeline.triage.label}"`
+        : 'no appeal was drafted';
   const followUpText = !denial.pipeline.ran
     ? 'the follow-up step was not run'
     : denial.pipeline.followUpCreated
       ? 'a denial follow-up was added to the work queue'
       : 'no new follow-up was created (one may already exist)';
   return {
-    message: `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); it ${statusText}, ${appealText}, and ${followUpText}.`,
+    message:
+      `${lead} The payer denied claim ${claimLabel} (${denial.denialReason}); it ${statusText}, ${appealText}, and ${followUpText}.` +
+      (denial.pipeline.triage && denial.pipeline.triage.verdict !== 'appeal_candidate' ? ` Suggested next step: ${denial.pipeline.triage.nextStep}` : ''),
     partial: false,
     denialBlock,
   };
@@ -652,6 +697,29 @@ router.post('/:id/line-items/:lineItemId/match', isAuthenticated, async (req: an
         code: 'line_already_matched',
         matchedClaimId: lineItem.claimId,
         postingConfirmed: confirmed,
+      });
+    }
+
+    // A takeback (CLP02 22) is linked to the claim so it can be compared with
+    // the original payment, but nothing is posted. The line stays "needs
+    // manual review" (no posting marker) and the remittance stays pending.
+    if (isReversalRemittanceLine(lineItem as any)) {
+      await db
+        .update(remittanceLineItems)
+        .set({ claimId: targetClaimId, status: 'matched', matchType: 'manual', matchedAt: new Date(), matchReviewReason: null })
+        .where(eq(remittanceLineItems.id, lineItemId));
+      return res.json({
+        message: `Line matched to claim ${claim.claimNumber || claim.id}. ${REVERSAL_REVIEW_TEXT}`,
+        lineItemId,
+        claimId: targetClaimId,
+        postingConfirmed: false,
+        needsReview: true,
+        partial: false,
+        reversal: true,
+        denied: false,
+        claimStatus: null,
+        denialReason: null,
+        denial: null,
       });
     }
 

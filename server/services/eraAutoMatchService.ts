@@ -49,6 +49,7 @@ import {
   applyRemittanceDenialToLine,
   DENIAL_PENDING_MARKER,
   isDeniedRemittanceLine,
+  isReversalRemittanceLine,
   isDenialPending,
   isLineNeedingReview,
   isPostingConfirmed,
@@ -519,7 +520,10 @@ export async function autoMatchRemittance(
       li.claimId != null &&
       li.matchType != null &&
       li.matchType !== 'manual' &&
-      li.autoPostedAt == null,
+      li.autoPostedAt == null &&
+      // A takeback (CLP02 22) is never posted automatically. It stays matched
+      // with no posting marker, so it shows as needing manual review.
+      !isReversalRemittanceLine(li),
   );
 
   const linkedIds = new Set(

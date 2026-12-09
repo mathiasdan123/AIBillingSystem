@@ -118,6 +118,19 @@ export function isDeniedRemittanceLine(line: RemittanceLineLike): boolean {
   return String(line.claimStatusCode ?? '').trim() === CLAIM_STATUS_DENIED;
 }
 
+/**
+ * A line is a reversal (takeback) when the payer said so in CLP02 22: money
+ * the payer is taking back from an earlier payment. It is never posted by the
+ * auto path or the manual match: a person compares it with the original
+ * payment first.
+ */
+export function isReversalRemittanceLine(line: RemittanceLineLike): boolean {
+  return String(line.claimStatusCode ?? '').trim() === '22';
+}
+
+export const REVERSAL_REVIEW_TEXT =
+  'The payer reversed an earlier payment (takeback). Nothing was posted. Compare it with the original payment, then reverse or adjust the posting by hand.';
+
 /** The denial reason as the claim and the appeal generator see it. */
 export function denialReasonForLine(line: RemittanceLineLike): string {
   const entries = adjustmentReasonCodeEntries(line);
@@ -141,6 +154,8 @@ export interface DenialPipelineState {
   appealReused: boolean;
   appealId?: number;
   followUpCreated: boolean;
+  /** The triage verdict the pipeline followed. When draftAppeal is false, no appeal draft is the intended outcome. */
+  triage?: { verdict: string; label: string; nextStep: string; draftAppeal: boolean };
   error?: string;
 }
 
@@ -170,21 +185,23 @@ export interface ApplyDenialResult {
 const NO_PIPELINE: DenialPipelineState = { ran: false, appealCreated: false, appealReused: false, followUpCreated: false };
 
 /**
- * Run the appeal draft + denial_appeal follow-up for a denied claim and say
+ * Run triage, the appeal draft (appeal candidates only) and the follow-up for a denied claim and say
  * truthfully what happened. processDeniedClaim is idempotent (it keeps an
  * existing appeal and dedups the follow-up), so this is safe to rerun until
  * it succeeds. A draft that silently produced no appeal (the generator
  * returned nothing) is reported as an error so the step is retried.
  */
-async function runDenialPipeline(claimId: number): Promise<DenialPipelineState> {
+async function runDenialPipeline(claimId: number, adjustmentReasonCodes: string[]): Promise<DenialPipelineState> {
   try {
-    const r = await processDeniedClaim(claimId);
+    const r = await processDeniedClaim(claimId, { adjustmentReasonCodes, source: 'era' });
     if (r.skippedReason === 'claim_status_appeal') {
       // The claim is already under appeal; the pipeline did not run and no
       // appeal was looked up, so nothing is claimed about one.
       return { ...NO_PIPELINE };
     }
-    if (r.skippedReason && r.skippedReason !== 'appeal_exists') {
+    // A triage verdict that calls for no appeal draft is a finished run, not a skipped one.
+    const noDraftByTriage = r.triage != null && !r.triage.draftAppeal;
+    if (r.skippedReason && r.skippedReason !== 'appeal_exists' && !noDraftByTriage) {
       return { ...NO_PIPELINE, error: `Denial pipeline skipped: ${r.skippedReason}` };
     }
     const state: DenialPipelineState = {
@@ -193,9 +210,10 @@ async function runDenialPipeline(claimId: number): Promise<DenialPipelineState> 
       appealReused: r.skippedReason === 'appeal_exists',
       appealId: r.appealId,
       followUpCreated: r.followUpCreated,
+      triage: r.triage,
       error: r.error,
     };
-    if (!state.error && !state.appealCreated && !state.appealReused) {
+    if (!state.error && !state.appealCreated && !state.appealReused && !noDraftByTriage) {
       state.error = 'Appeal draft was not created (the generator returned nothing)';
     }
     return state;
@@ -320,7 +338,7 @@ export async function applyRemittanceDenial(
   // Appeal draft + denial_appeal follow-up, same as the Deny button and the
   // 277 poller. Runs even when the claim was already denied, so a pipeline
   // failure after the status change is retried next time.
-  result.pipeline = await runDenialPipeline(claimId);
+  result.pipeline = await runDenialPipeline(claimId, codes);
   result.applied = !result.pipeline.error;
   return result;
 }
