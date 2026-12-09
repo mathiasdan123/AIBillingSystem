@@ -68,12 +68,12 @@ describe('appointments.ts — self-pay-invoice tenant guard', () => {
     expect(mockStorage.getPatient).not.toHaveBeenCalled();
   });
 
-  it('allows a platform admin to reach another practice\'s appointment', async () => {
+  it('refuses a platform admin another practice\'s appointment, like any other caller', async () => {
     authCtx.platformAdmin = true;
     mockStorage.getAppointment.mockResolvedValue({ id: 99, practiceId: 1, patientId: 5 });
-    mockStorage.getPatient.mockResolvedValue(null); // short-circuits with 400 before Stripe - fine, proves the tenant gate passed
+    mockStorage.getPatient.mockResolvedValue(null);
     const res = await request(buildApp()).post('/api/appointments/99/self-pay-invoice');
-    expect(res.status).not.toBe(403);
+    expect(res.status).toBe(404);
   });
 });
 
@@ -95,9 +95,9 @@ describe('practices.ts — patients-missing-plan-documents tenant guard', () => 
     expect(res.status).toBe(200);
   });
 
-  it('allows a platform admin to view another practice\'s report', async () => {
+  it('refuses a platform admin another practice\'s report, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get('/api/practices/1/patients-missing-plan-documents');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
   });
 });

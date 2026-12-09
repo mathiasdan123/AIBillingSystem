@@ -4,8 +4,8 @@
  * routes/compliance.ts).
  *
  * One rule, applied the same way in all three files: an incident reached by
- * id is acted on only when it belongs to the caller's practice, with the
- * platform admin exempt (isOwnedByCaller). A record of another practice is
+ * id is acted on only when it belongs to the caller's practice, for every
+ * caller (isOwnedByCaller). A record of another practice is
  * answered exactly like one that does not exist, and nothing else about it
  * is loaded, changed or audited. Creating and listing act in the caller's
  * own practice (utils/practiceScope), never one the request names.

@@ -73,10 +73,10 @@ describe('verifyPatientAccess — IDOR', () => {
     expect(r.patient).toBeNull();
   });
 
-  it('allows a platform admin to reach any patient', async () => {
+  it('refuses a platform admin a patient of another practice, like any other caller', async () => {
     mockStorage.getPatient.mockResolvedValue({ id: 10, practiceId: 1, firstName: 'Real' });
     const r = await verifyPatientAccess(req({ role: 'admin', practice: 2, platform: true }), 10);
-    expect(r.authorized).toBe(true);
+    expect(r.authorized).toBe(false);
   });
 
   it('allows an admin to reach a patient in their own practice', async () => {

@@ -202,11 +202,10 @@ describe('admin review routes: practice scope', () => {
       expect(new Date(data.responseDeadline).getTime()).toBe(DEADLINE.getTime() + 30 * 24 * 60 * 60 * 1000);
     });
 
-    it("a platform admin may review another practice's request", async () => {
+    it("a platform admin is refused another practice's request, like any other caller", async () => {
       asPlatform();
       const res = await review(app, REQUEST_A);
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ id: REQUEST_A, status: 'approved', reviewedBy: 'platform' });
+      expect(res.status).toBe(404);
     });
   });
 

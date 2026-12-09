@@ -93,11 +93,10 @@ describe('appointments /:id guard — a practice admin from another practice get
     expect(res.body.id).toBe(1);
   });
 
-  it('a platform admin passes the guard for another practice\'s appointment', async () => {
+  it('a platform admin is refused another practice\'s appointment, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get('/api/appointments/1');
-    expect(res.status).toBe(200);
-    expect(res.body.id).toBe(1);
+    expect(res.status).toBe(404);
   });
 
   it('a user with no practice assignment is refused regardless of role', async () => {
@@ -131,9 +130,9 @@ describe('appointments /series/:seriesId guard — a practice admin from another
     expect(res.status).toBe(404);
   });
 
-  it('a platform admin passes the series guard', async () => {
+  it('a platform admin is refused another practice\'s series, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get('/api/appointments/series/abc');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
   });
 });

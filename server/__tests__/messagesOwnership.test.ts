@@ -155,10 +155,9 @@ describe('staff messaging routes: practice ownership', () => {
       expectNothingBeyondLookup();
     });
 
-    it('lets a platform admin through, as on the other record routes', async () => {
+    it('refuses a platform admin another practice\'s conversation, like any other caller', async () => {
       asPlatformAdmin();
-      const res = await request(app).get(`/api/messages/conversations/${CONV_A}`).expect(200);
-      expect(res.body.conversation.id).toBe(CONV_A);
+      await request(app).get(`/api/messages/conversations/${CONV_A}`).expect(404);
     });
   });
 

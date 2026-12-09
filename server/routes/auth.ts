@@ -782,9 +782,9 @@ router.patch('/therapists/:id', isAuthenticated, async (req: any, res) => {
     }
 
     // Role-gating audit F17: an admin may only edit therapists in their OWN
-    // practice (platform admins excepted). Without this, any practice admin
+    // practice. Without this, any practice admin
     // could rewrite another practice's provider credentials/NPI/signature.
-    if (therapistId !== currentUserId && !req.isPlatformAdmin) {
+    if (therapistId !== currentUserId) {
       const target = await storage.getUser(therapistId);
       if (!target) {
         return res.status(404).json({ message: "Therapist not found" });

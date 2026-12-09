@@ -18,14 +18,13 @@ import { storage } from '../storage';
  * True when the caller may read or write a record whose owning practice is
  * `recordPracticeId`. NULL means the record has no owning practice (a
  * system-wide outcome-measure template) -- ownership cannot be established
- * against any one practice, so only a platform admin may act on it.
- * Otherwise the record's practice must equal the caller's own, unless the
- * caller is a platform admin (set server-side from the authenticated user's
- * row and never reachable from request data).
+ * against any one practice, so only a platform admin may act on it (set
+ * server-side from the authenticated user's row and never reachable from
+ * request data). Otherwise the record's practice must equal the caller's own,
+ * for every caller: a platform admin has no cross-practice reach.
  */
 export function isOwnedByCaller(req: any, recordPracticeId: number | null | undefined): boolean {
-  if (req.isPlatformAdmin) return true;
-  if (recordPracticeId == null) return false;
+  if (recordPracticeId == null) return !!req.isPlatformAdmin;
   return recordPracticeId === req.userPracticeId;
 }
 

@@ -121,10 +121,10 @@ describe('PATCH /api/users/:id/supervision', () => {
     expect(res.status).toBe(200);
   });
 
-  it('a platform admin may assign in another practice, still within that practice', async () => {
+  it('a platform admin is refused a user in another practice, like any other caller', async () => {
     authCtx.platformAdmin = true;
-    expect((await assign('ther-1', { supervisorId: 'sup-1' })).status).toBe(200);
-    expect((await assign('ther-1', { supervisorId: 'ther-2b' })).status).toBe(400); // supervisor must match the user's practice
+    expect((await assign('ther-1', { supervisorId: 'sup-1' })).status).toBe(404);
+    expect(mockStorage.updateUserSupervision).not.toHaveBeenCalled();
   });
 
   it('404 for an unknown user', async () => {

@@ -98,11 +98,11 @@ describe.each([
     expect(res.status).toBe(403);
   });
 
-  it('a platform admin may read another practice', async () => {
+  it('a platform admin is refused another practice, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get(`${path}?practiceId=1`);
-    expect(res.status).toBe(200);
-    expect((mockStorage as any)[storageFn].mock.calls[0][0]).toBe(1);
+    expect(res.status).toBe(403);
+    expect((mockStorage as any)[storageFn]).not.toHaveBeenCalled();
   });
 });
 
@@ -141,9 +141,9 @@ describe('GET /api/users/:id/supervisees — practice check applies to a practic
     expect(mockStorage.getSupervisees).not.toHaveBeenCalled();
   });
 
-  it('a platform admin may list a supervisor in another practice', async () => {
+  it('a platform admin is refused a supervisor in another practice, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get('/api/users/sup-1/supervisees');
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
   });
 });

@@ -444,12 +444,12 @@ describe('POST /api/soap-notes/:id/goal-progress -- with and without an operatio
     expect(service.writeGoalLinksForOperation).not.toHaveBeenCalled();
   });
 
-  it("a platform admin acting on another practice's note with a key is bound to their own practice's operations", async () => {
+  it("a platform admin is refused another practice's note, like any other caller, and nothing is written", async () => {
     caller.isPlatformAdmin = true;
     service.writeGoalLinksForOperation.mockResolvedValue({ outcome: 'operation_not_found' });
     const res = await link({ goalProgressEntries: entries, operationKey: KEY }, 61);
     expect(res.status).toBe(404);
-    expect(service.writeGoalLinksForOperation.mock.calls[0][0]).toMatchObject({ practiceId: MINE, userId: ME, soapNoteId: 61 });
+    expect(service.writeGoalLinksForOperation).not.toHaveBeenCalled();
   });
 
   it('with a key: the operation is looked up for the caller, this note and the selection as sent', async () => {

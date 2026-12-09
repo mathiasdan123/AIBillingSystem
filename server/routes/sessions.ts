@@ -679,9 +679,9 @@ router.get('/users/:id/supervisees', isAuthenticated, async (req: any, res) => {
     if (currentUserId !== supervisorId && currentUser?.role !== 'admin') {
       return res.status(403).json({ message: "Not authorized to view these supervisees" });
     }
-    // Practice check for every caller except the platform admin: an admin
+    // Practice check for every caller: an admin
     // may list supervisees only for a supervisor in their own practice.
-    if (currentUserId !== supervisorId && !req.isPlatformAdmin) {
+    if (currentUserId !== supervisorId) {
       const supervisor = await storage.getUser(supervisorId);
       const callerPracticeId = req.userPracticeId ?? currentUser?.practiceId ?? null;
       if (!supervisor || !callerPracticeId || supervisor.practiceId !== callerPracticeId) {
@@ -702,12 +702,11 @@ router.patch('/users/:id/supervision', isAuthenticated, isAdminOrBilling, async 
     const userId = req.params.id;
     const { supervisorId, requiresCosign } = req.body;
 
-    // The supervisee must be in the caller's practice (platform admin
-    // excepted), and a supervisor must be in the supervisee's practice.
+    // The supervisee must be in the caller's practice, and a supervisor must be in the supervisee's practice.
     const supervisee = await storage.getUser(userId);
     if (!supervisee) return res.status(404).json({ message: "User not found" });
     const callerPracticeId = req.userPracticeId ?? null;
-    if (!req.isPlatformAdmin && (!callerPracticeId || supervisee.practiceId !== callerPracticeId)) {
+    if (!callerPracticeId || supervisee.practiceId !== callerPracticeId) {
       logger.warn('Supervision update refused: user outside the caller practice', { userId, callerId: req.user?.claims?.sub });
       return res.status(404).json({ message: "User not found" });
     }

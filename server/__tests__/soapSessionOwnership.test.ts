@@ -348,13 +348,11 @@ describe('POST /api/soap-notes', () => {
     expect(mockStorage.upsertUser).not.toHaveBeenCalled();
   });
 
-  it('existing platform-admin rule: a platform admin may document a session of another practice, filed under that practice', async () => {
+  it('a platform admin is refused a session of another practice, like any other caller, and nothing is written', async () => {
     caller = { sub: 'platform-admin', practiceId: MINE, role: 'admin', isPlatformAdmin: true };
     const res = await request(app).post('/api/soap-notes').send({ ...NOTE, sessionId: 50 });
-    expect(res.status).toBe(200);
-    expect(mockStorage.hasRequiredTreatmentConsents.mock.calls).toEqual([[20]]);
-    expect(mockStorage.createClaim.mock.calls[0][0]).toMatchObject({ practiceId: THEIRS, patientId: 20, sessionId: 50 });
-    expect(mockReview.mock.calls[0][6]).toBe(THEIRS);
+    expect(res.status).toBe(404);
+    expect(mockStorage.createClaim).not.toHaveBeenCalled();
   });
 });
 

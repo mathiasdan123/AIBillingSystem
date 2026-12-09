@@ -412,7 +412,7 @@ router.use('/:id', isAuthenticated, async (req: any, res: Response, next: NextFu
   try {
     const claim = await storage.getClaim(claimId);
     if (!claim) return res.status(404).json({ message: 'Claim not found' });
-    if (!req.isPlatformAdmin && claim.practiceId !== req.userPracticeId) {
+    if (claim.practiceId !== req.userPracticeId) {
       logger.warn('Unauthorized claim access attempt', {
         userId: req.user?.claims?.sub, userPracticeId: req.userPracticeId, claimPracticeId: claim.practiceId, claimId,
       });
@@ -440,7 +440,7 @@ router.get('/:id', isAuthenticated, async (req: any, res) => {
 
     // Security: Verify user has access to this claim's practice
     const userPracticeId = req.userPracticeId;
-    if (!req.isPlatformAdmin && claim.practiceId !== userPracticeId) {
+    if (claim.practiceId !== userPracticeId) {
       logger.warn('Unauthorized claim access attempt', {
         userId: req.user?.claims?.sub,
         userPracticeId,
@@ -741,7 +741,7 @@ router.get('/:id/line-items', isAuthenticated, async (req: any, res) => {
       return res.status(404).json({ message: 'Claim not found' });
     }
     const userPracticeId = req.userPracticeId;
-    if (!req.isPlatformAdmin && claim.practiceId !== userPracticeId) {
+    if (claim.practiceId !== userPracticeId) {
       return res.status(403).json({ message: 'Access denied' });
     }
 
@@ -790,7 +790,7 @@ function parseLineRate(value: unknown): string | null {
 async function loadEditableLineItem(req: any, claimId: number, lineItemId: number) {
   const claim = await storage.getClaim(claimId);
   if (!claim) return { error: { status: 404, message: 'Claim not found' } };
-  if (!req.isPlatformAdmin && claim.practiceId !== req.userPracticeId) {
+  if (claim.practiceId !== req.userPracticeId) {
     return { error: { status: 403, message: 'Access denied' } };
   }
   const status = (claim.status || '').toLowerCase();
@@ -918,7 +918,7 @@ router.delete('/:id', isAuthenticated, async (req: any, res) => {
     if (!claim) {
       return res.status(404).json({ message: 'Claim not found' });
     }
-    if (!req.isPlatformAdmin && claim.practiceId !== req.userPracticeId) {
+    if (claim.practiceId !== req.userPracticeId) {
       return res.status(403).json({ message: 'Access denied' });
     }
 
@@ -1013,7 +1013,7 @@ router.post('/:id/line-items', isAuthenticated, async (req: any, res) => {
     if (!claim) {
       return res.status(404).json({ message: 'Claim not found' });
     }
-    if (!req.isPlatformAdmin && claim.practiceId !== req.userPracticeId) {
+    if (claim.practiceId !== req.userPracticeId) {
       return res.status(403).json({ message: 'Access denied' });
     }
     // Draft-only, matching the PATCH/DELETE above and Blanche's tool. Adding
@@ -3317,7 +3317,7 @@ router.post('/:id/predict-denial', isAuthenticated, async (req: any, res) => {
 
     // Security: Verify user has access to this claim's practice
     const userPracticeId = req.userPracticeId;
-    if (!req.isPlatformAdmin && claim.practiceId !== userPracticeId) {
+    if (claim.practiceId !== userPracticeId) {
       return res.status(403).json({ message: 'Access denied' });
     }
 

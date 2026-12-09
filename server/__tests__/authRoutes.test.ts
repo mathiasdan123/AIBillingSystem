@@ -57,12 +57,14 @@ vi.mock('../services/demoPractice', () => ({
 // ---------------------------------------------------------------------------
 let authenticatedUserId = 'admin-user-1';
 let authenticatedUserRole = 'admin';
+let authenticatedPlatformAdmin = false;
 
 vi.mock('../replitAuth', () => ({
   isAuthenticated: (req: any, _res: any, next: any) => {
     req.user = { claims: { sub: authenticatedUserId } };
     req.userPracticeId = 1;
     req.userRole = authenticatedUserRole;
+    req.isPlatformAdmin = authenticatedPlatformAdmin;
     next();
   },
   setupAuth: vi.fn(),
@@ -150,6 +152,7 @@ describe('auth routes (server/routes/auth.ts)', () => {
     vi.clearAllMocks();
     authenticatedUserId = 'admin-user-1';
     authenticatedUserRole = 'admin';
+    authenticatedPlatformAdmin = false;
     app = buildApp();
   });
 
@@ -881,6 +884,18 @@ describe('role-gating audit — auth routes', () => {
         .expect(403);
 
       expect(res.body.message).toMatch(/another practice/i);
+      expect(mockStorage.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('refuses a platform admin editing a therapist in another practice, like any other admin', async () => {
+      authenticatedPlatformAdmin = true;
+      mockStorage.getUser.mockResolvedValue(TARGET_OTHER);
+
+      await request(app)
+        .patch('/api/therapists/ther-9')
+        .send({ npiNumber: '1234567890' })
+        .expect(403);
+
       expect(mockStorage.updateUser).not.toHaveBeenCalled();
     });
 

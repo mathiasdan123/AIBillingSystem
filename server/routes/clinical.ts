@@ -26,11 +26,11 @@
  * plan for an intervention or a goal, a patient or template for a new
  * assessment) and checks `isOwnedByCaller` before proceeding; a record the
  * caller may not touch answers 404 with the SAME message the record's
- * genuine not-found case uses, so existence is never disclosed. The one
- * bypass is `req.isPlatformAdmin`, the same server-side email-allowlist flag
- * `claims.ts`/`patients.ts` already use for their cross-practice access; it
- * is set from the authenticated user's row and is never reachable from
- * request data. `practiceId` is always taken from the authenticated session
+ * genuine not-found case uses, so existence is never disclosed. No caller,
+ * a platform admin included, reaches another practice's record by id; only a
+ * record with no practice (a system-wide template) is a platform admin's, by
+ * `req.isPlatformAdmin`, which is set from the authenticated user's row and
+ * is never reachable from request data. `practiceId` is always taken from the authenticated session
  * (`getAuthorizedPracticeId`, already correct in this file before this
  * patch) on every create, never from the request body -- several creates
  * previously spread `req.body` (or a `...rest` destructure) straight into
