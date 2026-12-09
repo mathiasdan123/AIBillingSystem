@@ -91,6 +91,13 @@ const PHI_ROUTE_PATTERNS = [
   // Revenue at Risk: the action queue lists claims by patient name and claim
   // number, the same data /api/claims and /api/appeals already gate.
   /^\/api\/revenue-at-risk/,
+  // Analytics, reports and payer lookups: several routes under each return
+  // rows by patient name or claim number, so the whole prefix is gated. Each
+  // pattern ends at a path boundary so a longer name (for example
+  // /api/practice-analytics, which holds only totals) is not caught.
+  /^\/api\/analytics(\/|\?|$)/,
+  /^\/api\/reports(\/|\?|$)/,
+  /^\/api\/payer-intel(\/|\?|$)/,
 ];
 
 // Export route patterns require MFA
