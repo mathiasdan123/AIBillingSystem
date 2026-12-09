@@ -31,7 +31,6 @@ const MAY_DEFINE_LOCAL_RESOLVER = [
   'ai-insights.ts',
   'audit-reports.ts',
   'baaRoutes.ts' /* KEEP */,
-  'canned-reports.ts',
   'payer-enrollments.ts',
   'payer-intel.ts',
   'payer-mapping.ts',
@@ -42,17 +41,13 @@ const MAY_DEFINE_LOCAL_RESOLVER = [
 
 /** Falls back to a fixed practice id when none is known. */
 const DEFAULT_PRACTICE = /(practiceId|PracticeId)\)?\s*(\|\||\?\?)\s*1\b/;
-const MAY_DEFAULT_A_PRACTICE = [
-  'canned-reports.ts',
-];
+const MAY_DEFAULT_A_PRACTICE: string[] = [];
 
 /** Reads a practice id out of the request query or body. */
 const PRACTICE_FROM_REQUEST = /req\.(query|body)\??\.practiceId/;
 const MAY_READ_PRACTICE_FROM_REQUEST = [
-  'analytics.ts',
   'auth.ts' /* KEEP */,
   'baaRoutes.ts' /* KEEP */, 'maintenance-windows.ts' /* KEEP */,
-  'canned-reports.ts',
 ];
 
 describe('practice resolution in server/routes (ratchet)', () => {
