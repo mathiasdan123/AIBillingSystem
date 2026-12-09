@@ -11,7 +11,9 @@
  * Entries marked KEEP are deliberate and stay:
  *  - auth.ts compares a practice named in a request body with the caller's
  *    own, in order to refuse it;
- *  - baaRoutes.ts serves a platform function.
+ *  - baaRoutes.ts serves a platform function;
+ *  - maintenance-windows.ts lets a platform admin (only) name the practice of a
+ *    window, or leave it empty for a system-wide banner.
  */
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync } from 'fs';
@@ -49,7 +51,7 @@ const PRACTICE_FROM_REQUEST = /req\.(query|body)\??\.practiceId/;
 const MAY_READ_PRACTICE_FROM_REQUEST = [
   'analytics.ts',
   'auth.ts' /* KEEP */,
-  'baaRoutes.ts' /* KEEP */,
+  'baaRoutes.ts' /* KEEP */, 'maintenance-windows.ts' /* KEEP */,
   'canned-reports.ts',
 ];
 
