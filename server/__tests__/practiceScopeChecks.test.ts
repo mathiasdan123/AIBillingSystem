@@ -72,11 +72,12 @@ describe.each([
   ['recovery-ledger', '/api/analytics/recovery-ledger', 'getRecoveryLedgerStats'],
   ['biller-cockpit', '/api/analytics/biller-cockpit', 'getBillerCockpit'],
 ])('%s — practice check applies to a practice admin', (_name, path, storageFn) => {
-  it('a practice admin asking for another practice gets 403 and no data is read', async () => {
+  it('a practice named in the query is ignored: the caller\'s own practice is read, never the named one', async () => {
     const res = await request(buildApp()).get(`${path}?practiceId=1`);
-    expect(res.status).toBe(403);
-    expect(res.body.message).toMatch(/Access denied for the requested practice/);
-    expect((mockStorage as any)[storageFn]).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    const calls = (mockStorage as any)[storageFn].mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe(2);
   });
 
   it('a practice admin with no practice assignment cannot pick one by query parameter', async () => {
@@ -92,17 +93,18 @@ describe.each([
     expect((mockStorage as any)[storageFn]).toHaveBeenCalledWith(2, ...((mockStorage as any)[storageFn].mock.calls[0].slice(1)));
   });
 
-  it('a billing user from another practice still gets 403', async () => {
+  it('a billing user naming another practice is served their own practice only', async () => {
     authCtx.role = 'billing';
     const res = await request(buildApp()).get(`${path}?practiceId=1`);
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(200);
+    expect((mockStorage as any)[storageFn].mock.calls[0][0]).toBe(2);
   });
 
-  it('a platform admin is refused another practice, like any other caller', async () => {
+  it('a platform admin naming another practice is served their own practice, like any other caller', async () => {
     authCtx.platformAdmin = true;
     const res = await request(buildApp()).get(`${path}?practiceId=1`);
-    expect(res.status).toBe(403);
-    expect((mockStorage as any)[storageFn]).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect((mockStorage as any)[storageFn].mock.calls[0][0]).toBe(2);
   });
 });
 

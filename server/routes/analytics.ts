@@ -29,7 +29,7 @@ import { eq, and, gte, lte, sql, count, sum, avg } from 'drizzle-orm';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { generateDailyReport, generateWeeklyReport } from '../services/insightsReportService';
 import { sendEmail, isSmtpConfigured } from '../services/emailService';
-import { getAuthorizedPracticeId } from '../utils/practiceScope';
+import { getAuthorizedPracticeId, callerPracticeOrRefuse } from '../utils/practiceScope';
 
 const router = Router();
 
@@ -984,25 +984,10 @@ router.get('/recovery-ledger', isAuthenticated, async (req: any, res) => {
       });
     }
 
-    // This is a financial surface, so resolve the practice explicitly rather
-    // than relying on the shared getAuthorizedPracticeId() helper, whose
-    // `|| 1` fallback would silently leak practice 1's recovery numbers to an
-    // admin who has no practice assignment and passes no ?practiceId. Require
-    // a concrete practice; otherwise return a clear 400.
-    const requestedPracticeId = req.query.practiceId
-      ? parseInt(req.query.practiceId as string, 10)
-      : undefined;
-    const practiceId = requestedPracticeId ?? req.userPracticeId ?? req.authorizedPracticeId;
-    if (!practiceId || Number.isNaN(practiceId)) {
-      return res.status(400).json({
-        message: 'No practice specified. Pass ?practiceId or use an account assigned to a practice.',
-      });
-    }
-    // Practice check for every caller. A caller with no practice assignment,
-    // or one naming another practice, is refused.
-    if (practiceId !== req.userPracticeId) {
-      return res.status(403).json({ message: 'Access denied for the requested practice.' });
-    }
+    // Financial surface: the caller's own practice only. A practice named in
+    // the query is ignored, and an account with no practice is refused.
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const start = validateDate(req.query.start as string | undefined);
     const end = validateDate(req.query.end as string | undefined);
@@ -1034,19 +1019,8 @@ router.get('/biller-cockpit', isAuthenticated, async (req: any, res) => {
         message: 'Access denied. Admin or billing role required for the biller cockpit.',
       });
     }
-    const requestedPracticeId = req.query.practiceId
-      ? parseInt(req.query.practiceId as string, 10)
-      : undefined;
-    const practiceId = requestedPracticeId ?? req.userPracticeId ?? req.authorizedPracticeId;
-    if (!practiceId || Number.isNaN(practiceId)) {
-      return res.status(400).json({
-        message: 'No practice specified. Pass ?practiceId or use an account assigned to a practice.',
-      });
-    }
-    // Practice check for every caller.
-    if (practiceId !== req.userPracticeId) {
-      return res.status(403).json({ message: 'Access denied for the requested practice.' });
-    }
+    const practiceId = callerPracticeOrRefuse(req, res);
+    if (practiceId === null) return;
 
     const data = await storage.getBillerCockpit(practiceId);
     res.json(data);

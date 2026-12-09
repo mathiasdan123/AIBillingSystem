@@ -38,23 +38,9 @@ import {
 } from '@shared/schema';
 import { and, asc, desc, eq, gte, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import logger from '../services/logger';
+import { getAuthorizedPracticeId } from '../utils/practiceScope';
 
 const router = Router();
-
-// Reuse the same practiceId-scoping pattern other routers use.
-const getAuthorizedPracticeId = (req: any): number => {
-  if (req.authorizedPracticeId) return req.authorizedPracticeId;
-  const userPracticeId = req.userPracticeId;
-  const userRole = req.userRole;
-  const requested = req.query.practiceId ? parseInt(req.query.practiceId as string) : undefined;
-  if (userRole === 'admin' && req.isPlatformAdmin) return requested || userPracticeId || 1;
-  if (!userPracticeId) throw new Error('User not assigned to a practice. Contact administrator.');
-  if (requested && requested !== userPracticeId) {
-    logger.warn(`Practice access restricted: requested ${requested} but assigned to ${userPracticeId}`);
-    return userPracticeId;
-  }
-  return requested || userPracticeId;
-};
 
 const parseRange = (req: any): { start: Date; end: Date } => {
   const end = req.query.end ? new Date(req.query.end as string) : new Date();
