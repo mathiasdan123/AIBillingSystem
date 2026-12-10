@@ -27,6 +27,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -103,6 +104,8 @@ router.post('/reviews/requests', isAuthenticated, async (req: any, res) => {
 // Send a review request to patient (now sends to feedback page, not Google directly)
 router.post('/reviews/requests/:id/send', isAuthenticated, async (req: any, res) => {
   try {
+    // Demo environment: nothing is sent, so this must not answer as if it were.
+    if (refuseSendRequestInDemo(res, 'message')) return;
     const requestId = parseInt(req.params.id);
     const { sendVia } = req.body;
 
@@ -696,6 +699,8 @@ router.post('/feedback/:id/address', isAuthenticated, async (req: any, res) => {
 // Request Google post for positive feedback
 router.post('/feedback/:id/request-google-post', isAuthenticated, async (req: any, res) => {
   try {
+    // Demo environment: nothing is sent, so this must not answer as if it were.
+    if (refuseSendRequestInDemo(res, 'message')) return;
     const feedbackId = parseInt(req.params.id);
     const { sendVia } = req.body;
 

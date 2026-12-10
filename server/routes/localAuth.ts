@@ -1,3 +1,4 @@
+import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import passport from 'passport';
 import { Strategy as LocalStrategy } from 'passport-local';
@@ -750,6 +751,9 @@ router.post('/resend-verification', authLimiter, async (req, res) => {
     if (!user) {
       return res.status(401).json({ message: 'Not authenticated' });
     }
+
+    // Demo environment: nothing is sent, so this must not answer as if it were.
+    if (refuseSendRequestInDemo(res)) return;
 
     const dbUser = await storage.getUser(user.claims?.sub);
 

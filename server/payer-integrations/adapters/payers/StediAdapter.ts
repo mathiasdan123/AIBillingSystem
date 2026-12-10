@@ -1,3 +1,4 @@
+import { payerFetch } from '../../../services/payerHttp';
 import logger from '../../../services/logger';
 // Safe to import: stediService has no top-level imports back into the
 // payer-integrations tree (it resolves storage/encryption dynamically).
@@ -185,7 +186,7 @@ export class StediAdapter {
     });
 
     try {
-      const response = await fetch(STEDI_API_URL, {
+      const response = await payerFetch(STEDI_API_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -285,7 +286,7 @@ export class StediAdapter {
     };
 
     logger.info('Stedi COB request', { controlNumber, tradingPartnerId });
-    const response = await fetch(STEDI_COB_URL, {
+    const response = await payerFetch(STEDI_COB_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Key ${this.apiKey}` },
       body: JSON.stringify(request),
@@ -469,7 +470,7 @@ export class StediAdapter {
     try {
       // Simple connectivity test - Stedi doesn't have a dedicated health endpoint
       // so we check if we can reach the API with an invalid but well-formed request
-      const response = await fetch(STEDI_API_URL, {
+      const response = await payerFetch(STEDI_API_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

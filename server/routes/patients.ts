@@ -19,6 +19,7 @@
  * - /api/patients/:id/insurance-data - Insurance data
  */
 
+import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -743,6 +744,10 @@ router.post('/:id/send-intake-invite', isAuthenticated, async (req: any, res) =>
         error: 'Patient has no email on file. Add an email on the Details tab first.',
       });
     }
+
+    // Demo environment: no invite is emailed, so no link is created and the
+    // request is refused instead of answered as sent.
+    if (refuseSendRequestInDemo(res)) return;
 
     const crypto = await import('crypto');
     const magicLinkToken = crypto.randomBytes(32).toString('hex');
@@ -1530,6 +1535,10 @@ router.post('/:id/send-portal-link', isAuthenticated, requirePatientConsent, asy
         message: 'This patient has no email address on file. Add an email address, then send the portal link.',
       });
     }
+
+    // Demo environment: no link is emailed, so no portal access or link is
+    // created and the request is refused instead of answered as sent.
+    if (refuseSendRequestInDemo(res)) return;
 
     // Ensure portal access exists
     let access = await storage.getPatientPortalAccess(patientId);

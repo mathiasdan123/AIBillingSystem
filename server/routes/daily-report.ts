@@ -7,6 +7,7 @@
  * - POST /api/daily-report/subscribe — Subscribe email for daily reports
  */
 
+import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
 import { storage } from '../storage';
@@ -601,6 +602,8 @@ router.get('/', isAuthenticated, async (req: any, res) => {
 // GET /api/daily-report/send — Trigger sending the report email manually
 router.get('/send', isAuthenticated, async (req: any, res) => {
   try {
+    // Demo environment: nothing is sent, so this must not answer as if it were.
+    if (refuseSendRequestInDemo(res)) return;
     const practiceId = getAuthorizedPracticeId(req);
     const dateStr = req.query.date as string | undefined;
     const reportDate = dateStr ? new Date(dateStr + 'T00:00:00') : new Date();

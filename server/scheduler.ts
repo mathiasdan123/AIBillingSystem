@@ -1,3 +1,4 @@
+import { isDemoEnvironment } from './services/demoEnvironment';
 import cron from 'node-cron';
 import { getPool } from './db';
 import { storage } from './storage';
@@ -327,6 +328,11 @@ async function tryBecomeLeaderAndRegister(): Promise<void> {
  * entirely (e.g. a dedicated web-only fleet).
  */
 export function startScheduler() {
+  // Demo environment: none of these jobs run. No election, no lock, no timer.
+  if (isDemoEnvironment()) {
+    logger.info('Scheduler not started: the demo environment runs no scheduled jobs');
+    return;
+  }
   if (process.env.DISABLE_SCHEDULER === '1') {
     logger.info('Scheduler disabled via DISABLE_SCHEDULER=1');
     return;
@@ -341,6 +347,12 @@ export function startScheduler() {
 }
 
 function registerJobs() {
+  // Second check, in case this is ever reached by another route than
+  // startScheduler: the jobs below are never registered in the demo environment.
+  if (isDemoEnvironment()) {
+    logger.error('registerJobs called in the demo environment; refusing to register jobs');
+    return;
+  }
   // Defensive: never double-register. cron.schedule auto-starts each task, and
   // scheduledTasks.set would overwrite the map entry while leaving the old task
   // running — so a second call must be a no-op, not a silent duplicate.
@@ -1511,8 +1523,8 @@ function registerJobs() {
                 const { isEmailConfigured } = await import('./email');
                 if (isEmailConfigured()) {
                   const message = generateFeedbackRequestMessage(patient.firstName, practice.name, feedbackUrl, 'email');
-                  const nodemailer = await import('nodemailer');
-                  const transporter = nodemailer.createTransport({
+                  const { createDirectSmtpTransporter } = await import('./services/emailTransportFactory');
+                  const transporter = createDirectSmtpTransporter({
                     host: process.env.SMTP_HOST || 'smtp.gmail.com',
                     port: parseInt(process.env.SMTP_PORT || '587'),
                     secure: process.env.SMTP_SECURE === 'true',
@@ -1543,8 +1555,8 @@ function registerJobs() {
                 const twilioPhone = process.env.TWILIO_PHONE_NUMBER;
 
                 if (twilioSid && twilioToken && twilioPhone) {
-                  const twilio = await import('twilio');
-                  const client = twilio.default(twilioSid, twilioToken);
+                  const { createDirectTwilioClient } = await import('./services/smsService');
+                  const client = await createDirectTwilioClient(twilioSid, twilioToken);
                   const message = generateFeedbackRequestMessage(patient.firstName, practice.name, feedbackUrl, 'sms');
 
                   await client.messages.create({
@@ -1930,8 +1942,8 @@ export async function triggerReviewRequestsNow(practiceId: number = 1): Promise<
         const { isEmailConfigured } = await import('./email');
         if (isEmailConfigured() && patient.email) {
           const message = generateFeedbackRequestMessage(patient.firstName, practice.name, feedbackUrl, 'email');
-          const nodemailer = await import('nodemailer');
-          const transporter = nodemailer.createTransport({
+          const { createDirectSmtpTransporter } = await import('./services/emailTransportFactory');
+          const transporter = createDirectSmtpTransporter({
             host: process.env.SMTP_HOST || 'smtp.gmail.com',
             port: parseInt(process.env.SMTP_PORT || '587'),
             secure: process.env.SMTP_SECURE === 'true',
