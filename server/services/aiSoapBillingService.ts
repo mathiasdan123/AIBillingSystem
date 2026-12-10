@@ -1652,7 +1652,7 @@ export function stripUnsupportedDocumentationDenialClause(text: string): string 
 // input was blank is now either empty or a leftover stub that refers back to
 // the removed sentence ("None is stated in the note."). Neither is a
 // documentation point, so the entry is dropped. An entry that also carries
-// other content keeps that content exactly as the cleanup left it. An entry
+// other content keeps that content, with any such stub removed. An entry
 // that never held a denial sentence is not looked at here at all.
 // ---------------------------------------------------------------------------
 const OMISSION_STUB_SENTENCE =
@@ -1667,14 +1667,28 @@ export function isOmissionOnlyRemainder(text: string): boolean {
 }
 
 /**
- * Decide what an audit-notes entry becomes after cleanup. Returns the cleaned
- * entry, or null when the entry should be dropped.
+ * Decide what an audit-notes entry becomes after cleanup. Returns the entry
+ * to keep, or null when the entry should be dropped. Only entries that held a
+ * documentation-denial sentence are examined: their leftover omission stubs
+ * are removed, and the entry is dropped when nothing else remains.
  */
 export function auditNoteAfterCleanup(original: string, cleaned: string): string | null {
   if (!hasUnsupportedDocumentationDenialClause(original)) return cleaned;
-  if (!isOmissionOnlyRemainder(cleaned)) return cleaned;
-  logger.warn("Dropped an audit-notes entry that only described a blank optional input");
-  return null;
+  const sentences = (cleaned || "")
+    .trim()
+    .split(/(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const kept = sentences.filter((sentence) => !OMISSION_STUB_SENTENCE.test(sentence));
+  if (kept.length === 0) {
+    logger.warn("Dropped an audit-notes entry that only described a blank optional input");
+    return null;
+  }
+  if (kept.length === sentences.length) return cleaned;
+  logger.warn("Removed a leftover omission stub from an audit-notes entry", {
+    removed: sentences.length - kept.length,
+  });
+  return kept.join(" ");
 }
 
 // ---------------------------------------------------------------------------

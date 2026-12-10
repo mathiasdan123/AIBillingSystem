@@ -157,10 +157,24 @@ describe('auditNoteAfterCleanup', () => {
     );
   });
 
-  it('keeps a mixed entry whole when real content sits beside a stub', () => {
+  it('mixed entry with a denial sentence, a stub and real content: only the real content is kept', () => {
+    const real = 'Session duration 45 minutes supports 3 timed units.';
+    // stub directly after the denial sentence, real content last
+    expect(clean(`No caregiver report was entered. None is stated in the note. ${real}`)).toBe(real);
+    // real content first
+    expect(clean(`${real} No caregiver report or home program was entered. None is stated in the note.`)).toBe(real);
+    // real content on both sides, and a second stub shape
     expect(
-      clean('No caregiver report was entered. None is stated in the note. Session duration 45 minutes supports 3 timed units.'),
-    ).toBe('None is stated in the note. Session duration 45 minutes supports 3 timed units.');
+      clean(
+        `${real} Mood/presentation and caregiver report were not entered. No subjective content was added. Obstacle Course with moderate assistance supports 97530.`,
+      ),
+    ).toBe(`${real} Obstacle Course with moderate assistance supports 97530.`);
+  });
+
+  it('a mixed entry with no stub is returned exactly as the cleanup left it', () => {
+    const entry = 'Session duration 45 minutes supports 3 timed units.\nNo caregiver report was entered.\nObstacle Course supports 97530.';
+    const cleaned = stripUnsupportedDocumentationDenialClause(entry);
+    expect(auditNoteAfterCleanup(entry, cleaned)).toBe(cleaned);
   });
 
   it.each([...LEGITIMATE_AUDIT_POINTS, ...FALLBACK_AUDIT_NOTES, SUBJECTIVE_PLACEHOLDER])('never drops or alters: %s', (entry) => {
@@ -199,7 +213,7 @@ describe('through the real generation path', () => {
         ...P4_FAILING,
         LEGITIMATE_AUDIT_POINTS[1],
         ...P4_WARNED,
-        'Obstacle Course with moderate assistance supports 97530. No caregiver report was entered.',
+        'Obstacle Course with moderate assistance supports 97530. No caregiver report was entered.',        'No caregiver report or home program was entered. None is stated in the note. Units follow from the 45-minute session.',
       ],
     });
     const result = await generateSoapNoteAndBilling(baseRequest());
@@ -209,6 +223,7 @@ describe('through the real generation path', () => {
       LEGITIMATE_AUDIT_POINTS[0],
       LEGITIMATE_AUDIT_POINTS[1],
       'Obstacle Course with moderate assistance supports 97530.',
+      'Units follow from the 45-minute session.',
     ]);
     // The genuine mood sentence survives.
     expect(result.subjective).toContain('presented as calm and cooperative');
