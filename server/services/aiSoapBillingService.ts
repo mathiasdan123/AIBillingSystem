@@ -1,8 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { createAiClient, isAiConfigured } from './aiProvider';
+import { createAiClient, isAiConfigured, useBedrock } from './aiProvider';
 import { storage } from "../storage";
 import { assertPhiAiAllowed } from "../utils/phiAiGuard";
 import logger from "./logger";
+import { safeErrorFields } from "../utils/safeErrorFields";
 import {
   type ActivityCptPairing,
   CONSERVATIVE_DEFAULT_CPT_CODE,
@@ -11,6 +12,28 @@ import {
   normalizeActivityCptPairings,
   reconcileCptCodesWithPairings,
 } from "@shared/activityCpt";
+
+/**
+ * Model and sampling settings for the note-generation request, by provider.
+ *
+ * Bedrock: unchanged. The first-party ID below is rewritten to this account's
+ * inference profile by aiProvider, and the request keeps temperature 0.5.
+ * Why 0.5: a 0.2 trial (2026-11-04) did not make code choices repeatable
+ * (identical inputs still split 97530/97112/97110 across samples) and
+ * coincided with more continuity padding in CASE A plans, so the
+ * known-passing value stays. Repeatability is handled by the
+ * conservative-default rule and the rationale backstops instead.
+ *
+ * Direct API: claude-sonnet-4-5 was retired there on 2026-11-30, so the
+ * request names claude-sonnet-5-5. That model rejects non-default sampling
+ * settings, so no temperature is sent.
+ */
+export function soapModelSettings(): { model: string; temperature?: number } {
+  if (useBedrock()) {
+    return { model: "claude-sonnet-4-5", temperature: 0.5 };
+  }
+  return { model: "claude-sonnet-5-5" };
+}
 
 // Lazy initialization of Anthropic client (only when API key is present)
 let anthropicClient: Anthropic | null = null;
@@ -398,7 +421,7 @@ export async function generateSoapNoteAndBilling(
     // timeout. Streaming gives us continuous progress signals and faster
     // failure on real errors.
     const stream = client.messages.stream({
-      model: "claude-sonnet-4-5",
+      ...soapModelSettings(),
       // Latency is driven by tokens GENERATED, not this ceiling — the model
       // stops at end_turn when the note is complete (~1300-1400 tokens for a
       // typical note; more for a clinically rich session). Keep the ceiling
@@ -408,12 +431,6 @@ export async function generateSoapNoteAndBilling(
       // it's written, not from a tight cap. See the audit notes in
       // adversarial review.
       max_tokens: 6000,
-      // 0.5. A 0.2 trial (2026-11-04) did not make code choices repeatable
-      // (identical inputs still split 97530/97112/97110 across samples) and
-      // coincided with more continuity padding in CASE A plans, so the
-      // known-passing value stays. Repeatability is handled by the
-      // conservative-default rule and the rationale backstops instead.
-      temperature: 0.5,
       system:
         systemPrompt +
         "\n\nRespond with ONLY a valid JSON object, no markdown fencing or commentary.",
@@ -494,7 +511,6 @@ export async function generateSoapNoteAndBilling(
         }
         logger.warn("SOAP AI output was not valid JSON; retrying the model call once", {
           attempt,
-          error: message,
           stopReason,
           outputLength: responseText.length,
         });
@@ -515,19 +531,18 @@ export async function generateSoapNoteAndBilling(
   } catch (error) {
     const fallbackReason: NonNullable<AiSoapBillingResponse["fallbackReason"]> =
       error instanceof SoapAiOutputError ? "ai_output_unparseable" : "ai_call_failed";
-    console.error("AI generation error:", error);
     // Never silent: a templated note is about to be returned in place of a
-    // generated one. Say why, with the underlying error, at error level.
+    // generated one. Say why at error level, with a fixed summary plus the
+    // status and code only. The error itself and its message are not logged:
+    // either can carry text from the request or from the generated note.
     logger.error("SOAP AI generation failed; returning the rule-based FALLBACK note", {
       fallbackReason,
-      error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof SoapAiOutputError
-        ? {
-            attempts: error.attempts,
-            cause: error.cause instanceof Error ? error.cause.message : String(error.cause),
-          }
-        : {}),
-      patientId: request.patientId,
+      summary:
+        fallbackReason === "ai_output_unparseable"
+          ? "The AI output could not be read as a note."
+          : "The AI request did not complete.",
+      ...safeErrorFields(error),
+      ...(error instanceof SoapAiOutputError ? { attempts: error.attempts } : {}),
       practiceId: request.practiceId,
     });
     // Fallback to rule-based generation if AI fails, flagged as such.
@@ -754,10 +769,9 @@ is a compliance and liability issue, not just a stylistic preference.
 
 7. **If you are uncertain whether a detail is in the input, omit it.**
 
-8. **Input-proportional output.** The Subjective section in particular
-   must be proportional to the input. No caregiver report = one sentence
-   stating that. Brief caregiver report = a sentence or two. Detailed
-   caregiver report = a fuller paragraph. NEVER pad to fill a section.
+8. If the Caregiver Report field is blank, omit the topic entirely. Keep
+   Subjective proportional to the information provided; use the exact
+   Subjective placeholder only if no subjective information was entered.
 
 9. **TREATMENT GOALS ARE CONTEXT, NOT CONTENT.** When active treatment
    goals are provided, you MAY connect the documented activities to the
@@ -1264,7 +1278,7 @@ fill space. The anti-fabrication rules above OVERRIDE every example here.
     }
   ],
   "billingRationale": "Explanation of the code-assignment reasoning for provider review: which documented details drove each code, which alternative code(s) were considered and why they were not chosen. Never present a choice as the only defensible one, and never describe patient deficits that no observation above documents.",
-  "auditNotes": ["Documentation points supporting the billing codes"]
+  "auditNotes": ["Documentation points supporting the billing codes. Document only facts that support the suggested billing codes. Do not describe which optional inputs were blank or omitted from the note."]
 }
 
 REQUIREMENTS (the anti-fabrication rules at the top OVERRIDE all of these):
@@ -1603,10 +1617,10 @@ export function stripUnsupportedMoodClause(text: string, hasMood: boolean): stri
 // actually filled in.
 //
 // Scoped to the confirmed vocabulary (caregiver report / mood / presentation
-// + was/were (not) documented/obtained/provided/recorded/reported) rather
+// + was/were (not) documented/entered/obtained/provided/recorded/reported) rather
 // than a broader net, matching the discipline from the mood backstop above.
 const DOCUMENTATION_DENIAL_CLAUSE =
-  /(?:^|(?<=[.!?]\s))(?:No\s+[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\b[^.!?\n]*?\b(?:documented|obtained|provided|recorded|reported)\b|[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\s+not\b[^.!?\n]*?\b(?:documented|obtained|provided|recorded|reported)\b)[^.!?\n]*[.!?]/gim;
+  /(?:^|(?<=[.!?]\s))(?:No\s+[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\b[^.!?\n]*?\b(?:documented|entered|obtained|provided|recorded|reported)\b|[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\s+not\b[^.!?\n]*?\b(?:documented|entered|obtained|provided|recorded|reported)\b)[^.!?\n]*[.!?]/gim;
 
 /** Detection only (no mutation) -- mirrors hasUnsupportedMoodClause. */
 export function hasUnsupportedDocumentationDenialClause(text: string): boolean {
@@ -1630,6 +1644,144 @@ export function stripUnsupportedDocumentationDenialClause(text: string): string 
     { originalLength: text.length, strippedLength: stripped.length },
   );
   return stripped;
+}
+
+// ---------------------------------------------------------------------------
+// Audit notes only. An entry that says an optional input was blank is not a
+// documentation point, but the same entry can also carry real billing
+// evidence. The cleanup is deliberately conservative:
+//
+//   - The entry is read one clause at a time, where a clause is delimited by
+//     a sentence end or a semicolon -- nothing finer.
+//   - A clause is removed only when the WHOLE clause is a known standalone
+//     omission fragment: a bare statement that a caregiver report / mood /
+//     presentation was not entered ("No caregiver report or home program was
+//     entered"), or a bare stub referring back to one ("None is stated in the
+//     note"). Both patterns are fully anchored.
+//   - Every other clause is kept exactly as written, whatever its length.
+//     That includes ambiguous mixed text, such as an absence joined to real
+//     content by a comma: it is left whole rather than taken apart, because
+//     guessing where the evidence starts is how evidence gets deleted.
+//   - The entry is dropped only when no clause is left.
+//
+// An entry that holds no documentation denial is not examined.
+// ---------------------------------------------------------------------------
+const OMISSION_LOCATION =
+  "(?:\\s+(?:(?:in|on|for|during)\\s+)?(?:the|this)\\s+(?:note|session note|documentation|record|session|visit))?";
+const OMISSION_VERB = "(?:documented|entered|obtained|provided|recorded|reported)";
+const OMISSION_SUBJECT =
+  "(?:the\\s+)?(?:patient(?:'s)?\\s+)?(?:caregiver report|mood/presentation|mood|presentation|home exercise program|home program)";
+const OMISSION_SUBJECT_LIST = `${OMISSION_SUBJECT}(?:(?:,\\s*(?:(?:or|and)\\s+)?|\\s+(?:or|and)\\s+)${OMISSION_SUBJECT})*`;
+
+const STANDALONE_DENIAL_PATTERNS: RegExp[] = [
+  // "No caregiver report or home program was entered [for this session]"
+  new RegExp(`^no\\s+${OMISSION_SUBJECT_LIST}\\s+(?:was|were)\\s+${OMISSION_VERB}${OMISSION_LOCATION}$`, "i"),
+  // "Mood/presentation and caregiver report were not entered [in the note]"
+  new RegExp(`^${OMISSION_SUBJECT_LIST}\\s+(?:was|were)\\s+not\\s+${OMISSION_VERB}${OMISSION_LOCATION}$`, "i"),
+];
+const OMISSION_STUB_PATTERNS: RegExp[] = [
+  // "None is stated [in the note]" / "Nothing was included" / "Neither was documented"
+  new RegExp(
+    `^(?:none|nothing|neither)\\s+(?:is|are|was|were|has\\s+been|have\\s+been)\\s+(?:stated|included|added|entered|documented|recorded|noted|mentioned|provided|reported)${OMISSION_LOCATION}$`,
+    "i",
+  ),
+  // "No subjective content was added [to the note]"
+  new RegExp(
+    `^no\\s+subjective\\s+(?:content|information)\\s+(?:is|was|has\\s+been)\\s+(?:added|included|entered|stated|documented|provided)(?:\\s+to\\s+(?:the|this)\\s+note)?$`,
+    "i",
+  ),
+];
+const DENIAL_VOCABULARY = /\b(?:caregiver report|mood|presentation)\b/i;
+
+/** The clause without its closing punctuation, surrounding space or a leading "and". */
+function bareClause(text: string): string {
+  return (text || "").trim().replace(/[.!?]+$/, "").trim().replace(/^and\s+/i, "");
+}
+
+/** True only for a whole, standalone omission stub. */
+export function isOmissionStub(text: string): boolean {
+  const clause = bareClause(text);
+  return !!clause && OMISSION_STUB_PATTERNS.some((pattern) => pattern.test(clause));
+}
+
+/** True only for a whole, standalone statement that a caregiver report / mood / presentation was not entered. */
+export function isStandaloneDocumentationDenial(text: string): boolean {
+  const clause = bareClause(text);
+  return (
+    !!clause &&
+    DENIAL_VOCABULARY.test(clause) &&
+    STANDALONE_DENIAL_PATTERNS.some((pattern) => pattern.test(clause))
+  );
+}
+
+function isOmissionFragment(clause: string): boolean {
+  return isStandaloneDocumentationDenial(clause) || isOmissionStub(clause);
+}
+
+/**
+ * Remove known standalone omission fragments from an audit-notes entry, one
+ * sentence- or semicolon-delimited clause at a time. Everything else comes
+ * back exactly as written. Returns "" when no clause is left.
+ */
+export function removeOmissionFragments(entry: string): string {
+  const parts = (entry || "").split(/((?<=[.!?])\s+)/); // sentences at even indexes, separators at odd
+  const kept: Array<{ separator: string; sentence: string }> = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const sentence = parts[i];
+    const separator = i > 0 ? parts[i - 1] : "";
+    if (!sentence.trim()) continue;
+
+    const terminal = /[.!?]+\s*$/.exec(sentence)?.[0] ?? "";
+    const body = terminal ? sentence.slice(0, sentence.length - terminal.length) : sentence;
+    const clauses = body.split(";");
+    const remaining = clauses.filter((clause) => !isOmissionFragment(clause));
+
+    if (remaining.length === clauses.length) {
+      kept.push({ separator, sentence }); // untouched
+      continue;
+    }
+    if (remaining.length === 0) continue; // the whole sentence was omission fragments
+
+    const rejoined = remaining.map((clause) => clause.trim()).join("; ");
+    kept.push({
+      separator,
+      sentence: rejoined.charAt(0).toUpperCase() + rejoined.slice(1) + (terminal.trim() || "."),
+    });
+  }
+  return kept
+    .map((item, index) => (index === 0 ? "" : item.separator) + item.sentence)
+    .join("")
+    .trim();
+}
+
+/**
+ * Clean one audit-notes entry. `clean` is the ordinary rationale cleanup; for
+ * an entry handled here it is asked to leave documentation-denial sentences
+ * alone, so that mixed text this function chose to preserve is not then
+ * removed wholesale. Returns the entry to keep, or null to drop it.
+ */
+export function cleanAuditNote(
+  original: string,
+  clean: (text: string, options?: { keepDenialSentences?: boolean }) => string,
+): string | null {
+  // Examined when the entry holds a documentation denial, either as the
+  // sentence-level backstop sees it or as a standalone clause after a
+  // semicolon (which that backstop does not look for).
+  const holdsDenial =
+    hasUnsupportedDocumentationDenialClause(original) ||
+    (original || "").split(/;|(?<=[.!?])\s+/).some((clause) => isStandaloneDocumentationDenial(clause));
+  if (!holdsDenial) return clean(original);
+
+  const pruned = removeOmissionFragments(original);
+  if (!pruned) {
+    logger.warn("Dropped an audit-notes entry that only described a blank optional input");
+    return null;
+  }
+  if (pruned !== original.trim()) {
+    logger.warn("Removed a standalone omission fragment from an audit-notes entry");
+  }
+  const cleaned = clean(pruned, { keepDenialSentences: true });
+  return cleaned && cleaned.trim() ? cleaned : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2134,12 +2286,13 @@ export async function validateAndEnhanceResponse(
   // Rationale fields get every text backstop S/O/A/P get (pipeline eval run
   // 2026-11-04T21-26: a documentation-denial sentence surfaced in an
   // auditNote) plus the two rationale-only softeners.
-  const cleanRationale = (text: string) => {
+  const cleanRationale = (text: string, options: { keepDenialSentences?: boolean } = {}) => {
+    const moodChecked = stripUnsupportedMoodClause(softenAbsolutistCodingClaim(text), hasMoodForRationale);
     const base = removeCaseAContinuityWording(
       stripUnsupportedNegativeFindings(
-        stripUnsupportedDocumentationDenialClause(
-          stripUnsupportedMoodClause(softenAbsolutistCodingClaim(text), hasMoodForRationale),
-        ),
+        // Audit notes pass keepDenialSentences: cleanAuditNote has already
+        // removed the standalone omission fragments and chose to keep the rest.
+        options.keepDenialSentences ? moodChecked : stripUnsupportedDocumentationDenialClause(moodChecked),
         evidence,
       ),
       hasMostRecentPlanContext,
@@ -2227,9 +2380,11 @@ export async function validateAndEnhanceResponse(
     timeBlocks,
     totalReimbursement,
     billingRationale: cleanRationale(aiResponse.billingRationale || ""),
-    auditNotes: (aiResponse.auditNotes || []).map((n: unknown) =>
-      typeof n === "string" ? cleanRationale(n) : n,
-    ),
+    auditNotes: (aiResponse.auditNotes || []).flatMap((n: unknown) => {
+      if (typeof n !== "string") return [n];
+      const kept = cleanAuditNote(n, cleanRationale);
+      return kept === null ? [] : [kept];
+    }),
     generationMode: "ai",
   };
 }

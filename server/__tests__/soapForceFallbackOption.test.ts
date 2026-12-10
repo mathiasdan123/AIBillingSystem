@@ -39,6 +39,7 @@ vi.mock('../services/aiProvider', () => ({
 }));
 
 import { generateSoapNoteAndBilling } from '../services/aiSoapBillingService';
+import logger from '../services/logger';
 
 const PATIENT = { id: 7, practiceId: 1, firstName: 'Riley', lastName: 'Nodob', dateOfBirth: null };
 const BASE_REQUEST = {
@@ -68,7 +69,7 @@ describe('forceFallback option', () => {
     mockStorage.getPatient.mockResolvedValue(PATIENT);
     process.env.ANTHROPIC_API_KEY = 'test-dummy-key';
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
   });
 
   afterEach(() => {
@@ -81,7 +82,7 @@ describe('forceFallback option', () => {
     const result = await generateSoapNoteAndBilling(BASE_REQUEST, { forceFallback: true });
 
     expect(streamCalls).toHaveLength(0);
-    expect(errorSpy).not.toHaveBeenCalledWith('AI generation error:', expect.anything());
+    expect(errorSpy).not.toHaveBeenCalled();
     expect(logSpy).toHaveBeenCalledWith(
       'Using fallback rule-based SOAP generation (forced by demo test fixture)',
     );
@@ -130,6 +131,6 @@ describe('forceFallback option', () => {
     const result = await generateSoapNoteAndBilling(BASE_REQUEST);
     expect(streamCalls).toHaveLength(1);
     expect(result.generationMode).toBe('fallback'); // via the caught-failure path
-    expect(errorSpy).toHaveBeenCalledWith('AI generation error:', expect.anything());
+    expect(errorSpy).toHaveBeenCalledWith('SOAP AI generation failed; returning the rule-based FALLBACK note', expect.objectContaining({ fallbackReason: 'ai_call_failed' }));
   });
 });

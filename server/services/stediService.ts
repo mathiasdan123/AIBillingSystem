@@ -10,6 +10,7 @@
 
 import type { BenefitTier, NetworkTiers } from '@shared/schema';
 import logger from './logger';
+import { safeErrorFields } from '../utils/safeErrorFields';
 
 // Stedi API base URL (same for test and production — the API key determines the environment)
 const STEDI_API_BASE = 'https://healthcare.us.stedi.com/2024-04-01';
@@ -510,7 +511,10 @@ export async function checkEligibility(request: EligibilityRequest, practiceId?:
 
     if (!response.ok) {
       const error = await response.json();
-      console.error('Stedi eligibility error:', error);
+      logger.error('Stedi eligibility error', {
+        summary: 'The clearinghouse refused the eligibility request.',
+        ...safeErrorFields(error, response.status),
+      });
       return {
         status: 'unknown',
         raw: error,
@@ -539,7 +543,10 @@ export async function checkEligibility(request: EligibilityRequest, practiceId?:
     parsed.stcDowngraded = onlyGenericReturned;
     return parsed;
   } catch (error: any) {
-    console.error('Stedi eligibility error:', error);
+    logger.error('Stedi eligibility error', {
+      summary: 'The eligibility request did not complete.',
+      ...safeErrorFields(error),
+    });
     return {
       status: 'unknown',
       raw: null,
@@ -726,7 +733,10 @@ export async function submitClaim(
 
     if (!response.ok) {
       const error = await response.json();
-      console.error('Stedi claim submission error:', error);
+      logger.error('Stedi claim submission error', {
+        summary: 'The clearinghouse refused the claim.',
+        ...safeErrorFields(error, response.status),
+      });
       return {
         success: false,
         claimId: claim.claimId,
@@ -830,7 +840,10 @@ export async function submitClaim(
     };
   } catch (error: any) {
     const timedOut = error?.name === 'AbortError';
-    console.error('Stedi claim submission error:', error);
+    logger.error('Stedi claim submission error', {
+      summary: timedOut ? 'The clearinghouse did not answer in time.' : 'The claim request did not complete.',
+      ...safeErrorFields(error),
+    });
     return {
       success: false,
       claimId: claim.claimId,
@@ -1049,7 +1062,10 @@ function parseEligibilityResponse(data: any): EligibilityResponse {
     }
 
   } catch (error) {
-    console.error('Error parsing eligibility response:', error);
+    logger.error('Error parsing eligibility response', {
+      summary: 'The eligibility response could not be read.',
+      ...safeErrorFields(error),
+    });
   }
 
   return response;
@@ -1162,7 +1178,10 @@ function parseClaimStatusResponse(claimId: string, data: any): ClaimStatusRespon
       response.denialReason = statusInfo.denialReason || statusInfo.message || response.statusCategoryValue;
     }
   } catch (error) {
-    console.error('Error parsing claim status response:', error);
+    logger.error('Error parsing claim status response', {
+      summary: 'The claim status response could not be read.',
+      ...safeErrorFields(error),
+    });
   }
 
   return response;
@@ -1588,7 +1607,10 @@ export async function resolvePayerId(
     }
   } catch (error) {
     // If crosswalk lookup fails, fall through to static map
-    console.error('Payer crosswalk lookup failed, falling back to static map:', error);
+    logger.error('Payer crosswalk lookup failed, falling back to static map', {
+      summary: 'The payer crosswalk lookup did not complete.',
+      ...safeErrorFields(error),
+    });
   }
 
   // 2. Fall back to static PAYER_IDS map
@@ -1791,7 +1813,10 @@ export async function getDetailedBenefits(
 
     if (!response.ok) {
       const error = await response.json();
-      console.error('Stedi detailed benefits error:', error);
+      logger.error('Stedi detailed benefits error', {
+        summary: 'The clearinghouse refused the benefits request.',
+        ...safeErrorFields(error, response.status),
+      });
       return {
         planStatus: 'unknown',
         authRequired: false,
@@ -1804,7 +1829,10 @@ export async function getDetailedBenefits(
     const data = await response.json();
     return parseDetailedBenefitsResponse(data);
   } catch (error: any) {
-    console.error('Stedi detailed benefits error:', error);
+    logger.error('Stedi detailed benefits error', {
+      summary: 'The benefits request did not complete.',
+      ...safeErrorFields(error),
+    });
     return {
       planStatus: 'unknown',
       authRequired: false,
@@ -2020,7 +2048,10 @@ function parseDetailedBenefitsResponse(data: any): DetailedBenefits {
     if (authDetails.length > 0) result.authDetails = authDetails;
 
   } catch (error) {
-    console.error('Error parsing detailed benefits response:', error);
+    logger.error('Error parsing detailed benefits response', {
+      summary: 'The benefits response could not be read.',
+      ...safeErrorFields(error),
+    });
   }
 
   return result;

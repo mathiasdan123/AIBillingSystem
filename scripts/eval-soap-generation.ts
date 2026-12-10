@@ -259,9 +259,8 @@ async function runSemanticJudge(
   const userPrompt = `INPUT PROVIDED TO THE NOTE-GENERATING MODEL:\n${judgeContext}\n\nGENERATED NOTE:\nSUBJECTIVE: ${note.subjective}\n\nOBJECTIVE: ${note.objective}\n\nASSESSMENT: ${note.assessment}\n\nPLAN: ${note.plan}`;
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-5',
     max_tokens: 1500,
-    temperature: 0,
     system: JUDGE_SYSTEM_PROMPT + '\n\nRespond with ONLY the JSON object, no markdown fencing or commentary.',
     messages: [{ role: 'user', content: userPrompt }],
   });
@@ -425,9 +424,8 @@ async function generateRawNote(client: Anthropic, scenario: Scenario): Promise<R
   );
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-5',
     max_tokens: 6000,
-    temperature: 0.5,
     system: systemPrompt + '\n\nRespond with ONLY a valid JSON object, no markdown fencing or commentary.',
     messages: [{ role: 'user', content: userPrompt }],
   });

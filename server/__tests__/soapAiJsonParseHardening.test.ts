@@ -174,7 +174,7 @@ describe('generateSoapNoteAndBilling: retry once, repair trailing commas, flag t
     expect(result.fallbackReason).toBeUndefined();
     expect(warnSpy).toHaveBeenCalledWith(
       'SOAP AI output was not valid JSON; retrying the model call once',
-      expect.objectContaining({ attempt: 1, error: expect.stringContaining('Expected double-quoted property name') }),
+      expect.objectContaining({ attempt: 1 }),
     );
     expect(errorSpy).not.toHaveBeenCalled();
   });
@@ -199,18 +199,19 @@ describe('generateSoapNoteAndBilling: retry once, repair trailing commas, flag t
     expect(result.fallbackReason).toBe('ai_output_unparseable');
     // The real rule-based template ran, not a stub.
     expect(result.billingRationale).toContain('rule-based mapping');
-    // Never silent: error-level log names the reason, the attempts and the parse error.
-    expect(errorSpy).toHaveBeenCalledWith(
-      'SOAP AI generation failed; returning the rule-based FALLBACK note',
-      expect.objectContaining({
-        fallbackReason: 'ai_output_unparseable',
-        attempts: 2,
-        cause: expect.stringMatching(/Expected (double-quoted )?property name/),
-        patientId: 7,
-      }),
-    );
-    // The pre-existing catch-block log (asserted by soapFallbackPathIntegration) still fires.
-    expect(consoleErrorSpy).toHaveBeenCalledWith('AI generation error:', expect.anything());
+    // Never silent: error-level log names the reason and the attempts, with a
+    // fixed summary and a listed code. No message text, no patient.
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toBe('SOAP AI generation failed; returning the rule-based FALLBACK note');
+    expect(errorSpy.mock.calls[0][1]).toEqual({
+      fallbackReason: 'ai_output_unparseable',
+      summary: 'The AI output could not be read as a note.',
+      status: undefined,
+      code: 'SoapAiOutputError',
+      attempts: 2,
+      practiceId: 1,
+    });
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
   it('a call that throws (not a parse failure) is not retried and is flagged "ai_call_failed"', async () => {
@@ -222,7 +223,14 @@ describe('generateSoapNoteAndBilling: retry once, repair trailing commas, flag t
     expect(result.fallbackReason).toBe('ai_call_failed');
     expect(errorSpy).toHaveBeenCalledWith(
       'SOAP AI generation failed; returning the rule-based FALLBACK note',
-      expect.objectContaining({ fallbackReason: 'ai_call_failed', error: expect.stringContaining('no scripted reply') }),
+      {
+        fallbackReason: 'ai_call_failed',
+        summary: 'The AI request did not complete.',
+        status: undefined,
+        code: 'Error',
+        practiceId: 1,
+      },
     );
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });
