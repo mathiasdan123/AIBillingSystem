@@ -83,6 +83,7 @@ import { globalErrorHandler } from "./middleware/errorHandler";
 import { apiVersionMiddleware, apiVersionRewrite } from "./middleware/apiVersion";
 import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
+import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
 import { RedisStore } from "rate-limit-redis";
 import { bruteForceProtection } from "./middleware/rate-limiter";
@@ -119,13 +120,30 @@ if (isDemoMode && !process.env.SESSION_SECRET) {
   console.warn('⚠️  Using auto-generated session secret - NOT FOR PRODUCTION DATA');
 }
 
+// The separate demo environment (DEMO_ENVIRONMENT=true): refuse to start
+// unless the configuration points at the demo database and carries nothing
+// that reaches outside the environment. The database itself is checked
+// below, before anything is seeded or served.
+const isDemoEnv = isDemoEnvironment();
+if (isDemoEnv) {
+  const demoProblems = demoEnvironmentConfigProblems();
+  if (demoProblems.length > 0) {
+    console.error('FATAL: demo environment configuration refused:');
+    demoProblems.forEach(problem => console.error(`  - ${problem}`));
+    process.exit(1);
+  }
+  console.log('✓ Demo environment configuration checks passed');
+}
+
 if (isProduction && !isDemoMode) {
   const requiredEnvVars = [
     'DATABASE_URL',
     'SESSION_SECRET',
     'PHI_ENCRYPTION_KEY',
     'ALLOWED_ORIGINS',
-    'SENTRY_DSN',
+    // Error reporting is required in production; the demo environment
+    // runs without it.
+    ...(isDemoEnv ? [] : ['SENTRY_DSN']),
   ];
 
   const missingVars = requiredEnvVars.filter(v => !process.env[v]);
@@ -477,6 +495,20 @@ app.use((req, res, next) => {
 
 (async () => {
   try {
+    // Demo environment: check the database before anything touches it.
+    // seedDatabase() below alters tables, so this has to come first.
+    if (isDemoEnv) {
+      try {
+        const { getPool } = await import("./db");
+        const pool = await getPool();
+        await assertDemoDatabase((text) => pool.query(text));
+        console.log('✓ Demo environment database check passed');
+      } catch (error) {
+        console.error(`FATAL: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+      }
+    }
+
     // Initialize database with seed data
     await seedDatabase();
 

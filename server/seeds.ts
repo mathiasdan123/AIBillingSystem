@@ -4,6 +4,7 @@ import { ANTHEM_CROSSWALK_ROWS } from "./data/anthemCrosswalk";
 import { practices, cptCodes, icd10Codes, insurances, users, payerCrosswalk } from "@shared/schema";
 import { sql } from "drizzle-orm";
 import { hashPassword } from "./services/passwordService";
+import { isDemoEnvironment } from "./services/demoEnvironment";
 
 /**
  * Seed realistic practice history: appointments, claims, sessions, SOAP notes, payments.
@@ -1223,10 +1224,19 @@ export async function seedDatabase(options?: { force?: boolean }) {
 
     // Ensure a practice exists FIRST — everything else depends on having a practice ID
     let practiceId: number;
+    // The demo environment's database may hold demo practices only, and its
+    // one practice is created by the demo sign-in. So on an empty demo
+    // database no sample practice is created here, and the steps below that
+    // need one are skipped.
+    let skipSamplePractice = false;
     const existingPractice = await db.execute(sql`SELECT id FROM practices LIMIT 1`);
     if (existingPractice.rows && existingPractice.rows.length > 0) {
       practiceId = parseInt(existingPractice.rows[0].id as string, 10);
       console.log(`Using existing practice (id: ${practiceId})`);
+    } else if (isDemoEnvironment()) {
+      skipSamplePractice = true;
+      practiceId = -1; // never used: every step that reads it is skipped
+      console.log("Demo environment — no sample practice created; the demo practice is created at demo sign-in");
     } else {
       const [practice] = await db.insert(practices).values({
         name: "Healing Hands Occupational Therapy",
@@ -1240,7 +1250,9 @@ export async function seedDatabase(options?: { force?: boolean }) {
       console.log(`Created sample practice (id: ${practiceId})`);
     }
 
-    if (!isProduction) {
+    if (skipSamplePractice) {
+      console.log("Demo environment — skipping sample user seeding");
+    } else if (!isProduction) {
       const demoAdminPassword = process.env.DEMO_ADMIN_PASSWORD || 'demo1234';
       const demoReviewerPassword = process.env.DEMO_REVIEWER_PASSWORD || 'TherapyDemo2024#';
 
@@ -1292,7 +1304,9 @@ export async function seedDatabase(options?: { force?: boolean }) {
     // Seed demo patients only if none exist
     const existingPatientCount = await db.execute(sql`SELECT COUNT(*) as count FROM patients WHERE deleted_at IS NULL`);
     const activePatients = parseInt(existingPatientCount.rows[0]?.count || '0', 10);
-    if ((options?.force || !isProduction) && activePatients === 0) {
+    if (skipSamplePractice) {
+      // Nothing to attach sample patients to.
+    } else if ((options?.force || !isProduction) && activePatients === 0) {
       console.log("No patients found — seeding demo patients...");
       const demoPatients = [
         { fn: 'Mason', ln: 'Hartwell', dob: '2019-06-12', email: 'diana.hartwell@example.net', phone: '(555) 814-2937', addr: '1204 Sycamore Blvd, Brookfield, IL 60513', ins: 'Blue Cross Blue Shield', insId: 'BCBS7741928035', pol: 'GHP-88201-A', grp: 'BX-4410' },
