@@ -309,9 +309,8 @@ async function runSemanticJudge(client: Anthropic, note: FinalNote, judgeContext
   const userPrompt = `INPUT PROVIDED TO THE NOTE-GENERATING PIPELINE:\n${judgeContext}\n\nFINAL NOTE (after production backstops already ran):\nSUBJECTIVE: ${note.subjective}\n\nOBJECTIVE: ${note.objective}\n\nASSESSMENT: ${note.assessment}\n\nPLAN: ${note.plan}\n\nBILLING TEXT (code rationales shown to the provider):\n${note.billingText}`;
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-5',
     max_tokens: 1500,
-    temperature: 0,
     system: PIPELINE_JUDGE_SYSTEM_PROMPT + '\n\nRespond with ONLY the JSON object, no markdown fencing or commentary.',
     messages: [{ role: 'user', content: userPrompt }],
   });

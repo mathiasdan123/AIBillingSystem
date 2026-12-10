@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { createAiClient, isAiConfigured } from './aiProvider';
+import { createAiClient, isAiConfigured, useBedrock } from './aiProvider';
 import { storage } from "../storage";
 import { assertPhiAiAllowed } from "../utils/phiAiGuard";
 import logger from "./logger";
@@ -12,6 +12,28 @@ import {
   normalizeActivityCptPairings,
   reconcileCptCodesWithPairings,
 } from "@shared/activityCpt";
+
+/**
+ * Model and sampling settings for the note-generation request, by provider.
+ *
+ * Bedrock: unchanged. The first-party ID below is rewritten to this account's
+ * inference profile by aiProvider, and the request keeps temperature 0.5.
+ * Why 0.5: a 0.2 trial (2026-11-04) did not make code choices repeatable
+ * (identical inputs still split 97530/97112/97110 across samples) and
+ * coincided with more continuity padding in CASE A plans, so the
+ * known-passing value stays. Repeatability is handled by the
+ * conservative-default rule and the rationale backstops instead.
+ *
+ * Direct API: claude-sonnet-4-5 was retired there on 2026-11-30, so the
+ * request names claude-sonnet-5-5. That model rejects non-default sampling
+ * settings, so no temperature is sent.
+ */
+export function soapModelSettings(): { model: string; temperature?: number } {
+  if (useBedrock()) {
+    return { model: "claude-sonnet-4-5", temperature: 0.5 };
+  }
+  return { model: "claude-sonnet-5-5" };
+}
 
 // Lazy initialization of Anthropic client (only when API key is present)
 let anthropicClient: Anthropic | null = null;
@@ -399,7 +421,7 @@ export async function generateSoapNoteAndBilling(
     // timeout. Streaming gives us continuous progress signals and faster
     // failure on real errors.
     const stream = client.messages.stream({
-      model: "claude-sonnet-4-5",
+      ...soapModelSettings(),
       // Latency is driven by tokens GENERATED, not this ceiling — the model
       // stops at end_turn when the note is complete (~1300-1400 tokens for a
       // typical note; more for a clinically rich session). Keep the ceiling
@@ -409,12 +431,6 @@ export async function generateSoapNoteAndBilling(
       // it's written, not from a tight cap. See the audit notes in
       // adversarial review.
       max_tokens: 6000,
-      // 0.5. A 0.2 trial (2026-11-04) did not make code choices repeatable
-      // (identical inputs still split 97530/97112/97110 across samples) and
-      // coincided with more continuity padding in CASE A plans, so the
-      // known-passing value stays. Repeatability is handled by the
-      // conservative-default rule and the rationale backstops instead.
-      temperature: 0.5,
       system:
         systemPrompt +
         "\n\nRespond with ONLY a valid JSON object, no markdown fencing or commentary.",
