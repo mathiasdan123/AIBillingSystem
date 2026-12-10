@@ -30,7 +30,22 @@ export function setStaticCacheHeaders(res: Response, filepath: string): void {
   }
 }
 
-export function serveStatic(app: Express, distPath = path.resolve(import.meta.dirname, "public")) {
+/** Marks the page shell as served by the demo environment; read by the client before it starts. */
+export const DEMO_SHELL_META = '<meta name="app-environment" content="demo" />';
+
+/** The page shell with the demo marker placed first in <head>. */
+export function markShellAsDemo(html: string): string {
+  if (html.includes(DEMO_SHELL_META)) return html;
+  const marked = html.replace(/<head(\s[^>]*)?>/i, (head) => `${head}\n    ${DEMO_SHELL_META}`);
+  if (marked === html) throw new Error("The page shell has no <head>, so it cannot be marked as demo");
+  return marked;
+}
+
+export function serveStatic(
+  app: Express,
+  distPath = path.resolve(import.meta.dirname, "public"),
+  options: { demo?: boolean } = {},
+) {
 
   if (!fs.existsSync(distPath)) {
     throw new Error(
@@ -46,6 +61,9 @@ export function serveStatic(app: Express, distPath = path.resolve(import.meta.di
   app.use(
     express.static(distPath, {
       setHeaders: setStaticCacheHeaders,
+      // In the demo environment the shell is never served straight from
+      // disk: "/" falls through to the marked shell below.
+      index: options.demo ? false : undefined,
     }),
   );
 
@@ -53,7 +71,8 @@ export function serveStatic(app: Express, distPath = path.resolve(import.meta.di
   // cached, or users keep loading a stale shell that points at old bundles.
   // The shell is read once here: the build output does not change while the
   // process runs, so the fallback does no file-system work per request.
-  const shell = fs.readFileSync(path.resolve(distPath, "index.html"));
+  const shellFile = fs.readFileSync(path.resolve(distPath, "index.html"));
+  const shell = options.demo ? Buffer.from(markShellAsDemo(shellFile.toString("utf8")), "utf8") : shellFile;
   app.use("*", (_req, res) => {
     res.setHeader("Cache-Control", NO_CACHE);
     res.type("html").send(shell);

@@ -3,11 +3,14 @@ import { redactSensitiveUrl, redactTransactionName } from "@shared/redactSensiti
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { installChunkReloadListener } from "./lib/chunkReloadGuard";
+import { isBrowserErrorReportingEnabled } from "./lib/appEnvironment";
 import "./index.css";
 import "./i18n"; // Initialize i18n before rendering
 
-// Initialize Sentry for frontend error tracking (optional — no-ops if DSN is not set)
-if (import.meta.env.VITE_SENTRY_DSN) {
+// Initialize Sentry for frontend error tracking (optional — no-ops if DSN is not set).
+// Never on a page served by the demo environment: the DSN is fixed when the
+// client is built, and the same build is served everywhere.
+if (isBrowserErrorReportingEnabled(import.meta.env.VITE_SENTRY_DSN)) {
   Sentry.init({
     dsn: import.meta.env.VITE_SENTRY_DSN,
     environment: import.meta.env.MODE,

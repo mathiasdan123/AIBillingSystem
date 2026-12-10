@@ -1,0 +1,484 @@
+/**
+ * Demo-environment startup against a REAL PostgreSQL, through the REAL
+ * entry point.
+ *
+ * The unit tests in demoEnvironmentGuard.test.ts cover the checks as
+ * functions. This suite covers the wiring: it starts server/index.ts as its
+ * own process, the way it runs when deployed, against scratch databases, and
+ * looks at what the process did -- its exit code, what it printed, whether
+ * it ever listened, and what is in the database afterwards.
+ *
+ * Self-skips unless DEMO_STARTUP_DATABASE_URL is set. That URL is a
+ * maintenance connection (for example .../postgres) for a role that may
+ * create databases; the suite creates its own uniquely named scratch
+ * databases and drops them again. CI provides a postgres service.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawn, execFileSync, type ChildProcess } from 'child_process';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import http from 'http';
+import net from 'net';
+import { tmpdir } from 'os';
+import path from 'path';
+import { Client } from 'pg';
+
+const ADMIN_URL = process.env.DEMO_STARTUP_DATABASE_URL ?? '';
+const run = ADMIN_URL ? describe : describe.skip;
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const RUN_ID = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+const SENTRY_HOST = 'ingest.sentry.io';
+
+// ---------------------------------------------------------------------------
+// Scratch databases
+// ---------------------------------------------------------------------------
+const created: string[] = [];
+let schemaStatements: string[] = [];
+
+function urlFor(database: string): string {
+  const url = new URL(ADMIN_URL);
+  url.pathname = `/${database}`;
+  return url.toString();
+}
+
+async function withClient<T>(url: string, fn: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end();
+  }
+}
+
+async function createDatabase(label: string, options: { schema: boolean }): Promise<string> {
+  const name = `demo_startup_${RUN_ID}_${label}`;
+  await withClient(ADMIN_URL, (admin) => admin.query(`CREATE DATABASE ${name}`));
+  created.push(name);
+  const url = urlFor(name);
+  if (options.schema) {
+    await withClient(url, async (client) => {
+      for (const statement of schemaStatements) await client.query(statement);
+    });
+  }
+  return url;
+}
+
+const scalar = (url: string, sql: string) =>
+  withClient(url, async (client) => Number((await client.query(sql)).rows[0].n));
+
+const publicTableCount = (url: string) =>
+  scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'");
+
+// ---------------------------------------------------------------------------
+// A stand-in for the error tracker: counts every request it receives.
+// ---------------------------------------------------------------------------
+function startIngest(): Promise<{ dsn: string; requests: () => number; close: () => Promise<void> }> {
+  return new Promise((resolve) => {
+    let count = 0;
+    const server = http.createServer((req, res) => {
+      count += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as net.AddressInfo;
+      resolve({
+        dsn: `http://0123456789abcdef0123456789abcdef@127.0.0.1:${port}/42`,
+        requests: () => count,
+        close: () => new Promise<void>((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as net.AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The server, started the way it is deployed: its own process, its own
+// environment. Nothing from this machine's environment is passed through
+// except what a process needs to run at all.
+// ---------------------------------------------------------------------------
+interface Boot {
+  port: number;
+  output: () => string;
+  exited: Promise<number | null>;
+  waitForHealth: (timeoutMs?: number) => Promise<{ status: number; body: any } | null>;
+  everListened: () => boolean;
+  stop: () => Promise<void>;
+}
+
+const running: ChildProcess[] = [];
+
+async function boot(env: Record<string, string>): Promise<Boot> {
+  const port = await freePort();
+  let output = '';
+  const child = spawn(process.execPath, ['--import=tsx', 'server/index.ts'], {
+    cwd: REPO_ROOT,
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: process.env.HOME ?? '',
+      TZ: 'UTC',
+      PORT: String(port),
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  running.push(child);
+  child.stdout!.on('data', (chunk) => { output += chunk.toString(); });
+  child.stderr!.on('data', (chunk) => { output += chunk.toString(); });
+  let exitCode: number | null | undefined;
+  const exited = new Promise<number | null>((resolve) => {
+    child.on('exit', (code) => { exitCode = code; resolve(code); });
+  });
+
+  const health = (): Promise<{ status: number; body: any } | null> =>
+    new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/api/health', timeout: 3000 }, (res) => {
+        let text = '';
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => {
+          try { resolve({ status: res.statusCode ?? 0, body: JSON.parse(text) }); } catch { resolve({ status: res.statusCode ?? 0, body: null }); }
+        });
+      });
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+    });
+
+  return {
+    port,
+    output: () => output,
+    exited,
+    everListened: () => /serving on port/.test(output),
+    async waitForHealth(timeoutMs = 90_000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && exitCode === undefined) {
+        const answer = await health();
+        if (answer) return answer;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return null;
+    },
+    async stop() {
+      if (exitCode !== undefined) return;
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+      await exited;
+      clearTimeout(timer);
+    },
+  };
+}
+
+function fetchText(port: number, urlPath: string, init: { method?: string; body?: string } = {}) {
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        method: init.method ?? 'GET',
+        headers: init.body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(init.body) } : {},
+        timeout: 60_000,
+      },
+      (res) => {
+        let text = '';
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, text }));
+      },
+    );
+    req.on('error', reject);
+    if (init.body) req.write(init.body);
+    req.end();
+  });
+}
+
+run('demo environment startup (real entry point, real Postgres)', () => {
+  let clientDir = '';
+  let ingest: Awaited<ReturnType<typeof startIngest>>;
+  let adminHost = '';
+
+  /** What every production-mode start needs, whichever environment it is. */
+  const baseEnv = (databaseUrl: string): Record<string, string> => ({
+    NODE_ENV: 'production',
+    DATABASE_URL: databaseUrl,
+    SESSION_SECRET: 'startup-integration-session-secret-0123456789',
+    PHI_ENCRYPTION_KEY: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    AI_PROVIDER: 'bedrock',
+    AWS_REGION: 'us-east-1',
+    CLIENT_BUILD_DIR: clientDir,
+    DISABLE_SCHEDULER: '1',
+    // Configured in EVERY start below, demo included, so that "nothing was
+    // sent" always means "was not sent although it could have been".
+    SENTRY_DSN: ingest.dsn,
+  });
+
+  const productionEnv = (databaseUrl: string) => ({
+    ...baseEnv(databaseUrl),
+    ALLOWED_ORIGINS: 'https://app.example.test',
+  });
+
+  const demoEnv = (databaseUrl: string) => ({
+    ...baseEnv(databaseUrl),
+    DEMO_ENVIRONMENT: 'true',
+    DEMO_DATABASE_HOST: adminHost,
+    APP_URL: 'https://demo.example.test',
+    ALLOWED_ORIGINS: 'https://demo.example.test',
+    DEMO_LOGIN_ENABLED: 'true',
+    DEMO_ADMIN_PASSWORD: 'startup-integration-demo-password',
+    DEMO_REVIEWER_PASSWORD: 'startup-integration-reviewer-password',
+  });
+
+  beforeAll(async () => {
+    adminHost = new URL(ADMIN_URL).hostname.toLowerCase();
+
+    // Schema from shared/schema.ts, generated once and applied per database.
+    const out = mkdtempSync(path.join(tmpdir(), 'demo-startup-schema-'));
+    execFileSync('npx', ['drizzle-kit', 'generate', '--dialect', 'postgresql', '--schema', 'shared/schema.ts', '--out', out], {
+      cwd: REPO_ROOT,
+      stdio: 'pipe',
+      timeout: 180_000,
+    });
+    const sqlFile = readdirSync(out).find((file) => file.endsWith('.sql'));
+    if (!sqlFile) throw new Error(`drizzle-kit generate produced no SQL in ${out}`);
+    schemaStatements = readFileSync(path.join(out, sqlFile), 'utf8')
+      .split('--> statement-breakpoint')
+      .map((statement) => statement.trim())
+      .filter(Boolean);
+
+    // A minimal built client: the server only needs a page shell to serve.
+    clientDir = mkdtempSync(path.join(tmpdir(), 'demo-startup-client-'));
+    mkdirSync(path.join(clientDir, 'assets'));
+    writeFileSync(
+      path.join(clientDir, 'index.html'),
+      '<!DOCTYPE html>\n<html lang="en">\n  <head>\n    <meta charset="UTF-8" />\n    <title>shell</title>\n  </head>\n  <body><div id="root"></div></body>\n</html>\n',
+    );
+
+    ingest = await startIngest();
+  }, 240_000);
+
+  afterAll(async () => {
+    for (const child of running) {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+    await ingest?.close();
+    await withClient(ADMIN_URL, async (admin) => {
+      for (const name of created) {
+        await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+      }
+    });
+  }, 60_000);
+
+  it('a migrated, empty demo database starts, restarts, and never gains a practice that is not a demo practice', async () => {
+    const url = await createDatabase('empty', { schema: true });
+    const sentBefore = ingest.requests();
+    const nonDemo = () => scalar(url, 'SELECT count(*)::int AS n FROM practices WHERE is_demo IS NOT TRUE');
+    const total = () => scalar(url, 'SELECT count(*)::int AS n FROM practices');
+
+    // First start.
+    const first = await boot(demoEnv(url));
+    const firstHealth = await first.waitForHealth();
+    expect(firstHealth, first.output()).not.toBeNull();
+    expect(firstHealth!.status).toBe(200);
+    expect(firstHealth!.body.environment).toBe('demo');
+    expect(first.output()).toMatch(/Demo environment configuration checks passed/);
+    expect(first.output()).toMatch(/Demo environment database check passed/);
+    expect(first.output()).toMatch(/no sample practice created/);
+    expect(await total()).toBe(0);
+
+    // The page shell is marked as demo, and pages may not reach the error tracker.
+    const page = await fetchText(first.port, '/');
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('<meta name="app-environment" content="demo" />');
+    expect(String(page.headers['content-security-policy'])).not.toContain(SENTRY_HOST);
+    await first.stop();
+
+    // Restart on the same database.
+    const second = await boot(demoEnv(url));
+    const secondHealth = await second.waitForHealth();
+    expect(secondHealth, second.output()).not.toBeNull();
+    expect(secondHealth!.status).toBe(200);
+    expect(await total()).toBe(0);
+
+    // The demo sign-in creates the one practice this database may hold.
+    const login = await fetchText(second.port, '/api/demo-login', { method: 'POST', body: '{}' });
+    expect(login.status, login.text).toBe(200);
+    expect(await total()).toBe(1);
+    expect(await nonDemo()).toBe(0);
+    await second.stop();
+
+    // Restart with the demo practice present: still accepted.
+    const third = await boot(demoEnv(url));
+    const thirdHealth = await third.waitForHealth();
+    expect(thirdHealth, third.output()).not.toBeNull();
+    expect(thirdHealth!.status).toBe(200);
+    expect(thirdHealth!.body.environment).toBe('demo');
+    expect(await total()).toBe(1);
+    expect(await nonDemo()).toBe(0);
+    await third.stop();
+
+    // Three starts with a DSN configured, and nothing went to the tracker.
+    expect(ingest.requests() - sentBefore).toBe(0);
+  }, 420_000);
+
+  it('a database holding a practice that is not a demo practice is refused before seeding or listening', async () => {
+    const url = await createDatabase('nondemo', { schema: true });
+    await withClient(url, (client) =>
+      client.query("INSERT INTO practices (name, is_demo) VALUES ('Fixture Practice (not demo)', false)"),
+    );
+    const cptBefore = await scalar(url, 'SELECT count(*)::int AS n FROM cpt_codes');
+    const sentBefore = ingest.requests();
+
+    const attempt = await boot(demoEnv(url));
+    const code = await attempt.exited;
+
+    expect(code, attempt.output()).toBe(1);
+    expect(attempt.output()).toMatch(/holds a practice that is not a demo practice/);
+    // Never reached the seeder...
+    expect(attempt.output()).not.toMatch(/Schema migrations complete|Using existing practice|sample practice/);
+    expect(await scalar(url, 'SELECT count(*)::int AS n FROM cpt_codes')).toBe(cptBefore);
+    expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices')).toBe(1);
+    // ...and never listened.
+    expect(attempt.everListened()).toBe(false);
+    expect(ingest.requests() - sentBefore).toBe(0);
+  }, 180_000);
+
+  it('a database with no schema is refused: no start, no health answer, nothing created', async () => {
+    const url = await createDatabase('noschema', { schema: false });
+    expect(await publicTableCount(url)).toBe(0);
+
+    const attempt = await boot(demoEnv(url));
+    const health = await attempt.waitForHealth(60_000); // returns null once the process has exited
+    const code = await attempt.exited;
+
+    expect(health, attempt.output()).toBeNull();
+    expect(code).toBe(1);
+    expect(attempt.output()).toMatch(/has no schema yet/);
+    expect(attempt.everListened()).toBe(false);
+    expect(await publicTableCount(url)).toBe(0);
+  }, 180_000);
+
+  it('with the switch off, startup is as before: sample practice seeded, reporting on, no demo marker', async () => {
+    const url = await createDatabase('off', { schema: true });
+
+    const server = await boot(productionEnv(url));
+    const health = await server.waitForHealth();
+    expect(health, server.output()).not.toBeNull();
+    expect(health!.status).toBe(200);
+    expect(health!.body.environment).toBe('production');
+    expect(server.output()).not.toMatch(/Demo environment/);
+    expect(server.output()).toMatch(/Sentry error tracking initialized/);
+
+    // The seeder still creates its sample practice, which is not a demo practice.
+    expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices')).toBe(1);
+    expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices WHERE is_demo IS NOT TRUE')).toBe(1);
+
+    const page = await fetchText(server.port, '/');
+    expect(page.status).toBe(200);
+    expect(page.text).not.toContain('app-environment');
+    expect(String(page.headers['content-security-policy'])).toContain(SENTRY_HOST);
+
+    // Demo sign-in stays off unless it is switched on.
+    const login = await fetchText(server.port, '/api/demo-login', { method: 'POST', body: '{}' });
+    expect(login.status).toBe(404);
+    await server.stop();
+  }, 240_000);
+
+  describe('error reporting', () => {
+    // The same failure in both environments: the built client is missing, so
+    // startup fails after the checks and reaches the path that reports a
+    // fatal startup error. With the switch off that report is sent (which
+    // proves this test can see a send). In demo, with the same DSN, it is not.
+    const missingClient = () => path.join(clientDir, 'does-not-exist');
+
+    it('control: with the switch off, a startup failure is reported', async () => {
+      const url = await createDatabase('report_off', { schema: true });
+      const sentBefore = ingest.requests();
+
+      const attempt = await boot({ ...productionEnv(url), CLIENT_BUILD_DIR: missingClient() });
+      const code = await attempt.exited;
+
+      expect(code, attempt.output()).toBe(1);
+      expect(attempt.output()).toMatch(/Fatal startup error/);
+      expect(ingest.requests() - sentBefore).toBeGreaterThan(0);
+    }, 180_000);
+
+    it('demo: the same failure with the same DSN sends nothing', async () => {
+      const url = await createDatabase('report_demo', { schema: true });
+      const sentBefore = ingest.requests();
+
+      const attempt = await boot({ ...demoEnv(url), CLIENT_BUILD_DIR: missingClient() });
+      const code = await attempt.exited;
+
+      expect(code, attempt.output()).toBe(1);
+      expect(attempt.output()).toMatch(/Fatal startup error/);
+      expect(attempt.output()).toMatch(/Error reporting is off in the demo environment/);
+      expect(attempt.output()).not.toMatch(/Sentry error tracking initialized/);
+      // Give a late send every chance to arrive before counting.
+      await new Promise((r) => setTimeout(r, 3000));
+      expect(ingest.requests() - sentBefore).toBe(0);
+    }, 180_000);
+  });
+
+  describe('schema push', () => {
+    const runNode = (args: string[], env: Record<string, string>) =>
+      new Promise<{ code: number | null; output: string }>((resolve) => {
+        const child = spawn(args[0], args.slice(1), {
+          cwd: REPO_ROOT,
+          env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let output = '';
+        child.stdout!.on('data', (chunk) => { output += chunk.toString(); });
+        child.stderr!.on('data', (chunk) => { output += chunk.toString(); });
+        child.on('exit', (code) => resolve({ code, output }));
+      });
+    const guard = (env: Record<string, string>) =>
+      runNode([process.execPath, '--import=tsx', 'server/demoMigrationGuard.ts'], env);
+
+    it('the pre-migration check passes on a demo database with no schema yet', async () => {
+      const url = await createDatabase('guard_new', { schema: false });
+      const result = await guard(demoEnv(url));
+      expect(result.code, result.output).toBe(0);
+      expect(result.output).toMatch(/Demo pre-migration check passed/);
+    }, 120_000);
+
+    it('the pre-migration check refuses a database holding a practice that is not a demo practice', async () => {
+      const url = await createDatabase('guard_nondemo', { schema: true });
+      await withClient(url, (client) => client.query("INSERT INTO practices (name, is_demo) VALUES ('Fixture', false)"));
+      const result = await guard(demoEnv(url));
+      expect(result.code, result.output).toBe(1);
+      expect(result.output).toMatch(/not a demo practice/);
+    }, 120_000);
+
+    it('the pre-migration check refuses a host other than the one named for the demo, and refuses to run outside demo', async () => {
+      const url = await createDatabase('guard_host', { schema: false });
+      const wrongHost = await guard({ ...demoEnv(url), DEMO_DATABASE_HOST: 'some-other-host.example.test' });
+      expect(wrongHost.code, wrongHost.output).toBe(1);
+      expect(wrongHost.output).toMatch(/DEMO_DATABASE_HOST/);
+
+      const outsideDemo = await guard(productionEnv(url));
+      expect(outsideDemo.code, outsideDemo.output).toBe(1);
+      expect(outsideDemo.output).toMatch(/demo environment only/);
+    }, 120_000);
+
+    it('a schema push in the demo environment that skipped the check is refused and creates nothing', async () => {
+      const url = await createDatabase('push_unguarded', { schema: false });
+      const result = await runNode(['npx', 'drizzle-kit', 'push', '--force'], demoEnv(url));
+      expect(result.code, result.output).not.toBe(0);
+      expect(result.output).toMatch(/db:push:demo/);
+      expect(await publicTableCount(url)).toBe(0);
+    }, 180_000);
+  });
+});

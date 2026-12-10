@@ -93,6 +93,19 @@ jobs:
           TIMEZONE: America/New_York
         run: npm run test:demo-provision
 
+      # Demo-environment startup through the real entry point: the server is
+      # started as its own process against scratch databases (created and
+      # dropped by the suite), and the suite checks what it did -- a clean
+      # demo database starts and restarts, a database holding a practice that
+      # is not a demo practice or no schema is refused before seeding or
+      # listening, startup is unchanged with the switch off, nothing is sent
+      # to the error tracker from demo, and a demo schema push is refused
+      # without its pre-migration check. Self-skips without this variable.
+      - name: Demo environment startup against real Postgres
+        env:
+          DEMO_STARTUP_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: npm run test:demo-startup
+
       # The claim population behind the paid and denial rates (dashboard, Claims
       # page summary, Daily Insights) against the same Postgres service, in its
       # own schema. Self-skips without the variable, so `npm test` needs no

@@ -14,7 +14,11 @@
  *   - assertDemoDatabase() checks the database itself: every practice in it
  *     must be a demo practice. An empty database passes.
  *
- * Both run before the server seeds, migrates or listens (server/index.ts).
+ * At server start both run before anything is seeded or served
+ * (server/index.ts). They do NOT run as part of a schema push: that is a
+ * separate command, guarded by server/demoMigrationGuard.ts, which must
+ * pass before any schema push in the demo environment (`npm run
+ * db:push:demo`; drizzle.config.ts refuses a demo push that skipped it).
  * Messages name variables, never their values.
  */
 
@@ -108,6 +112,20 @@ export function demoEnvironmentConfigProblems(env: NodeJS.ProcessEnv = process.e
     problems.push(`DATABASE_URL does not point at the host named by ${DEMO_DATABASE_HOST_ENV_VAR}`);
   }
 
+  // A schema push connects through DIRECT_URL when it is set, so that has
+  // to be the same demo host too.
+  const directUrl = String(env.DIRECT_URL ?? '').trim();
+  if (directUrl) {
+    const directHost = databaseHostOf(directUrl);
+    if (!directHost) {
+      problems.push('DIRECT_URL is not a readable connection string');
+    } else if (isProductionDatabaseHost(directHost)) {
+      problems.push('DIRECT_URL points at the production database');
+    } else if (expectedHost && directHost !== expectedHost) {
+      problems.push(`DIRECT_URL does not point at the host named by ${DEMO_DATABASE_HOST_ENV_VAR}`);
+    }
+  }
+
   // Nothing that reaches outside the environment.
   for (const name of DEMO_FORBIDDEN_ENV_VARS) {
     if (String(env[name] ?? '').trim() !== '') {
@@ -158,18 +176,30 @@ const UNDEFINED_TABLE = '42P01';
 /**
  * Refuse a database that holds anything but demo practices.
  *
- * Passes when the practices table is empty, or does not exist yet (a new
- * database before its first schema push). Any other failure to read it is
- * treated as a refusal: when the answer is unknown the process does not start.
+ * Passes when the practices table is empty. A database with no practices
+ * table at all is refused: the server must not start, or report itself
+ * healthy, on a schema that was never created. The one caller that may
+ * accept it is the check that runs BEFORE the first schema push
+ * (allowMissingSchema), where an empty database is the expected state.
+ * Any other failure to read the table is a refusal: when the answer is
+ * unknown the process does not go on.
  */
-export async function assertDemoDatabase(query: DemoGuardQuery): Promise<void> {
+export async function assertDemoDatabase(
+  query: DemoGuardQuery,
+  options: { allowMissingSchema?: boolean } = {},
+): Promise<void> {
   let rows: Array<Record<string, unknown>>;
   try {
     ({ rows } = await query(
       'SELECT COUNT(*) FILTER (WHERE is_demo IS NOT TRUE)::int AS non_demo FROM practices',
     ));
   } catch (error) {
-    if ((error as { code?: string } | null)?.code === UNDEFINED_TABLE) return;
+    if ((error as { code?: string } | null)?.code === UNDEFINED_TABLE) {
+      if (options.allowMissingSchema) return;
+      throw new Error(
+        'Demo environment: this database has no schema yet. Run the demo schema push before starting the server.',
+      );
+    }
     throw new Error('Demo environment: the database could not be checked, so the process will not start');
   }
   // Only a plain count is an answer: null, a missing column or text is not

@@ -121,6 +121,29 @@ describe('demoEnvironmentConfigProblems', () => {
     });
   });
 
+  describe('DIRECT_URL (the connection a schema push uses)', () => {
+    it('accepts the demo host', () => {
+      expect(
+        demoEnvironmentConfigProblems(validDemoEnv({ DIRECT_URL: `postgresql://u:${MARKER}@${DEMO_HOST}:5432/therapybill` })),
+      ).toEqual([]);
+    });
+
+    it('refuses the production database', () => {
+      expect(
+        demoEnvironmentConfigProblems(validDemoEnv({ DIRECT_URL: `postgresql://u:${MARKER}@${PROD_HOST}:5432/therapybill` })),
+      ).toEqual(['DIRECT_URL points at the production database']);
+    });
+
+    it('refuses any other host, and an unreadable value', () => {
+      expect(
+        demoEnvironmentConfigProblems(validDemoEnv({ DIRECT_URL: `postgresql://u:${MARKER}@elsewhere.example.com/x` })),
+      ).toEqual(['DIRECT_URL does not point at the host named by DEMO_DATABASE_HOST']);
+      expect(demoEnvironmentConfigProblems(validDemoEnv({ DIRECT_URL: 'nonsense' }))).toEqual([
+        'DIRECT_URL is not a readable connection string',
+      ]);
+    });
+  });
+
   describe('outbound credentials', () => {
     it.each([...DEMO_FORBIDDEN_ENV_VARS])('refuses %s', (name) => {
       expect(demoEnvironmentConfigProblems(validDemoEnv({ [name]: MARKER }))).toEqual([
@@ -234,9 +257,29 @@ describe('assertDemoDatabase', () => {
     expect(asked).toMatch(/FROM practices/);
   });
 
-  it('passes on a new database whose practices table does not exist yet', async () => {
+  describe('a database with no practices table', () => {
     const missingTable = Object.assign(new Error('relation "practices" does not exist'), { code: '42P01' });
-    await expect(assertDemoDatabase(async () => { throw missingTable; })).resolves.toBeUndefined();
+    const noSchema = async () => { throw missingTable; };
+
+    it('is refused at server start: an uninitialized schema is not a healthy demo', async () => {
+      await expect(assertDemoDatabase(noSchema)).rejects.toThrow(/no schema yet/);
+      await expect(assertDemoDatabase(noSchema, {})).rejects.toThrow(/no schema yet/);
+      await expect(assertDemoDatabase(noSchema, { allowMissingSchema: false })).rejects.toThrow(/no schema yet/);
+    });
+
+    it('is accepted only by the check that runs before the first schema push', async () => {
+      await expect(assertDemoDatabase(noSchema, { allowMissingSchema: true })).resolves.toBeUndefined();
+    });
+
+    it('allowing a missing schema does not allow anything else', async () => {
+      await expect(assertDemoDatabase(async () => ({ rows: [{ non_demo: 1 }] }), { allowMissingSchema: true })).rejects.toThrow(
+        /not a demo practice/,
+      );
+      const failure = Object.assign(new Error('down'), { code: 'ECONNREFUSED' });
+      await expect(assertDemoDatabase(async () => { throw failure; }, { allowMissingSchema: true })).rejects.toThrow(
+        /could not be checked/,
+      );
+    });
   });
 
   it('refuses when the database cannot be read for any other reason', async () => {
