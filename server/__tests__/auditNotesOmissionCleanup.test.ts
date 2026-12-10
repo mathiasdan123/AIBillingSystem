@@ -50,7 +50,8 @@ vi.mock('../services/aiProvider', () => ({
 import logger from '../services/logger';
 import {
   SUBJECTIVE_PLACEHOLDER,
-  auditNoteAfterCleanup,
+  cleanAuditNote,
+  isOmissionStub,
   generateSoapNoteAndBilling,
   hasUnsupportedDocumentationDenialClause,
   isOmissionOnlyRemainder,
@@ -136,13 +137,13 @@ describe('the documentation-denial pattern covers "entered"', () => {
   });
 });
 
-describe('auditNoteAfterCleanup', () => {
+describe('cleanAuditNote', () => {
   beforeEach(() => {
     vi.spyOn(logger, 'warn').mockImplementation(() => undefined as any);
   });
   afterEach(() => vi.restoreAllMocks());
 
-  const clean = (entry: string) => auditNoteAfterCleanup(entry, stripUnsupportedDocumentationDenialClause(entry));
+  const clean = (entry: string) => cleanAuditNote(entry, stripUnsupportedDocumentationDenialClause);
 
   it.each([...P4_FAILING, ...P4_WARNED])('drops: %s', (entry) => {
     expect(clean(entry)).toBeNull();
@@ -174,7 +175,7 @@ describe('auditNoteAfterCleanup', () => {
   it('a mixed entry with no stub is returned exactly as the cleanup left it', () => {
     const entry = 'Session duration 45 minutes supports 3 timed units.\nNo caregiver report was entered.\nObstacle Course supports 97530.';
     const cleaned = stripUnsupportedDocumentationDenialClause(entry);
-    expect(auditNoteAfterCleanup(entry, cleaned)).toBe(cleaned);
+    expect(clean(entry)).toBe(cleaned);
   });
 
   it.each([...LEGITIMATE_AUDIT_POINTS, ...FALLBACK_AUDIT_NOTES, SUBJECTIVE_PLACEHOLDER])('never drops or alters: %s', (entry) => {
@@ -182,8 +183,8 @@ describe('auditNoteAfterCleanup', () => {
   });
 
   it('does not judge an entry that held no denial sentence, even one that reads like a stub', () => {
-    expect(auditNoteAfterCleanup('None is stated in the note.', 'None is stated in the note.')).toBe('None is stated in the note.');
-    expect(auditNoteAfterCleanup('', '')).toBe('');
+    expect(clean('None is stated in the note.')).toBe('None is stated in the note.');
+    expect(clean('')).toBe('');
   });
 
   it('isOmissionOnlyRemainder: stubs and empties only', () => {
@@ -193,6 +194,74 @@ describe('auditNoteAfterCleanup', () => {
     for (const real of [...LEGITIMATE_AUDIT_POINTS, 'None is stated in the note. Session duration 45 minutes supports 3 timed units.']) {
       expect(isOmissionOnlyRemainder(real), real).toBe(false);
     }
+  });
+
+  describe('a sentence that opens with an absence phrase but carries real content', () => {
+    const EVIDENCE = 'Units were taken from a documented 45-minute session.';
+
+    it('the reported example keeps its billing evidence', () => {
+      expect(clean('No caregiver report was entered; units were taken from a documented 45-minute session.')).toBe(EVIDENCE);
+    });
+
+    it.each([
+      'No caregiver report was entered, and units were taken from a documented 45-minute session.',
+      'No caregiver report was entered for this session; units were taken from a documented 45-minute session.',
+      'No mood/presentation, caregiver report, or home program was entered; units were taken from a documented 45-minute session.',
+      'Caregiver report was not entered, but units were taken from a documented 45-minute session.',
+      'None is stated in the note; units were taken from a documented 45-minute session. No caregiver report was entered.',
+      'No caregiver report was entered. None is stated in the note, and units were taken from a documented 45-minute session.',
+    ])('keeps the substantive clause: %s', (entry) => {
+      expect(clean(entry)).toBe(EVIDENCE);
+    });
+
+    it('keeps real content that comes before the denial in the same sentence', () => {
+      expect(clean('Units were taken from a documented 45-minute session, and the caregiver report was not entered.')).toBe(EVIDENCE);
+    });
+
+    it('still drops an entry whose trailing clause is only another stub or denial', () => {
+      expect(clean('No caregiver report was entered, and none is stated in the note.')).toBeNull();
+      expect(clean('No caregiver report was entered; mood was not recorded.')).toBeNull();
+      expect(clean('No mood/presentation, caregiver report, or home program was entered.')).toBeNull();
+    });
+
+    it('through the real cleanup path, the evidence reaches the final note', async () => {
+      mockStorage.getPatient.mockResolvedValue({ id: 7, practiceId: 1, firstName: 'Mia', lastName: 'Example', dateOfBirth: '2018-01-01' });
+      reply.text = noteWith({
+        auditNotes: ['No caregiver report was entered; units were taken from a documented 45-minute session.'],
+      });
+      const result = await generateSoapNoteAndBilling(baseRequest());
+      expect(result.auditNotes).toEqual([EVIDENCE]);
+    });
+  });
+
+  describe('isOmissionStub is fully anchored', () => {
+    it.each([
+      'None is stated in the note.',
+      'None is stated.',
+      'None was documented in the note',
+      'Nothing was included in this note.',
+      'Neither was entered.',
+      'No subjective content was added.',
+      'No subjective content was added to the note.',
+    ])('stub: %s', (text) => {
+      expect(isOmissionStub(text)).toBe(true);
+    });
+
+    it.each([
+      'None is stated in the note; units were taken from a documented 45-minute session.',
+      'None is stated in the note, and units were taken from a documented 45-minute session.',
+      'None is stated in the note about units, which were taken from a documented 45-minute session.',
+      'Nothing was included beyond the documented 45-minute session that supports 3 timed units.',
+      'No subjective content was added; units were taken from a documented 45-minute session.',
+      'No modifier was added because a single timed code was billed.',
+      'No additional information was entered about the 45-minute session.',
+      'None of the documented activities was entered as an evaluation.',
+      SUBJECTIVE_PLACEHOLDER,
+      ...LEGITIMATE_AUDIT_POINTS,
+      ...FALLBACK_AUDIT_NOTES,
+    ])('not a stub: %s', (text) => {
+      expect(isOmissionStub(text)).toBe(false);
+    });
   });
 });
 
