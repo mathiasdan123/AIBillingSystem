@@ -1,12 +1,13 @@
 # TherapyBill AI - Demo Access
 
+> **Demo login is currently disabled in production** while we prepare a
+> separate, isolated demo environment. There is no public demo URL at the
+> moment. This page will be updated with access details when the new
+> environment is available.
+
+The sections below describe what the demo covers once it is available again.
+
 ## Therapist/Admin Portal
-
-**URL:** https://aibillingsystem-production-e60c.up.railway.app
-
-1. Open the link above
-2. Click **"Login"** in the top right
-3. You'll be logged in as a demo admin with full access
 
 ### What to Explore
 
@@ -24,14 +25,6 @@
 
 ## Patient Portal
 
-**Step 1:** Open this link to get your demo login token:
-https://aibillingsystem-production-e60c.up.railway.app/api/patient-portal/demo-login
-
-**Step 2:** Copy the `portalToken` value from the response
-
-**Step 3:** Go to the Patient Portal:
-https://aibillingsystem-production-e60c.up.railway.app/patient-portal
-
 ### Patient Portal Features
 
 - View upcoming and past appointments
@@ -45,7 +38,9 @@ https://aibillingsystem-production-e60c.up.railway.app/patient-portal
 
 - All data shown is fictional sample data (no real PHI)
 - The system demonstrates HIPAA-compliant workflows
-- AI features include: SOAP note generation, billing code optimization, and denial prediction
+- AI features include: SOAP note generation, billing code accuracy review, and denial prediction
+
+TherapyBill AI assists with billing accuracy by suggesting codes based on clinical documentation. All coding decisions must be reviewed and approved by the treating provider.
 
 ---
 
