@@ -1,3 +1,4 @@
+import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import passport from 'passport';
@@ -331,7 +332,7 @@ router.post('/signup', registrationLimiter, async (req, res) => {
     await storage.setEmailVerificationToken(user.id, verificationToken, verificationExpires);
 
     // Send verification email
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     await sendEmailVerificationEmail(normalizedEmail, {
       verificationUrl: `${baseUrl}/verify-email/${verificationToken}`,
       firstName: firstName.trim() || 'there',
@@ -458,7 +459,7 @@ router.post('/register', registrationLimiter, async (req, res) => {
     await storage.setEmailVerificationToken(user.id, verificationToken, verificationExpires);
 
     // Send verification email
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     await sendEmailVerificationEmail(normalizedEmail, {
       verificationUrl: `${baseUrl}/verify-email/${verificationToken}`,
       firstName: firstName || 'there',
@@ -625,7 +626,7 @@ router.post('/forgot-password', passwordResetLimiter, async (req, res) => {
     await storage.setPasswordResetToken(user.id, resetToken, resetExpires);
 
     // Send reset email
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     await sendPasswordResetEmail(normalizedEmail, {
       resetUrl: `${baseUrl}/reset-password/${resetToken}`,
       firstName: user.firstName || 'there',
@@ -771,7 +772,7 @@ router.post('/resend-verification', authLimiter, async (req, res) => {
     await storage.setEmailVerificationToken(dbUser.id, verificationToken, verificationExpires);
 
     // Send verification email
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     await sendEmailVerificationEmail(dbUser.email!, {
       verificationUrl: `${baseUrl}/verify-email/${verificationToken}`,
       firstName: dbUser.firstName || 'there',

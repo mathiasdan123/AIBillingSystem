@@ -7,6 +7,7 @@
  * - POST /api/daily-report/subscribe — Subscribe email for daily reports
  */
 
+import { appBaseUrlOr } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import { isAuthenticated } from '../replitAuth';
@@ -430,7 +431,7 @@ async function buildDailyReport(practiceId: number, reportDate: Date): Promise<D
 function generateEmailHtml(report: DailyReportData): string {
   const fmt = (n: number) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const pct = (n: number) => n.toFixed(1) + '%';
-  const appUrl = process.env.APP_URL || 'http://localhost:5000';
+  const appUrl = appBaseUrlOr('http://localhost:5000');
 
   const denialColor = report.keyMetrics.denialRate30Day > 10 ? '#dc2626' : '#16a34a';
   const collectionColor = report.keyMetrics.collectionRate30Day < 90 ? '#dc2626' : '#16a34a';

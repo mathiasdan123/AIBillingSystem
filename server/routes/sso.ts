@@ -10,6 +10,7 @@
  * - GET  /api/sso/callback/oidc     - Handle OIDC callback from IdP
  */
 
+import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import * as oidc from 'openid-client';
 import { storage } from '../storage';
@@ -311,7 +312,7 @@ router.get('/login/:practiceId', async (req: Request, res: Response) => {
     session.oidcPracticeId = practiceId;
 
     // Determine callback URL
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     const redirectUri = ssoConfig.callbackUrl || `${baseUrl}/api/sso/callback/oidc`;
 
     // Build the authorization URL with PKCE
@@ -363,7 +364,7 @@ router.get('/callback/oidc', async (req: Request, res: Response) => {
     const oidcConfig = await getOidcConfiguration(ssoConfig);
 
     // Build the current URL for the token exchange
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     const redirectUri = ssoConfig.callbackUrl || `${baseUrl}/api/sso/callback/oidc`;
     const currentUrl = new URL(
       `${redirectUri}?${new URLSearchParams(req.query as Record<string, string>).toString()}`

@@ -204,6 +204,15 @@ describe('demoEnvironmentConfigProblems', () => {
       ]);
     });
 
+    it('recognises the production address written with a trailing dot, in APP_URL and in ALLOWED_ORIGINS', () => {
+      expect(demoEnvironmentConfigProblems(validDemoEnv({ APP_URL: 'https://app.therapybillai.com.' }))).toContain(
+        'APP_URL points at the production application',
+      );
+      expect(
+        demoEnvironmentConfigProblems(validDemoEnv({ ALLOWED_ORIGINS: 'https://demo.therapybillai.com,https://APP.therapybillai.com.' })),
+      ).toContain('ALLOWED_ORIGINS includes the production application');
+    });
+
     it('refuses an unreadable APP_URL', () => {
       expect(demoEnvironmentConfigProblems(validDemoEnv({ APP_URL: 'demo' }))).toEqual(['APP_URL is not a readable URL']);
     });

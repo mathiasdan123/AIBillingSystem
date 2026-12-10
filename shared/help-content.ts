@@ -402,7 +402,7 @@ export const helpSections: HelpSection[] = [
       {
         question: 'A page won\'t load.',
         answer:
-          'Hard refresh (Cmd-Shift-R on Mac, Ctrl-Shift-R on Windows). If persists, check app.therapybillai.com/api/health — if that returns 200, it\'s a browser issue.',
+          'Hard refresh (Cmd-Shift-R on Mac, Ctrl-Shift-R on Windows). If persists, open /api/health on this site — if that returns 200, it\'s a browser issue.',
       },
       {
         question: 'Claim submission says "Authorization Pending".',

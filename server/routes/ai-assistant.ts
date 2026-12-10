@@ -6,6 +6,7 @@
  * - GET /api/ai/assistant/status - Check if AI assistant is available
  */
 
+import { appBaseUrlAtModuleLoad, appBaseUrlOr } from '../services/appBaseUrl';
 import { Router, type Response } from 'express';
 import Anthropic from '@anthropic-ai/sdk';
 import { createAiClient, isAiConfigured } from '../services/aiProvider';
@@ -900,7 +901,7 @@ If a user asks about Claude Desktop, MCP, connecting Claude, or using AI on thei
 2. "Next, generate an API key. Go to Settings > MCP Integration in TherapyBill and click Generate Key. Give it a name like 'My Claude Desktop' and copy the key."
 3. "Now open Claude Desktop, go to Settings (gear icon) > Connectors > Add custom connector"
 4. "For the name, type: TherapyBill AI"
-5. "For the URL, type: https://app.therapybillai.com/mcp"
+5. "For the URL, type: ${appBaseUrlAtModuleLoad('https://app.therapybillai.com')}/mcp"
 6. "Click Add, then click Connect"
 7. "A browser page will open asking for your API key. Paste the key you copied from step 2 and click Authorize"
 8. "That's it! Go back to Claude Desktop, start a new chat, and try asking 'Show me my dashboard stats'"
@@ -4659,7 +4660,7 @@ async function executeToolForPractice(
           });
         }
 
-        const linkBaseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
+        const linkBaseUrl = appBaseUrlOr(() => `http://localhost:${process.env.PORT || 5000}`);
         const siteUrl = `${linkBaseUrl}/book/${slug}`;
 
         // The note is free text a staff member dictated. It goes to an address
@@ -4727,7 +4728,7 @@ async function executeToolForPractice(
         }
         const magicLink = await storage.createMagicLink(patientId);
 
-        const baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
+        const baseUrl = appBaseUrlOr(() => `http://localhost:${process.env.PORT || 5000}`);
         const portalUrl = `${baseUrl}/portal/login/${magicLink.token}`;
 
         const practice = await storage.getPractice(practiceId);

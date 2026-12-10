@@ -181,7 +181,7 @@ async function boot(env: Record<string, string>): Promise<Boot> {
   };
 }
 
-function fetchText(port: number, urlPath: string, init: { method?: string; body?: string } = {}) {
+function fetchText(port: number, urlPath: string, init: { method?: string; body?: string; headers?: Record<string, string> } = {}) {
   return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
     const req = http.request(
       {
@@ -189,7 +189,10 @@ function fetchText(port: number, urlPath: string, init: { method?: string; body?
         port,
         path: urlPath,
         method: init.method ?? 'GET',
-        headers: init.body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(init.body) } : {},
+        headers: {
+          ...(init.body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(init.body) } : {}),
+          ...(init.headers ?? {}),
+        },
         timeout: 60_000,
       },
       (res) => {
@@ -233,8 +236,8 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     ...baseEnv(databaseUrl),
     DEMO_ENVIRONMENT: 'true',
     DEMO_DATABASE_HOST: adminHost,
-    APP_URL: 'https://demo.example.test',
-    ALLOWED_ORIGINS: 'https://demo.example.test',
+    APP_URL: 'https://demo.therapybillai.com',
+    ALLOWED_ORIGINS: 'https://demo.therapybillai.com',
     DEMO_LOGIN_ENABLED: 'true',
     DEMO_ADMIN_PASSWORD: 'startup-integration-demo-password',
     DEMO_REVIEWER_PASSWORD: 'startup-integration-reviewer-password',
@@ -469,6 +472,102 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(contact.status).toBe(200);
       expect(JSON.parse(contact.text).success).toBe(true);
       expect(mailConnections).toBe(before);
+      await server.stop();
+    }, 240_000);
+  });
+
+  describe('application address and browser origins', () => {
+    const DEMO_ORIGIN = 'https://demo.therapybillai.com';
+    const PRODUCTION_ORIGIN = 'https://app.therapybillai.com';
+    const allowOrigin = async (port: number, origin: string) =>
+      (await fetchText(port, '/api/health', { headers: { Origin: origin } })).headers['access-control-allow-origin'];
+
+    it('demo: only its own configured origin is allowed, and a redirect goes to the configured address, not the request host', async () => {
+      const url = await createDatabase('origin', { schema: true });
+      const server = await boot(demoEnv(url));
+      expect(await server.waitForHealth(), server.output()).not.toBeNull();
+
+      expect(await allowOrigin(server.port, DEMO_ORIGIN)).toBe(DEMO_ORIGIN);
+      for (const origin of [PRODUCTION_ORIGIN, 'https://attacker.example.test', 'https://demo.therapybillai.com.attacker.example.test', 'http://demo.therapybillai.com', 'http://localhost:5000']) {
+        expect(await allowOrigin(server.port, origin), origin).toBeUndefined();
+      }
+
+      const redirect = await fetchText(server.port, '/patients/123?x=1', {
+        headers: { 'X-Forwarded-Proto': 'http', Host: 'attacker.example.test', 'X-Forwarded-Host': 'attacker.example.test' },
+      });
+      expect(redirect.status).toBe(301);
+      expect(redirect.headers.location).toBe(`${DEMO_ORIGIN}/patients/123?x=1`);
+      await server.stop();
+    }, 240_000);
+
+    let badAddressCase = 0;
+    it.each([
+      ['APP_URL without https', { APP_URL: 'http://demo.therapybillai.com' }, /APP_URL must use https/],
+      ['APP_URL with a path', { APP_URL: 'https://demo.therapybillai.com/app' }, /APP_URL must not contain a path/],
+      ['APP_URL that is not a URL', { APP_URL: 'demo.therapybillai.com' }, /APP_URL is not a readable URL/],
+      ['APP_URL unset', { APP_URL: '' }, /APP_URL must be set in the demo environment/],
+      ['APP_URL naming production', { APP_URL: 'https://app.therapybillai.com', ALLOWED_ORIGINS: 'https://app.therapybillai.com' }, /APP_URL points at the production application/],
+      ['BASE_URL naming another address', { BASE_URL: 'https://other.example.test' }, /BASE_URL does not match APP_URL/],
+      ['ALLOWED_ORIGINS with a second origin', { ALLOWED_ORIGINS: 'https://demo.therapybillai.com,https://other.example.test' }, /ALLOWED_ORIGINS must contain only the address in APP_URL/],
+      ['ALLOWED_ORIGINS unset', { ALLOWED_ORIGINS: '' }, /ALLOWED_ORIGINS must be set to the demo address/],
+      // Equivalent spellings, each with ALLOWED_ORIGINS set to the very same text.
+      ['production written with a trailing dot', { APP_URL: 'https://app.therapybillai.com.', ALLOWED_ORIGINS: 'https://app.therapybillai.com.' }, /APP_URL points at the production application/],
+      ['production on another port', { APP_URL: 'https://app.therapybillai.com:8443', ALLOWED_ORIGINS: 'https://app.therapybillai.com:8443' }, /APP_URL points at the production application/],
+      ['localhost with a trailing dot', { APP_URL: 'https://localhost.', ALLOWED_ORIGINS: 'https://localhost.' }, /APP_URL must not be a local address/],
+      ['another loopback address', { APP_URL: 'https://127.0.0.2', ALLOWED_ORIGINS: 'https://127.0.0.2' }, /APP_URL must not be a local address/],
+      ['a short-form loopback address', { APP_URL: 'https://127.1', ALLOWED_ORIGINS: 'https://127.1' }, /APP_URL must not be a local address/],
+      ['the IPv6 loopback address', { APP_URL: 'https://[::1]', ALLOWED_ORIGINS: 'https://[::1]' }, /APP_URL must not be a local address/],
+      ['the IPv4-mapped loopback address', { APP_URL: 'https://[::ffff:127.0.0.1]', ALLOWED_ORIGINS: 'https://[::ffff:127.0.0.1]' }, /APP_URL must not be a local address/],
+      ['the unspecified address', { APP_URL: 'https://0.0.0.0', ALLOWED_ORIGINS: 'https://0.0.0.0' }, /APP_URL must not be a local address/],
+      ['an address that is not the approved one', { APP_URL: 'https://demo.example.com', ALLOWED_ORIGINS: 'https://demo.example.com' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
+      ['a reserved test name', { APP_URL: 'https://demo.example.test', ALLOWED_ORIGINS: 'https://demo.example.test' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
+      ['the approved address with a trailing dot', { APP_URL: 'https://demo.therapybillai.com.', ALLOWED_ORIGINS: 'https://demo.therapybillai.com.' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
+    ])('demo with %s does not start', async (_label, overrides, message) => {
+      const url = await createDatabase(`badaddr${(badAddressCase += 1)}`, { schema: true });
+      const before = await scalar(url, 'SELECT count(*)::int AS n FROM cpt_codes');
+      const server = await boot({ ...demoEnv(url), ...overrides });
+      expect(await server.exited).toBe(1);
+      expect(server.output()).toMatch(/demo environment configuration refused/);
+      expect(server.output()).toMatch(message);
+      expect(server.everListened()).toBe(false);
+      expect(await scalar(url, 'SELECT count(*)::int AS n FROM cpt_codes')).toBe(before);
+    }, 120_000);
+
+    it('switch off, APP_URL unset (production today): starts, warns, and origins and redirects behave as before', async () => {
+      const url = await createDatabase('noaddr', { schema: true });
+      const server = await boot(productionEnv(url));
+      const health = await server.waitForHealth();
+      expect(health, server.output()).not.toBeNull();
+      expect(health!.status).toBe(200);
+      expect(server.output()).toMatch(/APP_URL is not set: links are built with each feature's previous fallback/);
+      expect(server.output()).toMatch(/Production security checks passed/);
+
+      expect(await allowOrigin(server.port, PRODUCTION_ORIGIN)).toBe(PRODUCTION_ORIGIN);
+      expect(await allowOrigin(server.port, 'https://app.example.test')).toBe('https://app.example.test'); // its ALLOWED_ORIGINS entry
+      expect(await allowOrigin(server.port, 'https://attacker.example.test')).toBeUndefined();
+
+      const redirect = await fetchText(server.port, '/patients/123', { headers: { 'X-Forwarded-Proto': 'http', Host: 'app.example.test' } });
+      expect(redirect.status).toBe(301);
+      expect(redirect.headers.location).toBe('https://app.example.test/patients/123');
+      await server.stop();
+    }, 240_000);
+
+    it('switch off, APP_URL set (production after the change): starts with no address warning', async () => {
+      const url = await createDatabase('addr', { schema: true });
+      const server = await boot({ ...productionEnv(url), APP_URL: 'https://app.example.test' });
+      expect(await server.waitForHealth(), server.output()).not.toBeNull();
+      expect(server.output()).not.toMatch(/APP_URL is not set/);
+      expect(server.output()).not.toMatch(/is being ignored/);
+      await server.stop();
+    }, 240_000);
+
+    it('switch off, malformed APP_URL: still starts, says it is ignored', async () => {
+      const url = await createDatabase('malformed', { schema: true });
+      const server = await boot({ ...productionEnv(url), APP_URL: 'app.example.test/home' });
+      const health = await server.waitForHealth();
+      expect(health, server.output()).not.toBeNull();
+      expect(health!.status).toBe(200);
+      expect(server.output()).toMatch(/APP_URL is not a readable URL; it is being ignored/);
       await server.stop();
     }, 240_000);
   });

@@ -27,6 +27,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { appBaseUrlOr } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router } from 'express';
 import { storage } from '../storage';
@@ -131,7 +132,7 @@ router.post('/reviews/requests/:id/send', isAuthenticated, async (req: any, res)
     const practiceName = practice?.name || 'Your Practice';
 
     // Build the feedback URL (private feedback page)
-    const baseUrl = process.env.APP_URL || 'http://localhost:5000';
+    const baseUrl = appBaseUrlOr('http://localhost:5000');
     const feedbackUrl = `${baseUrl}/feedback/${request.feedbackToken}`;
 
     const { generateFeedbackRequestMessage } = await import('../services/reviewResponseService');

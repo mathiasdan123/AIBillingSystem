@@ -95,6 +95,7 @@ import { apiVersionMiddleware, apiVersionRewrite } from "./middleware/apiVersion
 import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
 import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
+import { baseUrlStartupWarnings, demoBaseUrlProblems, getAppBaseUrl, isAllowedDemoOrigin } from "./services/appBaseUrl";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
 import { RedisStore } from "rate-limit-redis";
 import { bruteForceProtection } from "./middleware/rate-limiter";
@@ -137,13 +138,19 @@ if (isDemoMode && !process.env.SESSION_SECRET) {
 // below, before anything is seeded or served.
 const isDemoEnv = isDemoEnvironment();
 if (isDemoEnv) {
-  const demoProblems = demoEnvironmentConfigProblems();
+  // Address settings are checked with the rest: the demo environment builds
+  // every link from APP_URL and accepts browser requests from that origin only.
+  const demoProblems = Array.from(new Set([...demoEnvironmentConfigProblems(), ...demoBaseUrlProblems()]));
   if (demoProblems.length > 0) {
     console.error('FATAL: demo environment configuration refused:');
     demoProblems.forEach(problem => console.error(`  - ${problem}`));
     process.exit(1);
   }
   console.log('✓ Demo environment configuration checks passed');
+} else if (isProduction) {
+  // Outside the demo environment the address settings never stop a start.
+  // Until APP_URL is configured, each link keeps its previous fallback.
+  baseUrlStartupWarnings().forEach(warning => console.warn(`⚠️  ${warning}`));
 }
 
 if (isProduction && !isDemoMode) {
@@ -220,6 +227,14 @@ app.use(cors({
     // Allow requests with no origin (like mobile apps or curl)
     if (!origin) return callback(null, true);
 
+    // Demo environment: its own configured address and nothing else. None of
+    // the rules below apply there, including the production domain.
+    if (isDemoEnv) {
+      if (isAllowedDemoOrigin(origin)) return callback(null, true);
+      console.warn('CORS: denied disallowed origin in the demo environment');
+      return callback(null, false);
+    }
+
     // In development, allow localhost
     if (isDev && (origin.includes('localhost') || origin.includes('127.0.0.1'))) {
       return callback(null, true);
@@ -273,6 +288,11 @@ if (isProduction) {
   // Redirect HTTP to HTTPS (when behind a proxy that sets x-forwarded-proto)
   app.use((req, res, next) => {
     if (req.headers['x-forwarded-proto'] === 'http') {
+      // Demo environment: redirect to the configured address, not to
+      // whatever host the request names.
+      if (isDemoEnv) {
+        return res.redirect(301, `${getAppBaseUrl()}${req.url}`);
+      }
       return res.redirect(301, `https://${req.headers.host}${req.url}`);
     }
     next();

@@ -31,6 +31,44 @@ export const DEMO_DATABASE_HOST_ENV_VAR = 'DEMO_DATABASE_HOST';
 export const PRODUCTION_DATABASE_INSTANCE = 'therapybill-db';
 /** Host name of the production application. */
 export const PRODUCTION_APP_HOST = 'app.therapybillai.com';
+/**
+ * The one address the demo environment may use. APP_URL must be exactly
+ * this origin whenever the demo switch is on. There is no exception and no
+ * setting that changes it; tests use this same value as their fixture.
+ */
+export const APPROVED_DEMO_APP_ORIGIN = 'https://demo.therapybillai.com';
+
+/**
+ * One spelling per host, for comparisons: lower case, no brackets around an
+ * IPv6 address, no trailing DNS root dots ("example.com." is "example.com").
+ * Give it the host as the URL parser reports it, which has already folded
+ * numeric and full-width spellings.
+ */
+export function canonicalHost(host: string): string {
+  return host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+}
+
+export function isProductionAppHost(host: string): boolean {
+  return canonicalHost(host) === PRODUCTION_APP_HOST;
+}
+
+/** localhost names, all of 127.0.0.0/8, ::1 and the IPv4-mapped form of that range. */
+export function isLoopbackHost(host: string): boolean {
+  const name = canonicalHost(host);
+  return (
+    name === 'localhost' ||
+    name.endsWith('.localhost') ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(name) ||
+    name === '::1' ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(name)
+  );
+}
+
+/** A loopback host, or the unspecified address (0.0.0.0/8, ::), which also reaches the local machine. */
+export function isLocalHost(host: string): boolean {
+  const name = canonicalHost(host);
+  return isLoopbackHost(name) || /^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(name) || name === '::' || name === '::ffff:0:0';
+}
 
 /**
  * Variables that must be absent in the demo environment. Each one enables a
@@ -82,7 +120,7 @@ function isProductionDatabaseHost(host: string): boolean {
 
 function hostOfUrl(value: string): string | null {
   try {
-    return new URL(value).hostname.toLowerCase();
+    return canonicalHost(new URL(value).hostname);
   } catch {
     return null;
   }
