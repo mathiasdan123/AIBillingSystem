@@ -17,6 +17,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { appBaseUrlOr } from '../services/appBaseUrl';
 import { Router } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -278,7 +279,9 @@ router.post('/billing/create-checkout-session', isAuthenticated, async (req: any
     const priceId = await stripeService.getOrCreatePrice(planId as stripeService.PlanId, interval as stripeService.BillingInterval);
 
     // Build success/cancel URLs
-    const origin = req.headers.origin || req.headers.referer?.replace(/\/$/, '') || 'http://localhost:5000';
+    // The configured address when there is one. Until production sets it,
+    // the previous behavior (the request's Origin or Referer) is kept.
+    const origin = appBaseUrlOr(() => req.headers.origin || req.headers.referer?.replace(/\/$/, '') || 'http://localhost:5000');
     const successUrl = `${origin}/settings?subscription=success`;
     const cancelUrl = `${origin}/subscription`;
 

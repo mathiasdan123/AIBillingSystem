@@ -9,6 +9,7 @@
  * - /api/patient-portal/surveys - Patient portal survey endpoints
  */
 
+import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { Router } from 'express';
 import { db } from '../db';
 import { decryptField } from '../services/phiEncryptionService';
@@ -252,7 +253,7 @@ router.post('/assign', isAuthenticated, async (req: any, res) => {
 
           const practice = await storage.getPractice(practiceId).catch(() => null);
           const practiceName = practice?.name || 'Your Healthcare Provider';
-          const portalUrl = `${req.protocol}://${req.get('host')}/portal/surveys`;
+          const portalUrl = `${appBaseUrlOr(() => requestClaimedOrigin(req))}/portal/surveys`;
           const dueDateLine = assignment.dueDate
             ? `Please complete this by ${new Date(assignment.dueDate).toLocaleDateString()}.`
             : 'Please complete this at your earliest convenience.';

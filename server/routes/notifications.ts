@@ -14,6 +14,7 @@
  * - /api/reports/weekly-cancellation - Trigger weekly cancellation report
  */
 
+import { getAppBaseUrl } from '../services/appBaseUrl';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -353,7 +354,7 @@ router.post('/reports/send-report-now', isAuthenticated, isAdminOrBilling, async
         deniedAt: item.claim.updatedAt,
         appealStatus: item.appeal?.status || 'none',
       })),
-      reportUrl: process.env.APP_URL ? `${process.env.APP_URL}/reports` : undefined,
+      reportUrl: getAppBaseUrl() ? `${getAppBaseUrl()}/reports` : undefined,
     };
 
     const recipients = email ? [email] : getDailyReportRecipients();

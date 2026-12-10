@@ -1,3 +1,4 @@
+import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { storage } from '../storage';
@@ -114,7 +115,7 @@ router.post('/', isAuthenticated, async (req: any, res: Response) => {
     const authorization = await storage.createInsuranceAuthorization(authorizationData);
 
     // Build authorization URL
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     const authorizationUrl = `${baseUrl}/authorize/${token}`;
 
     // Send notification based on delivery method
@@ -252,7 +253,7 @@ router.post('/:id/resend', isAuthenticated, async (req: any, res: Response) => {
     }
 
     // Build URL and send
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
     const authorizationUrl = `${baseUrl}/authorize/${token}`;
 
     const sendResult = await sendAuthorizationReminderEmail(

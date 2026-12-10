@@ -19,6 +19,7 @@
  * - /api/patients/:id/insurance-data - Insurance data
  */
 
+import { appBaseUrlOr, getAppBaseUrl } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
@@ -345,7 +346,7 @@ router.post('/', isAuthenticated, validate(createPatientSchema), async (req: any
             practiceName: practice.name || 'Your Practice',
             hasInsuranceCard: !!(intakeData?.insuranceCardFront || intakeData?.insuranceCardBack),
             hasInsuranceInfo: !!(patient.insuranceProvider),
-            reviewUrl: `${process.env.APP_URL || 'https://app.therapybillai.com'}/patients?id=${patient.id}`,
+            reviewUrl: `${appBaseUrlOr('https://app.therapybillai.com')}/patients?id=${patient.id}`,
           });
           sendEmail({
             to: practiceEmail,
@@ -770,7 +771,7 @@ router.post('/:id/send-intake-invite', isAuthenticated, async (req: any, res) =>
       });
     }
 
-    const baseUrl = process.env.APP_URL || process.env.BASE_URL || 'https://app.therapybillai.com';
+    const baseUrl = appBaseUrlOr('https://app.therapybillai.com');
     const inviteUrl = `${baseUrl}/patient-portal/login/${magicLinkToken}?dest=intake`;
     const practice = await storage.getPractice(patient.practiceId);
     const practiceName = practice?.name || 'Your provider';
@@ -1556,11 +1557,11 @@ router.post('/:id/send-portal-link', isAuthenticated, requirePatientConsent, asy
     // patient a real, valid magic link pointing at someone else's server,
     // which then captures the token as the patient clicks it. The invite is
     // trustworthy precisely because it comes from us.
-    const portalBaseUrl = process.env.BASE_URL || process.env.APP_URL;
+    const portalBaseUrl = getAppBaseUrl();
     if (!portalBaseUrl) {
-      logger.error('Cannot send portal link: BASE_URL is not configured');
+      logger.error('Cannot send portal link: APP_URL is not configured');
       return res.status(503).json({
-        message: 'Portal links are not configured yet. Set BASE_URL before sending invites.',
+        message: 'Portal links are not configured yet. Set APP_URL before sending invites.',
       });
     }
     const portalUrl = `${portalBaseUrl.replace(/\/$/, '')}/portal/login/${magicLink.token}`;

@@ -17,6 +17,7 @@
  * - /api/claims/analytics/* - Claims analytics
  */
 
+import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -2654,7 +2655,7 @@ router.post('/:id/check-status', isAuthenticated, async (req: any, res) => {
           const practice = await storage.getPractice(practiceId);
           const patient = await storage.getPatient(claim.patientId);
           const admins = await storage.getAdminsByPractice(practiceId);
-          const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+          const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
 
           if (admins.length > 0 && patient && practice) {
             const statusLabel = updateData.status === 'paid' ? 'Paid' : 'Denied';
@@ -2763,7 +2764,7 @@ router.post('/:id/paid', isAuthenticated, isAdminOrBilling, async (req: any, res
       const practice = await storage.getPractice(practiceId);
       const patient = await storage.getPatient(claim.patientId);
       const admins = await storage.getAdminsByPractice(practiceId);
-      const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+      const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
 
       if (admins.length > 0 && patient && practice) {
         const { subject, html, text } = claimStatusUpdate({
@@ -3049,7 +3050,7 @@ router.post('/:id/deny', isAuthenticated, isAdminOrBilling, async (req: any, res
       const practice = await storage.getPractice(practiceId);
       const patient = await storage.getPatient(claim.patientId);
       const admins = await storage.getAdminsByPractice(practiceId);
-      const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+      const baseUrl = appBaseUrlOr(() => requestClaimedOrigin(req));
 
       if (admins.length > 0 && patient && practice) {
         const { subject, html, text } = claimStatusUpdate({

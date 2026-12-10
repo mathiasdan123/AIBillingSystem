@@ -18,6 +18,7 @@
  *   - /revoke     (Token revocation)
  */
 
+import { appBaseUrlAtModuleLoad } from '../services/appBaseUrl';
 import { Router, type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
@@ -41,7 +42,7 @@ const router = Router();
 const oauthProvider = new TherapyBillOAuthProvider();
 
 // Determine base URL for the OAuth issuer/resource server
-const BASE_URL = process.env.APP_URL || process.env.BASE_URL || 'https://app.therapybillai.com';
+const BASE_URL = appBaseUrlAtModuleLoad('https://app.therapybillai.com');
 const issuerUrl = new URL(BASE_URL);
 const mcpServerUrl = new URL('/mcp', BASE_URL);
 
@@ -148,7 +149,7 @@ export function getMcpAuthRouter() {
     resourceServerUrl: mcpServerUrl,
     scopesSupported: ['mcp:tools'],
     resourceName: 'TherapyBill AI MCP Server',
-    serviceDocumentationUrl: new URL('https://app.therapybillai.com/settings/mcp-integration'),
+    serviceDocumentationUrl: new URL('/settings/mcp-integration', BASE_URL),
   });
 }
 

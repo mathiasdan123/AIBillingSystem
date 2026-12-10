@@ -1,3 +1,4 @@
+import { appBaseUrlOr } from './appBaseUrl';
 import Stripe from 'stripe';
 
 // Initialize Stripe lazily to allow app to start without key
@@ -402,7 +403,7 @@ export async function createPatientPaymentLink(params: {
     after_completion: {
       type: 'redirect',
       redirect: {
-        url: `${process.env.APP_URL || 'http://localhost:5000'}/portal/payment-success`,
+        url: `${appBaseUrlOr('http://localhost:5000')}/portal/payment-success`,
       },
     },
   });

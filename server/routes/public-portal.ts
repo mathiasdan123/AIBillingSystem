@@ -33,6 +33,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { appBaseUrlOr } from '../services/appBaseUrl';
 import { Router } from 'express';
 import crypto from 'crypto';
 import { storage } from '../storage';
@@ -813,7 +814,7 @@ router.post('/patient-portal/request-login', async (req, res) => {
       }
 
       // Send email with magic link
-      const loginUrl = `${process.env.BASE_URL || 'http://localhost:5000'}/patient-portal/login/${magicLinkToken}`;
+      const loginUrl = `${appBaseUrlOr('http://localhost:5000')}/patient-portal/login/${magicLinkToken}`;
 
       try {
         const { isEmailConfigured } = await import('../email');

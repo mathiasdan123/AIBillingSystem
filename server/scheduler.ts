@@ -1,3 +1,4 @@
+import { appBaseUrlOr, getAppBaseUrl } from './services/appBaseUrl';
 import { isDemoEnvironment } from './services/demoEnvironment';
 import cron from 'node-cron';
 import { getPool } from './db';
@@ -137,7 +138,7 @@ async function generateAndSendDailyDeniedClaimsReport(practiceId: number = 1) {
         deniedAt: item.claim.updatedAt,
         appealStatus: item.appeal?.status || 'none',
       })),
-      reportUrl: process.env.APP_URL ? `${process.env.APP_URL}/reports` : undefined,
+      reportUrl: getAppBaseUrl() ? `${getAppBaseUrl()}/reports` : undefined,
     };
 
     const result = await sendDeniedClaimsReport(recipients, reportData);
@@ -214,7 +215,7 @@ async function generateAndSendWeeklyCancellationReport(practiceId: number = 1) {
       byReason,
       byCancelledBy,
       repeatCancellers,
-      reportUrl: process.env.APP_URL ? `${process.env.APP_URL}/calendar` : undefined,
+      reportUrl: getAppBaseUrl() ? `${getAppBaseUrl()}/calendar` : undefined,
     };
 
     const result = await sendWeeklyCancellationReport(recipients, reportData);
@@ -1473,7 +1474,7 @@ function registerJobs() {
         });
 
         const { generateFeedbackRequestMessage } = await import('./services/reviewResponseService');
-        const baseUrl = process.env.APP_URL || 'http://localhost:5000';
+        const baseUrl = appBaseUrlOr('http://localhost:5000');
 
         for (const appointment of eligibleAppointments) {
           try {
@@ -1908,7 +1909,7 @@ export async function triggerReviewRequestsNow(practiceId: number = 1): Promise<
 
     const eligibleAppointments = await storage.getPatientsEligibleForReview(practiceId);
     const { generateFeedbackRequestMessage } = await import('./services/reviewResponseService');
-    const baseUrl = process.env.APP_URL || 'http://localhost:5000';
+    const baseUrl = appBaseUrlOr('http://localhost:5000');
 
     for (const appointment of eligibleAppointments) {
       try {

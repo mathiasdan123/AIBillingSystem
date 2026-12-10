@@ -12,6 +12,7 @@
  * - GET /api/patient-portal/intake/can-schedule - Check if patient can schedule appointments
  */
 
+import { appBaseUrlOr } from '../services/appBaseUrl';
 import { Router } from 'express';
 import { storage } from '../storage';
 import logger from '../services/logger';
@@ -500,7 +501,7 @@ router.post('/patient-portal/intake/submit', async (req, res) => {
           practiceName: practice.name || 'Your Practice',
           hasInsuranceCard: !!(updatedIntakeData?.insuranceCardFront || updatedIntakeData?.insuranceCardBack),
           hasInsuranceInfo: !!(patient.insuranceProvider),
-          reviewUrl: `${process.env.APP_URL || 'https://app.therapybillai.com'}/patients?id=${patient.id}`,
+          reviewUrl: `${appBaseUrlOr('https://app.therapybillai.com')}/patients?id=${patient.id}`,
         });
         sendEmail({
           to: practiceEmail,
