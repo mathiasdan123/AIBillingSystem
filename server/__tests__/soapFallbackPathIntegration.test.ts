@@ -20,15 +20,15 @@
  * independent signals that the real catch-block-triggered fallback ran,
  * not just that the final output happens to look like fallback text:
  *   1. The mocked stream() was actually called once (a real attempt was made).
- *   2. console.error fired with the exact "AI generation error:" message the
- *      catch block logs (the catch block itself executed).
+ *   2. The error-level fallback line the catch block logs was written (the
+ *      catch block itself executed).
  *   3. The result carries generationMode: "fallback" and fallbackGeneration's
  *      own billingRationale string (the real fallbackGeneration ran, not a
  *      stub).
  *
  * A second test contrasts this against the no-key path, to prove the two are
- * reached by genuinely different code (one logs "AI generation error:" via
- * console.error after a real attempt, the other logs "Using fallback
+ * reached by genuinely different code (one writes the error-level fallback
+ * line after a real attempt, the other logs "Using fallback
  * rule-based SOAP generation (no API key)" via console.log and never
  * attempts a call) -- both end in fallback output, but only one is "error
  * handling" in the sense Daniel asked this test to verify.
@@ -69,6 +69,7 @@ vi.mock('../services/aiProvider', () => ({
 }));
 
 import { generateSoapNoteAndBilling } from '../services/aiSoapBillingService';
+import logger from '../services/logger';
 
 const PATIENT = { id: 7, practiceId: 1, firstName: 'Mia', lastName: 'Example', dateOfBirth: '2018-01-01' };
 const BASE_REQUEST = {
@@ -96,7 +97,7 @@ describe('fallback path — reached via a real caught AI failure', () => {
     streamCalls.length = 0;
     mockStorage.getPatient.mockResolvedValue(PATIENT);
     process.env.ANTHROPIC_API_KEY = 'test-dummy-key';
-    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    consoleErrorSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
   });
 
   afterEach(() => {
@@ -112,9 +113,11 @@ describe('fallback path — reached via a real caught AI failure', () => {
 
     // 2. The real catch block executed (not some other error path).
     expect(consoleErrorSpy).toHaveBeenCalledWith(
-      'AI generation error:',
-      expect.objectContaining({ message: 'simulated API failure (integration test)' }),
+      'SOAP AI generation failed; returning the rule-based FALLBACK note',
+      expect.objectContaining({ fallbackReason: 'ai_call_failed', summary: 'The AI request did not complete.' }),
     );
+    // The upstream message itself is not written anywhere.
+    expect(JSON.stringify(consoleErrorSpy.mock.calls)).not.toContain('simulated API failure');
 
     // 3. The real fallbackGeneration() ran -- its own distinguishing marker
     // and rationale string, not a stand-in.
@@ -137,7 +140,7 @@ describe('fallback path — contrast with the "AI never configured" path', () =>
   // Separate describe block: re-mocks aiProvider with isAiConfigured: false
   // to prove this is a genuinely different code path from the one above,
   // not the same shortcut under a different name.
-  it('takes a different route (no attempt, no "AI generation error:" log) but the same output shape', async () => {
+  it('takes a different route (no attempt, no error-level fallback line) but the same output shape', async () => {
     vi.resetModules();
     vi.doMock('../storage', () => ({ storage: mockStorage }));
     vi.doMock('../utils/phiAiGuard', () => ({ assertPhiAiAllowed: vi.fn() }));
@@ -150,14 +153,15 @@ describe('fallback path — contrast with the "AI never configured" path', () =>
 
     mockStorage.getPatient.mockResolvedValue(PATIENT);
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const freshLogger = (await import('../services/logger')).default;
+    const consoleErrorSpy = vi.spyOn(freshLogger, 'error').mockImplementation(() => undefined as any);
     streamCalls.length = 0;
 
     const result = await generateNoKey(BASE_REQUEST);
 
     // No attempt was ever made -- distinguishing this from the caught-failure path above.
     expect(streamCalls).toHaveLength(0);
-    expect(consoleErrorSpy).not.toHaveBeenCalledWith('AI generation error:', expect.anything());
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
     expect(consoleLogSpy).toHaveBeenCalledWith('Using fallback rule-based SOAP generation (no API key)');
 
     // Same real fallbackGeneration() output shape as the caught-failure path.

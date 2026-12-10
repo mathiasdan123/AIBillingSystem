@@ -276,10 +276,10 @@ describe('stediService', () => {
       expect(result.errors).toContain('Connection refused');
     });
 
-    it('logs only status, code and message when the clearinghouse refuses a claim', async () => {
+    it('logs only status, a listed code and a fixed summary when the clearinghouse refuses a claim', async () => {
       const refusal = {
-        message: 'Invalid NPI',
-        code: 'INVALID_REQUEST',
+        message: 'Member MEM123 (Jane Doe) was not found',
+        code: 'MEM123',
         errors: [{ path: 'subscriber.memberId', value: 'MEM123' }],
         request: { subscriber: { firstName: 'Jane', lastName: 'Doe' } },
       };
@@ -293,17 +293,25 @@ describe('stediService', () => {
       const logSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
 
       const { submitClaim } = await import('../services/stediService');
-      await submitClaim(sampleClaim, 1);
+      const result = await submitClaim(sampleClaim, 1);
 
+      // The caller still gets the clearinghouse's own words; the log does not.
+      expect(result.errors).toContain('Member MEM123 (Jane Doe) was not found');
       expect(logSpy).toHaveBeenCalledTimes(1);
-      expect(logSpy.mock.calls[0][1]).toEqual({ status: 400, code: 'INVALID_REQUEST', message: 'Invalid NPI' });
+      expect(logSpy.mock.calls[0][1]).toEqual({
+        summary: 'The clearinghouse refused the claim.',
+        status: 400,
+        code: 'unlisted',
+      });
       const everything = JSON.stringify([logSpy.mock.calls, consoleSpy.mock.calls]);
       expect(everything).not.toContain('MEM123');
       expect(everything).not.toContain('Jane');
+      expect(everything).not.toContain('Doe');
     });
 
-    it('logs only the name and message of a transport failure', async () => {
-      const failure: any = new Error('Connection refused');
+    it('logs only a listed code and a fixed summary for a transport failure', async () => {
+      const failure: any = new Error('Connection refused while sending MEM123 for Jane Doe');
+      failure.code = 'ECONNREFUSED';
       failure.request = { body: JSON.stringify({ subscriber: { memberId: 'MEM123' } }) };
       vi.stubGlobal('fetch', vi.fn().mockRejectedValue(failure));
       const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -314,14 +322,63 @@ describe('stediService', () => {
       await submitClaim(sampleClaim, 1);
 
       expect(logSpy).toHaveBeenCalledTimes(1);
-      expect(logSpy.mock.calls[0][1]).toEqual({ status: undefined, code: 'Error', message: 'Connection refused' });
-      expect(JSON.stringify([logSpy.mock.calls, consoleSpy.mock.calls])).not.toContain('MEM123');
+      expect(logSpy.mock.calls[0][1]).toEqual({
+        summary: 'The claim request did not complete.',
+        status: undefined,
+        code: 'ECONNREFUSED',
+      });
+      const everything = JSON.stringify([logSpy.mock.calls, consoleSpy.mock.calls]);
+      expect(everything).not.toContain('MEM123');
+      expect(everything).not.toContain('Jane');
     });
+  });
 
-    it('never passes nested values through as the code or message', async () => {
-      const { claimSubmissionErrorFields } = await import('../services/stediService');
-      const fields = claimSubmissionErrorFields({ message: { memberId: 'MEM123' }, code: ['x'] }, 422);
-      expect(fields).toEqual({ status: 422, code: undefined, message: undefined });
+  describe('failure logging on the eligibility path', () => {
+    const eligibilityRequest = {
+      payer: { id: '60054', name: 'Aetna' },
+      provider: { npi: '1234567890', organizationName: 'Test Practice' },
+      subscriber: { memberId: 'MEM123', firstName: 'Jane', lastName: 'Doe', dateOfBirth: '1990-05-15' },
+    } as any;
+
+    for (const fn of ['checkEligibility'] as const) {
+      it(`${fn}: a refusal and a transport failure log no submitted value`, async () => {
+        const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const logger = (await import('../services/logger')).default;
+        const logSpy = vi.spyOn(logger, 'error').mockImplementation(() => undefined as any);
+        const svc: any = await import('../services/stediService');
+        if (typeof svc[fn] !== 'function') throw new Error(`${fn} is not exported`);
+
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+          ok: false,
+          status: 422,
+          json: vi.fn().mockResolvedValue({ message: 'Subscriber MEM123 Jane Doe not found', code: 'MEM123' }),
+        }));
+        await svc[fn](eligibilityRequest, 1);
+
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('socket closed sending MEM123 for Jane Doe')));
+        await svc[fn](eligibilityRequest, 1);
+
+        expect(logSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+        for (const call of logSpy.mock.calls) {
+          expect(Object.keys(call[1] as object).sort()).toEqual(['code', 'status', 'summary']);
+        }
+        expect(consoleSpy).not.toHaveBeenCalled();
+        const everything = JSON.stringify(logSpy.mock.calls);
+        expect(everything).not.toContain('MEM123');
+        expect(everything).not.toContain('Jane');
+      });
+    }
+  });
+
+  describe('safeErrorFields', () => {
+    it('reads a status and a listed code and nothing else', async () => {
+      const { safeErrorFields } = await import('../utils/safeErrorFields');
+      expect(safeErrorFields({ message: { memberId: 'MEM123' }, code: ['x'] }, 422)).toEqual({ status: 422, code: 'unlisted' });
+      expect(safeErrorFields({ code: 'MEM123', name: 'Jane Doe', status: 'MEM123' })).toEqual({ status: undefined, code: 'unlisted' });
+      expect(safeErrorFields({ name: 'RateLimitError', status: 429, message: 'x' })).toEqual({ status: 429, code: 'RateLimitError' });
+      expect(safeErrorFields('MEM123')).toEqual({ status: undefined, code: 'unlisted' });
+      expect(safeErrorFields(null)).toEqual({ status: undefined, code: 'unlisted' });
+      expect(safeErrorFields({ status: 99999 })).toEqual({ status: undefined, code: 'unlisted' });
     });
   });
 

@@ -3,6 +3,7 @@ import { createAiClient, isAiConfigured } from './aiProvider';
 import { storage } from "../storage";
 import { assertPhiAiAllowed } from "../utils/phiAiGuard";
 import logger from "./logger";
+import { safeErrorFields } from "../utils/safeErrorFields";
 import {
   type ActivityCptPairing,
   CONSERVATIVE_DEFAULT_CPT_CODE,
@@ -494,7 +495,6 @@ export async function generateSoapNoteAndBilling(
         }
         logger.warn("SOAP AI output was not valid JSON; retrying the model call once", {
           attempt,
-          error: message,
           stopReason,
           outputLength: responseText.length,
         });
@@ -515,19 +515,18 @@ export async function generateSoapNoteAndBilling(
   } catch (error) {
     const fallbackReason: NonNullable<AiSoapBillingResponse["fallbackReason"]> =
       error instanceof SoapAiOutputError ? "ai_output_unparseable" : "ai_call_failed";
-    console.error("AI generation error:", error);
     // Never silent: a templated note is about to be returned in place of a
-    // generated one. Say why, with the underlying error, at error level.
+    // generated one. Say why at error level, with a fixed summary plus the
+    // status and code only. The error itself and its message are not logged:
+    // either can carry text from the request or from the generated note.
     logger.error("SOAP AI generation failed; returning the rule-based FALLBACK note", {
       fallbackReason,
-      error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof SoapAiOutputError
-        ? {
-            attempts: error.attempts,
-            cause: error.cause instanceof Error ? error.cause.message : String(error.cause),
-          }
-        : {}),
-      patientId: request.patientId,
+      summary:
+        fallbackReason === "ai_output_unparseable"
+          ? "The AI output could not be read as a note."
+          : "The AI request did not complete.",
+      ...safeErrorFields(error),
+      ...(error instanceof SoapAiOutputError ? { attempts: error.attempts } : {}),
       practiceId: request.practiceId,
     });
     // Fallback to rule-based generation if AI fails, flagged as such.
