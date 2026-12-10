@@ -510,6 +510,17 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       ['BASE_URL naming another address', { BASE_URL: 'https://other.example.test' }, /BASE_URL does not match APP_URL/],
       ['ALLOWED_ORIGINS with a second origin', { ALLOWED_ORIGINS: 'https://demo.example.test,https://other.example.test' }, /ALLOWED_ORIGINS must contain only the address in APP_URL/],
       ['ALLOWED_ORIGINS unset', { ALLOWED_ORIGINS: '' }, /ALLOWED_ORIGINS must be set to the demo address/],
+      // Equivalent spellings, each with ALLOWED_ORIGINS set to the very same text.
+      ['production written with a trailing dot', { APP_URL: 'https://app.therapybillai.com.', ALLOWED_ORIGINS: 'https://app.therapybillai.com.' }, /APP_URL points at the production application/],
+      ['production on another port', { APP_URL: 'https://app.therapybillai.com:8443', ALLOWED_ORIGINS: 'https://app.therapybillai.com:8443' }, /APP_URL points at the production application/],
+      ['localhost with a trailing dot', { APP_URL: 'https://localhost.', ALLOWED_ORIGINS: 'https://localhost.' }, /APP_URL must not be a local address/],
+      ['another loopback address', { APP_URL: 'https://127.0.0.2', ALLOWED_ORIGINS: 'https://127.0.0.2' }, /APP_URL must not be a local address/],
+      ['a short-form loopback address', { APP_URL: 'https://127.1', ALLOWED_ORIGINS: 'https://127.1' }, /APP_URL must not be a local address/],
+      ['the IPv6 loopback address', { APP_URL: 'https://[::1]', ALLOWED_ORIGINS: 'https://[::1]' }, /APP_URL must not be a local address/],
+      ['the IPv4-mapped loopback address', { APP_URL: 'https://[::ffff:127.0.0.1]', ALLOWED_ORIGINS: 'https://[::ffff:127.0.0.1]' }, /APP_URL must not be a local address/],
+      ['the unspecified address', { APP_URL: 'https://0.0.0.0', ALLOWED_ORIGINS: 'https://0.0.0.0' }, /APP_URL must not be a local address/],
+      ['an address that is not the approved one', { APP_URL: 'https://demo.example.com', ALLOWED_ORIGINS: 'https://demo.example.com' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
+      ['the approved address with a trailing dot', { APP_URL: 'https://demo.therapybillai.com.', ALLOWED_ORIGINS: 'https://demo.therapybillai.com.' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
     ])('demo with %s does not start', async (_label, overrides, message) => {
       const url = await createDatabase(`badaddr${(badAddressCase += 1)}`, { schema: true });
       const before = await scalar(url, 'SELECT count(*)::int AS n FROM cpt_codes');

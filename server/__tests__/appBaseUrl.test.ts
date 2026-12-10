@@ -188,6 +188,83 @@ describe('demo environment', () => {
     expect(appBaseUrlAtModuleLoad('https://app.therapybillai.com', env({ APP_URL: 'https://app.example.test' }))).toBe('https://app.example.test');
   });
 
+  it('the approved demo address passes; so does a reserved .test name for local runs', () => {
+    const approved = 'https://demo.therapybillai.com';
+    expect(demoBaseUrlProblems(demoEnv({ APP_URL: approved, ALLOWED_ORIGINS: approved }))).toEqual([]);
+    expect(demoBaseUrlProblems(demoEnv({ APP_URL: 'https://scratch.test', ALLOWED_ORIGINS: 'https://scratch.test' }))).toEqual([]);
+  });
+
+  // Each of these sets ALLOWED_ORIGINS to the very same text as APP_URL, so
+  // only the address itself can be the reason for the refusal.
+  it.each([
+    ['https://app.therapybillai.com.', 'APP_URL points at the production application'],
+    ['https://app.therapybillai.com..', 'APP_URL points at the production application'],
+    ['https://APP.TherapyBillAI.com.', 'APP_URL points at the production application'],
+    ['https://app.therapybillai.com%2e', 'APP_URL points at the production application'],
+    ['https://app.therapybillai.com:443', 'APP_URL points at the production application'],
+    ['https://app.therapybillai.com:8443', 'APP_URL points at the production application'],
+    ['https://localhost.', 'APP_URL must not be a local address in the demo environment'],
+    ['https://demo.localhost', 'APP_URL must not be a local address in the demo environment'],
+    ['https://demo.localhost.', 'APP_URL must not be a local address in the demo environment'],
+    ['https://127.0.0.1', 'APP_URL must not be a local address in the demo environment'],
+    ['https://127.0.0.2', 'APP_URL must not be a local address in the demo environment'],
+    ['https://127.255.255.254:8443', 'APP_URL must not be a local address in the demo environment'],
+    ['https://127.1', 'APP_URL must not be a local address in the demo environment'],
+    ['https://0x7f.1', 'APP_URL must not be a local address in the demo environment'],
+    ['https://2130706433', 'APP_URL must not be a local address in the demo environment'],
+    ['https://[::1]', 'APP_URL must not be a local address in the demo environment'],
+    ['https://[0:0:0:0:0:0:0:1]', 'APP_URL must not be a local address in the demo environment'],
+    ['https://[::ffff:127.0.0.1]', 'APP_URL must not be a local address in the demo environment'],
+    ['https://[::ffff:127.9.9.9]', 'APP_URL must not be a local address in the demo environment'],
+    ['https://0.0.0.0', 'APP_URL must not be a local address in the demo environment'],
+    ['https://[::]', 'APP_URL must not be a local address in the demo environment'],
+  ])('equivalent spelling %j, matched by ALLOWED_ORIGINS, is refused: %s', (address, problem) => {
+    const problems = demoBaseUrlProblems(demoEnv({ APP_URL: address, ALLOWED_ORIGINS: address }));
+    expect(problems).toContain(problem);
+    expect(problems).toContain('APP_URL must be https://demo.therapybillai.com in the demo environment');
+  });
+
+  it.each([
+    'https://demo.therapybillai.com.',
+    'https://demo.therapybillai.com:8443',
+    'https://demo.therapybillai.com.attacker.example',
+    'https://other.therapybillai.com',
+    'https://therapybillai.com',
+    'https://10.0.0.5',
+    'https://192.168.1.10',
+    'https://demo.example.com',
+    'https://demo.test.',
+    'https://test',
+    'https://demo.test:8443',
+  ])('any other address %j, matched by ALLOWED_ORIGINS, is refused', (address) => {
+    expect(demoBaseUrlProblems(demoEnv({ APP_URL: address, ALLOWED_ORIGINS: address }))).toContain(
+      'APP_URL must be https://demo.therapybillai.com in the demo environment',
+    );
+  });
+
+  it('host comparison helpers', async () => {
+    const { canonicalHost, isLoopbackHost, isLocalHost, isProductionAppHost } = await import('../services/demoEnvironment');
+    expect(canonicalHost(' Example.COM.. ')).toBe('example.com');
+    expect(canonicalHost('[::1]')).toBe('::1');
+    expect(isProductionAppHost('APP.therapybillai.com.')).toBe(true);
+    expect(isProductionAppHost('app.therapybillai.com.attacker.example')).toBe(false);
+    for (const host of ['localhost', 'LOCALHOST.', 'a.localhost', '127.0.0.1', '127.200.3.4', '[::1]', '::1', '[::ffff:7f00:1]', '[::ffff:7fff:ffff]']) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of ['128.0.0.1', '126.255.255.255', '1127.0.0.1', 'localhost.example.test', 'notlocalhost', '[::2]', '[::ffff:8000:1]', '0.0.0.0']) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
+    expect(isLocalHost('0.0.0.0')).toBe(true);
+    expect(isLocalHost('[::]')).toBe(true);
+    expect(isLocalHost('demo.example.test')).toBe(false);
+  });
+
+  it('outside the demo environment nothing is pinned: any clean https origin is still accepted', () => {
+    expect(getAppBaseUrl(env({ APP_URL: 'https://app.therapybillai.com' }))).toBe('https://app.therapybillai.com');
+    expect(getAppBaseUrl(env({ APP_URL: 'https://anything.example.com' }))).toBe('https://anything.example.com');
+    expect(baseUrlStartupWarnings(env({ APP_URL: 'https://app.therapybillai.com' }))).toEqual([]);
+  });
+
   it('browser origins: the configured address only', () => {
     expect(isAllowedDemoOrigin(DEMO, demoEnv())).toBe(true);
     for (const origin of [

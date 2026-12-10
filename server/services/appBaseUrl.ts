@@ -16,18 +16,22 @@
  * configured and checked at startup, and a link is never built from
  * anything else.
  */
-import { isDemoEnvironment, PRODUCTION_APP_HOST } from './demoEnvironment';
+import {
+  APPROVED_DEMO_APP_ORIGIN,
+  SCRATCH_DEMO_HOST_SUFFIX,
+  canonicalHost,
+  isDemoEnvironment,
+  isLocalHost,
+  isLoopbackHost,
+  isProductionAppHost,
+} from './demoEnvironment';
+
+export { isLoopbackHost };
 
 export const APP_URL_ENV_VAR = 'APP_URL';
 export const BASE_URL_ALIAS_ENV_VAR = 'BASE_URL';
 
 export type ParsedBaseUrl = { ok: true; origin: string; host: string } | { ok: false; reason: string };
-
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-
-export function isLoopbackHost(host: string): boolean {
-  return LOOPBACK_HOSTS.has(host.toLowerCase()) || host.toLowerCase().endsWith('.localhost');
-}
 
 /**
  * Reads a configured address. Accepts an origin only: scheme and host, an
@@ -149,8 +153,13 @@ export function requestClaimedOrigin(req: { protocol: string; get: (name: string
 
 /**
  * Demo environment: what is wrong with the address settings. Empty when
- * they are usable. Stricter than parseBaseUrl: https only, a real host,
- * not production's, and every related setting must name the same origin.
+ * they are usable. Stricter than parseBaseUrl: APP_URL must be exactly the
+ * approved demo origin (or a reserved .test name for local and CI runs),
+ * and every related setting must name that same origin.
+ *
+ * Hosts are compared in one canonical spelling, so an equivalent way of
+ * writing production's or a local address (a trailing dot, another loopback
+ * address) is recognised for what it is.
  */
 export function demoBaseUrlProblems(env: NodeJS.ProcessEnv = process.env): string[] {
   const problems: string[] = [];
@@ -162,8 +171,15 @@ export function demoBaseUrlProblems(env: NodeJS.ProcessEnv = process.env): strin
     return problems;
   }
   if (!app.origin.startsWith('https://')) problems.push('APP_URL must use https in the demo environment');
-  if (isLoopbackHost(app.host)) problems.push('APP_URL must not be a local address in the demo environment');
-  if (app.host === PRODUCTION_APP_HOST) problems.push('APP_URL points at the production application');
+  if (isLocalHost(app.host)) problems.push('APP_URL must not be a local address in the demo environment');
+  if (isProductionAppHost(app.host)) problems.push('APP_URL points at the production application');
+  const isScratch =
+    app.host === canonicalHost(app.host) &&
+    app.host.endsWith(SCRATCH_DEMO_HOST_SUFFIX) &&
+    app.origin === `https://${app.host}`;
+  if (app.origin !== APPROVED_DEMO_APP_ORIGIN && !isScratch) {
+    problems.push(`APP_URL must be ${APPROVED_DEMO_APP_ORIGIN} in the demo environment`);
+  }
 
   const aliasRaw = env[BASE_URL_ALIAS_ENV_VAR];
   if (aliasRaw !== undefined && String(aliasRaw).trim() !== '') {
