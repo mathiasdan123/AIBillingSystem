@@ -18,7 +18,9 @@
  * (server/index.ts). They do NOT run as part of a schema push: that is a
  * separate command, guarded by server/demoMigrationGuard.ts, which must
  * pass before any schema push in the demo environment (`npm run
- * db:push:demo`; drizzle.config.ts refuses a demo push that skipped it).
+ * db:push:demo`). drizzle.config.ts stops the unchecked command there as
+ * an interlock against accidents; isolation itself rests on the demo
+ * task's network reach and credentials, not on these checks.
  * Messages name variables, never their values.
  */
 

@@ -7,9 +7,17 @@
  *
  *   npm run db:push:demo            (this check, then the push)
  *
- * drizzle.config.ts refuses a push in the demo environment unless this
- * check ran first in the same command, so the plain `npm run db:push`
- * cannot be used there by mistake.
+ * drizzle.config.ts stops the plain `npm run db:push` in the demo
+ * environment, so the unchecked command is not used there by mistake. That
+ * is an interlock against accidents, not proof that this check ran and not
+ * a security boundary: the boundary is that the demo task can reach, and
+ * holds credentials for, the demo database only.
+ *
+ * Where it runs: the application image carries this file as
+ * dist/demoMigrationGuard.js together with drizzle-kit and
+ * drizzle.config.ts, and is the image the demo schema-push task uses. The
+ * separate migration image builds the same file, so the command works
+ * there too.
  *
  * What it checks, against the same connection the push will use
  * (DIRECT_URL, else DATABASE_URL):

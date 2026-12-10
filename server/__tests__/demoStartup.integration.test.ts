@@ -15,7 +15,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, execFileSync, type ChildProcess } from 'child_process';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'fs';
 import http from 'http';
 import net from 'net';
 import { tmpdir } from 'os';
@@ -297,11 +297,16 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     expect(first.output()).toMatch(/no sample practice created/);
     expect(await total()).toBe(0);
 
-    // The page shell is marked as demo, and pages may not reach the error tracker.
-    const page = await fetchText(first.port, '/');
-    expect(page.status).toBe(200);
-    expect(page.text).toContain('<meta name="app-environment" content="demo" />');
-    expect(String(page.headers['content-security-policy'])).not.toContain(SENTRY_HOST);
+    // The page shell is marked as demo on every path that returns it -- the
+    // root, the file asked for by name, and an application route -- and
+    // pages may not reach the error tracker.
+    for (const urlPath of ['/', '/index.html', '/patients/123']) {
+      const page = await fetchText(first.port, urlPath);
+      expect(page.status, urlPath).toBe(200);
+      expect(page.text, urlPath).toContain('<meta name="app-environment" content="demo" />');
+      expect(String(page.headers['cache-control']), urlPath).toMatch(/no-store/);
+      expect(String(page.headers['content-security-policy']), urlPath).not.toContain(SENTRY_HOST);
+    }
     await first.stop();
 
     // Restart on the same database.
@@ -384,10 +389,12 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices')).toBe(1);
     expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices WHERE is_demo IS NOT TRUE')).toBe(1);
 
-    const page = await fetchText(server.port, '/');
-    expect(page.status).toBe(200);
-    expect(page.text).not.toContain('app-environment');
-    expect(String(page.headers['content-security-policy'])).toContain(SENTRY_HOST);
+    for (const urlPath of ['/', '/index.html', '/patients/123']) {
+      const page = await fetchText(server.port, urlPath);
+      expect(page.status, urlPath).toBe(200);
+      expect(page.text, urlPath).not.toContain('app-environment');
+      expect(String(page.headers['content-security-policy']), urlPath).toContain(SENTRY_HOST);
+    }
 
     // Demo sign-in stays off unless it is switched on.
     const login = await fetchText(server.port, '/api/demo-login', { method: 'POST', body: '{}' });
@@ -472,6 +479,93 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(outsideDemo.code, outsideDemo.output).toBe(1);
       expect(outsideDemo.output).toMatch(/demo environment only/);
     }, 120_000);
+
+    describe('the packaged command: npm run db:push:demo -- --force', () => {
+      // The files the deployed image holds for a schema push, and nothing
+      // else: package.json, drizzle.config.ts, shared/, node_modules, and
+      // the check as BUILT JavaScript at dist/demoMigrationGuard.js (same
+      // esbuild settings as scripts/build-server.mjs and the Dockerfile).
+      // No server/ source and no TypeScript runner are involved.
+      let layout = '';
+      const command = ['npm', 'run', 'db:push:demo', '--', '--force'];
+      const runPackaged = (env: Record<string, string>) =>
+        new Promise<{ code: number | null; output: string }>((resolve) => {
+          const child = spawn(command[0], command.slice(1), {
+            cwd: layout,
+            env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let output = '';
+          child.stdout!.on('data', (chunk) => { output += chunk.toString(); });
+          child.stderr!.on('data', (chunk) => { output += chunk.toString(); });
+          child.on('exit', (code) => resolve({ code, output }));
+        });
+
+      beforeAll(() => {
+        layout = mkdtempSync(path.join(tmpdir(), 'demo-push-image-'));
+        copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(layout, 'package.json'));
+        copyFileSync(path.join(REPO_ROOT, 'drizzle.config.ts'), path.join(layout, 'drizzle.config.ts'));
+        symlinkSync(path.join(REPO_ROOT, 'shared'), path.join(layout, 'shared'), 'dir');
+        symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(layout, 'node_modules'), 'dir');
+        execFileSync(
+          path.join(REPO_ROOT, 'node_modules', '.bin', 'esbuild'),
+          [
+            path.join(REPO_ROOT, 'server', 'demoMigrationGuard.ts'),
+            '--bundle', '--platform=node', '--format=esm', '--packages=external',
+            `--outfile=${path.join(layout, 'dist', 'demoMigrationGuard.js')}`,
+          ],
+          { cwd: REPO_ROOT, stdio: 'pipe' },
+        );
+      }, 120_000);
+
+      it('on an empty demo database: check passes, push runs, the schema exists; and it can be run again', async () => {
+        const url = await createDatabase('packaged_ok', { schema: false });
+        expect(await publicTableCount(url)).toBe(0);
+
+        const first = await runPackaged(demoEnv(url));
+        expect(first.code, first.output).toBe(0);
+        expect(first.output).toMatch(/Demo pre-migration check passed/);
+
+        const expectedTables = schemaStatements.filter((statement) => /^CREATE TABLE /i.test(statement)).length;
+        expect(expectedTables).toBeGreaterThan(50);
+        expect(await publicTableCount(url)).toBe(expectedTables);
+        expect(
+          await scalar(url, "SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'practices' AND column_name = 'is_demo'"),
+        ).toBe(1);
+        expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices')).toBe(0);
+
+        // The same command against the now-initialized database (every later deploy).
+        const second = await runPackaged(demoEnv(url));
+        expect(second.code, second.output).toBe(0);
+        expect(await publicTableCount(url)).toBe(expectedTables);
+      }, 300_000);
+
+      it('a DIRECT_URL that is not the demo host is rejected and neither database is changed', async () => {
+        const named = await createDatabase('packaged_named', { schema: false });
+        const other = await createDatabase('packaged_other', { schema: false });
+        // The same server under a different host name: a different host as
+        // far as the rule is concerned, and reachable, so a push that got
+        // through WOULD create tables there.
+        const otherUrl = new URL(other);
+        otherUrl.hostname = adminHost === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+        expect(await withClient(otherUrl.toString(), async (client) => (await client.query('SELECT 1 AS ok')).rows[0].ok)).toBe(1);
+
+        const result = await runPackaged({ ...demoEnv(named), DIRECT_URL: otherUrl.toString() });
+        expect(result.code, result.output).not.toBe(0);
+        expect(result.output).toMatch(/DIRECT_URL does not point at the host named by DEMO_DATABASE_HOST/);
+        expect(result.output).not.toMatch(/Demo pre-migration check passed/);
+        expect(await publicTableCount(named)).toBe(0);
+        expect(await publicTableCount(other)).toBe(0);
+      }, 180_000);
+
+      it('a non-demo fixture stops the packaged command before the push', async () => {
+        const url = await createDatabase('packaged_nondemo', { schema: true });
+        await withClient(url, (client) => client.query("INSERT INTO practices (name, is_demo) VALUES ('Fixture', false)"));
+        const result = await runPackaged(demoEnv(url));
+        expect(result.code, result.output).not.toBe(0);
+        expect(result.output).toMatch(/not a demo practice/);
+      }, 180_000);
+    });
 
     it('a schema push in the demo environment that skipped the check is refused and creates nothing', async () => {
       const url = await createDatabase('push_unguarded', { schema: false });

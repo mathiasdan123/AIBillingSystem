@@ -6,16 +6,25 @@ if (!connectionString) {
   throw new Error("DIRECT_URL or DATABASE_URL must be set");
 }
 
-// Demo environment: a schema push is allowed only after the pre-migration
-// check (server/demoMigrationGuard.ts) has passed in the same command, which
-// is what `npm run db:push:demo` does. This file cannot import server code
-// (it ships without it), so the two rules it enforces are spelled out here:
-// the check ran, and the push is aimed at the host named for the demo.
+// Demo environment: an interlock against running the wrong command by
+// accident. `npm run db:push:demo` runs the pre-migration check
+// (server/demoMigrationGuard.ts) and then sets DEMO_MIGRATION_GUARD_PASSED
+// for the push; the plain `npm run db:push` does not, and is stopped here.
+//
+// What this is NOT: proof that the check ran, or a security boundary. The
+// marker is an ordinary environment variable and anyone who can set it can
+// skip the check. What actually keeps a demo push away from any other
+// database is outside this file: the demo task can reach only the demo
+// database on the network, and holds only the demo database's credentials.
+//
+// This file cannot import server code (it ships without it), so the host
+// rule is restated here: the push must be aimed at the host named for the
+// demo.
 if (String(process.env.DEMO_ENVIRONMENT ?? "").trim().toLowerCase() === "true") {
   if (process.env.DEMO_MIGRATION_GUARD_PASSED !== "1") {
     throw new Error(
-      "Demo environment: run the schema push with `npm run db:push:demo`. " +
-        "It runs the pre-migration check first; a push without it is refused.",
+      "Demo environment: run the schema push with `npm run db:push:demo`, " +
+        "which runs the pre-migration check first.",
     );
   }
   let pushHost = "";
