@@ -78,6 +78,9 @@ export async function createDirectTwilioClient(accountSid: string, authToken: st
 }
 
 async function sendSMSTwilio(to: string, message: string): Promise<SMSResult> {
+  if (isOutboundBlocked()) {
+    return { success: false, error: refuseOutbound('sms').message };
+  }
   if (!isTwilioConfigured()) {
     console.log(`[SMS Mock] To: ${to}, Message: ${message}`);
     return {
@@ -129,10 +132,11 @@ export async function sendSMS(
   to: string,
   message: string
 ): Promise<SMSResult> {
-  // Demo environment: a provider that is configured is never called, and the
-  // refusal is a failure, not a send. With no provider configured the
-  // console mock below answers as it does everywhere else.
-  if (isOutboundBlocked() && (useAwsSns() || isTwilioConfigured())) {
+  // Demo environment: refused before a provider is chosen, whether or not
+  // one is configured. The result is a failure, never a send, and neither
+  // the number nor the message is logged. (The console mock below is for
+  // an unconfigured provider outside the demo environment only.)
+  if (isOutboundBlocked()) {
     return { success: false, error: refuseOutbound('sms').message };
   }
   if (useAwsSns()) {
@@ -173,6 +177,11 @@ export async function sendSMSWithPreferenceCheck(
   patientId?: number,
   notificationType?: NotificationType,
 ): Promise<SMSResult> {
+  // Demo environment: refused first, so a preference or quiet-hours skip is
+  // never reported as a success there either.
+  if (isOutboundBlocked()) {
+    return { success: false, error: refuseOutbound('sms').message };
+  }
   if (patientId && notificationType) {
     const prefResult = await shouldSendNotification(patientId, notificationType);
     if (!prefResult.channels.sms) {

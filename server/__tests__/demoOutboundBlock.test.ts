@@ -228,14 +228,55 @@ describe('demo switch ON: fully configured transports are never used', () => {
     }
   });
 
-  it('the SMS console mock (no provider configured) answers as it does everywhere else', async () => {
-    configure({ demo: true, sms: 'none' });
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const result = await (await import('../services/smsService')).sendSMS('5551230000', 'Fixture reminder');
-    log.mockRestore();
-    expect(result.success).toBe(true);
-    expect(result.messageId).toMatch(/^mock-/);
-    expect(totals()).toEqual(ZERO);
+  describe.each([
+    ['Twilio configured', 'twilio'],
+    ['SNS provider selected', 'sns'],
+    ['no provider configured', 'none'],
+  ] as const)('SMS in demo, %s', (_label, sms) => {
+    const REFUSED = { success: false, error: 'Text messages are not sent from the demo environment' };
+    const NUMBER = '5551230000';
+    const TEXT = 'Fixture reminder for Fixture Person';
+
+    it('every SMS entry point returns the explicit failed result: no send, no success, no mock id', async () => {
+      configure({ demo: true, sms });
+      const service = await import('../services/smsService');
+      const results = [
+        await service.sendSMS(NUMBER, TEXT),
+        await service.sendSMSWithPreferenceCheck(NUMBER, TEXT, 1, 'appointmentReminders' as any),
+        await service.sendSMSWithPreferenceCheck(NUMBER, TEXT),
+        await service.sendAppointmentReminderSMS(NUMBER, 'Fixture', new Date('2026-12-20T15:00:00Z'), 'Fixture Practice'),
+        await service.default.sendSMS(NUMBER, TEXT),
+        await (await import('../services/awsSnsSmsService')).sendSMS(NUMBER, TEXT),
+      ];
+      for (const result of results) {
+        expect(result).toEqual(REFUSED);
+        expect(JSON.stringify(result)).not.toMatch(/mock-|skipped/);
+      }
+      expect(service.isSMSConfigured()).toBe(false);
+      expect(totals()).toEqual(ZERO);
+    });
+
+    it('neither the number nor the message reaches the console or the log', async () => {
+      configure({ demo: true, sms });
+      const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
+      const logger = (await import('../services/logger')).default as any;
+      for (const fn of Object.values(logger) as any[]) fn.mockClear();
+      const service = await import('../services/smsService');
+      await service.sendSMS(NUMBER, TEXT);
+      await service.sendSMSWithPreferenceCheck(NUMBER, TEXT, 1, 'appointmentReminders' as any);
+      await service.sendAppointmentReminderSMS(NUMBER, 'Fixture', new Date('2026-12-20T15:00:00Z'), 'Fixture Practice');
+      const written = JSON.stringify([
+        ...spies.flatMap((spy) => spy.mock.calls),
+        ...Object.values(logger).flatMap((fn: any) => fn.mock.calls),
+      ]);
+      spies.forEach((spy) => spy.mockRestore());
+      expect(written).not.toContain(NUMBER);
+      expect(written).not.toContain('Fixture reminder');
+      expect(written).not.toContain('Fixture Person');
+      expect(written).not.toContain('SMS Mock');
+      // The refusal itself is recorded, by channel only.
+      expect(logger.warn).toHaveBeenCalledWith('Demo environment: outbound call refused', { channel: 'sms' });
+    });
   });
 });
 
@@ -252,6 +293,18 @@ describe('demo switch OFF (control): the same actions reach their transport (int
     expect((await import('../services/emailTransportFactory')).isEmailTransportConfigured()).toBe(true);
     expect((await import('../services/smsService')).isSMSConfigured()).toBe(true);
     expect((await import('../services/awsSnsSmsService')).isSnsSmsAvailable()).toBe(true);
+  });
+
+  it('the SMS console mock is unchanged with the switch off: an unconfigured provider answers with a mock id', async () => {
+    configure({ demo: false, sms: 'none' });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const result = await (await import('../services/smsService')).sendSMS('5551230000', 'Fixture reminder');
+    const printed = JSON.stringify(log.mock.calls);
+    log.mockRestore();
+    expect(result.success).toBe(true);
+    expect(result.messageId).toMatch(/^mock-/);
+    expect(printed).toContain('[SMS Mock]');
+    expect(totals()).toEqual(ZERO);
   });
 
   it('payerFetch is the platform fetch: same arguments, same response', async () => {

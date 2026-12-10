@@ -20,6 +20,7 @@
  * Mounted at /api so all paths include their full prefix.
  */
 
+import { refuseSendRequestInDemo } from '../services/demoOutbound';
 import { Router, type Response, type NextFunction } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
@@ -502,6 +503,8 @@ router.post('/waitlist/:id/skip-offer', isAuthenticated, async (req: any, res) =
 // Notify a waitlist patient about an opening
 router.post('/waitlist/:id/notify', isAuthenticated, async (req: any, res) => {
   try {
+    // Demo environment: nothing is sent, so this must not answer as if it were.
+    if (refuseSendRequestInDemo(res, 'message')) return;
     const { date, time, therapistId } = req.body ?? {};
     const practiceId = callerPracticeOrRefuse(req, res);
     if (practiceId === null) return;

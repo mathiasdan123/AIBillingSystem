@@ -14,7 +14,7 @@
 import { isDemoEnvironment } from './demoEnvironment';
 import logger from './logger';
 
-export type OutboundChannel = 'email' | 'sms' | 'payer';
+export type OutboundChannel = 'email' | 'sms' | 'payer' | 'message';
 
 export const DEMO_OUTBOUND_BLOCKED_CODE = 'DEMO_OUTBOUND_BLOCKED';
 
@@ -22,6 +22,7 @@ const MESSAGES: Record<OutboundChannel, string> = {
   email: 'Email is not sent from the demo environment',
   sms: 'Text messages are not sent from the demo environment',
   payer: 'Payer connections are not available in the demo environment',
+  message: 'Email and text messages are not sent from the demo environment',
 };
 
 export class DemoOutboundBlockedError extends Error {
@@ -47,6 +48,23 @@ export function isOutboundBlocked(env: NodeJS.ProcessEnv = process.env): boolean
 export function refuseOutbound(channel: OutboundChannel): DemoOutboundBlockedError {
   logger.warn('Demo environment: outbound call refused', { channel });
   return new DemoOutboundBlockedError(channel);
+}
+
+/**
+ * For endpoints whose whole purpose is to send something (send, resend,
+ * notify). In the demo environment it answers the request with a refusal
+ * and returns true; the handler must then stop, before it creates a token,
+ * writes a "sent" state or builds a message. Outside the demo environment
+ * it does nothing and returns false.
+ */
+export function refuseSendRequestInDemo(
+  res: { status: (code: number) => { json: (body: unknown) => unknown } },
+  channel: OutboundChannel = 'email',
+): boolean {
+  if (!isOutboundBlocked()) return false;
+  const message = refuseOutbound(channel).message;
+  res.status(503).json({ success: false, sent: false, code: DEMO_OUTBOUND_BLOCKED_CODE, message, error: message });
+  return true;
 }
 
 export function outboundBlockedMessage(channel: OutboundChannel): string {
