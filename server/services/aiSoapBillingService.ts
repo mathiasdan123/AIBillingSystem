@@ -769,10 +769,9 @@ is a compliance and liability issue, not just a stylistic preference.
 
 7. **If you are uncertain whether a detail is in the input, omit it.**
 
-8. **Input-proportional output.** The Subjective section in particular
-   must be proportional to the input. No caregiver report = one sentence
-   stating that. Brief caregiver report = a sentence or two. Detailed
-   caregiver report = a fuller paragraph. NEVER pad to fill a section.
+8. If the Caregiver Report field is blank, omit the topic entirely. Keep
+   Subjective proportional to the information provided; use the exact
+   Subjective placeholder only if no subjective information was entered.
 
 9. **TREATMENT GOALS ARE CONTEXT, NOT CONTENT.** When active treatment
    goals are provided, you MAY connect the documented activities to the
@@ -1279,7 +1278,7 @@ fill space. The anti-fabrication rules above OVERRIDE every example here.
     }
   ],
   "billingRationale": "Explanation of the code-assignment reasoning for provider review: which documented details drove each code, which alternative code(s) were considered and why they were not chosen. Never present a choice as the only defensible one, and never describe patient deficits that no observation above documents.",
-  "auditNotes": ["Documentation points supporting the billing codes"]
+  "auditNotes": ["Documentation points supporting the billing codes. Document only facts that support the suggested billing codes. Do not describe which optional inputs were blank or omitted from the note."]
 }
 
 REQUIREMENTS (the anti-fabrication rules at the top OVERRIDE all of these):
@@ -1618,10 +1617,10 @@ export function stripUnsupportedMoodClause(text: string, hasMood: boolean): stri
 // actually filled in.
 //
 // Scoped to the confirmed vocabulary (caregiver report / mood / presentation
-// + was/were (not) documented/obtained/provided/recorded/reported) rather
+// + was/were (not) documented/entered/obtained/provided/recorded/reported) rather
 // than a broader net, matching the discipline from the mood backstop above.
 const DOCUMENTATION_DENIAL_CLAUSE =
-  /(?:^|(?<=[.!?]\s))(?:No\s+[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\b[^.!?\n]*?\b(?:documented|obtained|provided|recorded|reported)\b|[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\s+not\b[^.!?\n]*?\b(?:documented|obtained|provided|recorded|reported)\b)[^.!?\n]*[.!?]/gim;
+  /(?:^|(?<=[.!?]\s))(?:No\s+[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\b[^.!?\n]*?\b(?:documented|entered|obtained|provided|recorded|reported)\b|[^.!?\n]*?\b(?:caregiver report|mood|presentation)\b[^.!?\n]*?\b(?:was|were)\s+not\b[^.!?\n]*?\b(?:documented|entered|obtained|provided|recorded|reported)\b)[^.!?\n]*[.!?]/gim;
 
 /** Detection only (no mutation) -- mirrors hasUnsupportedMoodClause. */
 export function hasUnsupportedDocumentationDenialClause(text: string): boolean {
@@ -1645,6 +1644,37 @@ export function stripUnsupportedDocumentationDenialClause(text: string): string 
     { originalLength: text.length, strippedLength: stripped.length },
   );
   return stripped;
+}
+
+// ---------------------------------------------------------------------------
+// Audit notes only: what is left of an entry after a documentation-denial
+// sentence was stripped from it. An entry that existed only to say an optional
+// input was blank is now either empty or a leftover stub that refers back to
+// the removed sentence ("None is stated in the note."). Neither is a
+// documentation point, so the entry is dropped. An entry that also carries
+// other content keeps that content exactly as the cleanup left it. An entry
+// that never held a denial sentence is not looked at here at all.
+// ---------------------------------------------------------------------------
+const OMISSION_STUB_SENTENCE =
+  /^(?:none|nothing|neither|no\s+(?:[a-z/-]+\s+){0,4}?(?:content|information|details?|statements?|sentences?|text|mention|entr(?:y|ies)))\s+(?:is|are|was|were|has\s+been|have\s+been)\s+(?:stated|included|added|entered|documented|recorded|noted|mentioned|written|provided|reported|described)\b[^.!?]*[.!?]?$/i;
+
+/** True when the text is empty or every sentence in it is an omission stub. */
+export function isOmissionOnlyRemainder(text: string): boolean {
+  const remaining = (text || "").trim();
+  if (!remaining) return true;
+  const sentences = remaining.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean);
+  return sentences.every((sentence) => OMISSION_STUB_SENTENCE.test(sentence));
+}
+
+/**
+ * Decide what an audit-notes entry becomes after cleanup. Returns the cleaned
+ * entry, or null when the entry should be dropped.
+ */
+export function auditNoteAfterCleanup(original: string, cleaned: string): string | null {
+  if (!hasUnsupportedDocumentationDenialClause(original)) return cleaned;
+  if (!isOmissionOnlyRemainder(cleaned)) return cleaned;
+  logger.warn("Dropped an audit-notes entry that only described a blank optional input");
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2242,9 +2272,11 @@ export async function validateAndEnhanceResponse(
     timeBlocks,
     totalReimbursement,
     billingRationale: cleanRationale(aiResponse.billingRationale || ""),
-    auditNotes: (aiResponse.auditNotes || []).map((n: unknown) =>
-      typeof n === "string" ? cleanRationale(n) : n,
-    ),
+    auditNotes: (aiResponse.auditNotes || []).flatMap((n: unknown) => {
+      if (typeof n !== "string") return [n];
+      const kept = auditNoteAfterCleanup(n, cleanRationale(n));
+      return kept === null ? [] : [kept];
+    }),
     generationMode: "ai",
   };
 }
