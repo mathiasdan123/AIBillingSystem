@@ -20,6 +20,7 @@ import type SMTPTransport from "nodemailer/lib/smtp-transport";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import logger from "./logger";
 import { getOutboundEmailBlock } from "./notificationPreferencesService";
+import { isOutboundBlocked, refuseOutbound } from "./demoOutbound";
 
 export function useAwsSes(): boolean {
   return (process.env.EMAIL_PROVIDER || "").toLowerCase() === "aws";
@@ -31,6 +32,9 @@ export function useAwsSes(): boolean {
  * raw SMTP needs both.
  */
 export function isEmailTransportConfigured(): boolean {
+  // Demo environment: email is never available, whatever is configured, so
+  // callers take the same path they take with no mail settings at all.
+  if (isOutboundBlocked()) return false;
   if (useAwsSes()) return true;
   return !!(process.env.SMTP_USER && process.env.SMTP_PASS);
 }
@@ -116,9 +120,48 @@ function withOutboundGuard(real: Transporter): Transporter {
   return guarded;
 }
 
+/**
+ * A transporter that cannot send. No mail client is built and no
+ * connection is opened; every send fails with the demo-environment error,
+ * so a caller can never read the outcome as "sent".
+ */
+function createBlockedTransporter(): Transporter {
+  const blocked = Object.create(nodemailer.createTransport({ jsonTransport: true })) as Transporter;
+  blocked.sendMail = ((_mailOptions: any, callback?: any) => {
+    const error = refuseOutbound("email");
+    if (typeof callback === "function") {
+      callback(error, null);
+      return undefined;
+    }
+    return Promise.reject(error);
+  }) as Transporter["sendMail"];
+  blocked.verify = ((callback?: any) => {
+    const error = refuseOutbound("email");
+    if (typeof callback === "function") {
+      callback(error);
+      return undefined;
+    }
+    return Promise.reject(error);
+  }) as Transporter["verify"];
+  return blocked;
+}
+
+/**
+ * For the few call sites that build their own SMTP transporter instead of
+ * using createEmailTransporter. Outside the demo environment it is exactly
+ * nodemailer.createTransport(config), as those call sites did before.
+ */
+export function createDirectSmtpTransporter(
+  smtpConfig: SMTPTransport.Options
+): Transporter {
+  if (isOutboundBlocked()) return createBlockedTransporter();
+  return nodemailer.createTransport(smtpConfig);
+}
+
 export function createEmailTransporter(
   smtpConfig: SMTPTransport.Options
 ): Transporter {
+  if (isOutboundBlocked()) return createBlockedTransporter();
   if (useAwsSes()) {
     return withOutboundGuard(nodemailer.createTransport({
       SES: {

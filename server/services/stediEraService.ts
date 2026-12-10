@@ -21,6 +21,7 @@
  * Note the two DIFFERENT hosts: polling lives on core, the report lives on the
  * same healthcare base the claims client already uses.
  */
+import { payerFetch } from './payerHttp';
 import logger from './logger';
 
 /** Polling lives on the core API, not the healthcare one. */
@@ -67,7 +68,7 @@ export async function pollTransactions(params: {
   else throw new Error('pollTransactions requires startDateTime or pageToken');
 
   const url = `${STEDI_CORE_BASE}${POLL_PATH}?${qs.toString()}`;
-  const response = await fetch(url, { method: 'GET', headers: headers(apiKey) });
+  const response = await payerFetch(url, { method: 'GET', headers: headers(apiKey) });
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
@@ -159,7 +160,7 @@ export async function fetch835Report(params: {
   const { apiKey, transactionId } = params;
   const url = `${STEDI_HEALTHCARE_BASE}${report835Path(transactionId)}`;
 
-  const response = await fetch(url, { method: 'GET', headers: headers(apiKey) });
+  const response = await payerFetch(url, { method: 'GET', headers: headers(apiKey) });
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');

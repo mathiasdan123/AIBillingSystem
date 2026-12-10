@@ -8,6 +8,7 @@
  * - Electronic remittance advice (835)
  */
 
+import { payerFetch } from './payerHttp';
 import type { BenefitTier, NetworkTiers } from '@shared/schema';
 import logger from './logger';
 import { safeErrorFields } from '../utils/safeErrorFields';
@@ -503,7 +504,7 @@ export async function checkEligibility(request: EligibilityRequest, practiceId?:
   };
 
   try {
-    const response = await fetch(`${STEDI_API_BASE}${STEDI_ELIGIBILITY_PATH}`, {
+    const response = await payerFetch(`${STEDI_API_BASE}${STEDI_ELIGIBILITY_PATH}`, {
       method: 'POST',
       headers: getHeaders(stediKey?.apiKey),
       body: JSON.stringify(payload),
@@ -724,7 +725,7 @@ export async function submitClaim(
     // testMode -> validation endpoint: full clearinghouse edits, no
     // transmission. Real submission is the only path that reaches a payer.
     const claimsPath = testMode ? STEDI_CLAIMS_VALIDATION_PATH : STEDI_CLAIMS_PATH;
-    const response = await fetch(`${STEDI_API_BASE}${claimsPath}`, {
+    const response = await payerFetch(`${STEDI_API_BASE}${claimsPath}`, {
       method: 'POST',
       headers: getHeaders(stediKey?.apiKey),
       body: JSON.stringify(payload),
@@ -941,7 +942,7 @@ export async function checkClaimStatus(request: ClaimStatusRequest, practiceId: 
   };
 
   try {
-    const response = await fetch(`${STEDI_API_BASE}${STEDI_CLAIM_STATUS_PATH}`, {
+    const response = await payerFetch(`${STEDI_API_BASE}${STEDI_CLAIM_STATUS_PATH}`, {
       method: 'POST',
       headers: getHeaders(stediKey?.apiKey),
       body: JSON.stringify(payload),
@@ -1805,7 +1806,7 @@ export async function getDetailedBenefits(
   };
 
   try {
-    const response = await fetch(`${STEDI_API_BASE}${STEDI_ELIGIBILITY_PATH}`, {
+    const response = await payerFetch(`${STEDI_API_BASE}${STEDI_ELIGIBILITY_PATH}`, {
       method: 'POST',
       headers: getHeaders(stediKey?.apiKey),
       body: JSON.stringify(payload),
@@ -2138,7 +2139,7 @@ export async function searchPayers(
 
   // Reuse getHeaders() so this stays in lockstep with every other Stedi call
   // if the auth/header format ever changes.
-  const response = await fetch(url, {
+  const response = await payerFetch(url, {
     method: 'GET',
     headers: getHeaders(apiKey),
   });

@@ -1,3 +1,4 @@
+import { payerFetch } from '../../../services/payerHttp';
 import type {
   NormalizedEligibility,
   NormalizedBenefits,
@@ -82,7 +83,7 @@ export class MedicareAdapter extends BasePayerAdapter {
     const start = Date.now();
 
     try {
-      const response = await fetch(`${this.baseUrl}/health`, {
+      const response = await payerFetch(`${this.baseUrl}/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(10000),
       });

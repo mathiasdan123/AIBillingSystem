@@ -6,6 +6,7 @@
  * Rate limited to prevent spam (5 per IP per hour).
  */
 
+import { isOutboundBlocked, outboundBlockedMessage } from '../services/demoOutbound';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { sendEmail, isSmtpConfigured } from '../services/emailService';
@@ -72,6 +73,12 @@ router.post('/contact', async (req: Request, res: Response) => {
     }
 
     const { name, email, message } = result.data;
+
+    // Demo environment: nothing is emailed, so the form must not answer as
+    // if the message had been delivered.
+    if (isOutboundBlocked()) {
+      return res.status(503).json({ success: false, error: outboundBlockedMessage('email') });
+    }
 
     // Send email
     const emailResult = await sendEmail({

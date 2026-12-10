@@ -31,6 +31,7 @@
  * integration. Callers decide how to surface failures.
  */
 
+import { payerFetch } from './payerHttp';
 import logger from './logger';
 
 export const ENROLLMENT_API_BASE =
@@ -148,7 +149,7 @@ export interface CreateProviderResult {
 export async function createStediProvider(
   apiKey: string,
   input: CreateProviderInput,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = payerFetch,
 ): Promise<CreateProviderResult> {
   const contact = input.contact ? compactContact(input.contact) : undefined;
   const body: Record<string, any> = {
@@ -188,7 +189,7 @@ export async function createStediProvider(
 export async function findStediProviderByNpi(
   apiKey: string,
   npi: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = payerFetch,
 ): Promise<CreateProviderResult> {
   try {
     let pageToken: string | undefined;
@@ -220,7 +221,7 @@ export async function findStediProviderByNpi(
 export async function ensureStediProvider(
   apiKey: string,
   input: CreateProviderInput,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = payerFetch,
 ): Promise<CreateProviderResult> {
   const created = await createStediProvider(apiKey, input, fetchImpl);
   if (created.ok) return created;
@@ -269,7 +270,7 @@ export interface CreateEnrollmentResult {
 export async function createStediEnrollment(
   apiKey: string,
   input: CreateEnrollmentInput,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = payerFetch,
 ): Promise<CreateEnrollmentResult> {
   const body: Record<string, any> = {
     provider: { id: input.providerId },

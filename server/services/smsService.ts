@@ -10,6 +10,7 @@
 
 import { shouldSendNotification, type NotificationType } from './notificationPreferencesService';
 import * as awsSnsSmsService from './awsSnsSmsService';
+import { isOutboundBlocked, refuseOutbound } from './demoOutbound';
 
 interface SMSResult {
   success: boolean;
@@ -23,6 +24,8 @@ function useAwsSns(): boolean {
 
 // Check if SMS sending is configured (Twilio credentials, or AWS SNS via the task role)
 export function isSMSConfigured(): boolean {
+  // Demo environment: no SMS provider is ever available.
+  if (isOutboundBlocked()) return false;
   if (useAwsSns()) {
     return awsSnsSmsService.isSnsSmsAvailable();
   }
@@ -60,6 +63,20 @@ async function getTwilioClient() {
   return twilioClient;
 }
 
+/**
+ * For the one call site that builds its own Twilio client instead of using
+ * sendSMS. Outside the demo environment it is exactly twilio(sid, token),
+ * as that call site did before. In the demo environment no client is built
+ * and the caller's send fails.
+ */
+export async function createDirectTwilioClient(accountSid: string, authToken: string): Promise<any> {
+  if (isOutboundBlocked()) {
+    throw refuseOutbound('sms');
+  }
+  const twilio = await import('twilio');
+  return twilio.default(accountSid, authToken);
+}
+
 async function sendSMSTwilio(to: string, message: string): Promise<SMSResult> {
   if (!isTwilioConfigured()) {
     console.log(`[SMS Mock] To: ${to}, Message: ${message}`);
@@ -70,6 +87,9 @@ async function sendSMSTwilio(to: string, message: string): Promise<SMSResult> {
   }
 
   try {
+    if (isOutboundBlocked()) {
+      return { success: false, error: refuseOutbound('sms').message };
+    }
     const client = await getTwilioClient();
     if (!client) {
       return { success: false, error: 'Twilio client not available' };
@@ -109,6 +129,12 @@ export async function sendSMS(
   to: string,
   message: string
 ): Promise<SMSResult> {
+  // Demo environment: a provider that is configured is never called, and the
+  // refusal is a failure, not a send. With no provider configured the
+  // console mock below answers as it does everywhere else.
+  if (isOutboundBlocked() && (useAwsSns() || isTwilioConfigured())) {
+    return { success: false, error: refuseOutbound('sms').message };
+  }
   if (useAwsSns()) {
     return awsSnsSmsService.sendSMS(to, message);
   }

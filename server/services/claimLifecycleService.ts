@@ -11,6 +11,7 @@
  * reconciled is worse than showing both sources side by side. Wiring it into
  * status updates is a follow-up product decision.
  */
+import { payerFetch } from './payerHttp';
 import logger from './logger';
 
 // NOTE the dedicated host: the Lifecycle API lives on claims.us.stedi.com
@@ -68,7 +69,7 @@ export async function listLifecycleClaims(params: {
   }
 
   const url = `${STEDI_CLAIMS_BASE}/claims?${qs.toString()}`;
-  const response = await fetch(url, {
+  const response = await payerFetch(url, {
     method: 'GET',
     headers: { Authorization: `Key ${params.apiKey}` },
   });

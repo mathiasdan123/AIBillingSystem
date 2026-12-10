@@ -13,6 +13,7 @@
  */
 
 import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
+import { isOutboundBlocked, refuseOutbound } from "./demoOutbound";
 
 interface SMSResult {
   success: boolean;
@@ -30,6 +31,7 @@ function getClient(): SNSClient {
 }
 
 export function isSnsSmsAvailable(): boolean {
+  if (isOutboundBlocked()) return false; // never available in the demo environment
   return true; // Credentials come from the task role, not an API key - always "configured".
 }
 
@@ -55,6 +57,10 @@ function formatPhoneNumber(phone: string): string | null {
 }
 
 export async function sendSMS(to: string, message: string): Promise<SMSResult> {
+  // Demo environment: refused before a client is built or a number is read.
+  if (isOutboundBlocked()) {
+    return { success: false, error: refuseOutbound("sms").message };
+  }
   const formattedPhone = formatPhoneNumber(to);
   if (!formattedPhone) {
     return { success: false, error: "Invalid phone number format" };

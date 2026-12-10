@@ -1,3 +1,4 @@
+import { payerFetch } from '../../services/payerHttp';
 // @ts-ignore
 import { v4 as uuidv4 } from 'uuid';
 import type {
@@ -166,7 +167,7 @@ export abstract class BasePayerAdapter implements IPayerAdapter {
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        const response = await fetch(url, {
+        const response = await payerFetch(url, {
           ...options,
           signal: AbortSignal.timeout(30000), // 30 second timeout
         });

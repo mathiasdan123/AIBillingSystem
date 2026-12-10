@@ -402,6 +402,77 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     await server.stop();
   }, 240_000);
 
+  describe('scheduled jobs and outbound mail', () => {
+    // The scheduler's leader lock, as PostgreSQL sees it for one database.
+    const SCHEDULER_LOCKS =
+      "SELECT count(*)::int AS n FROM pg_locks l JOIN pg_database d ON d.oid = l.database " +
+      "WHERE l.locktype = 'advisory' AND l.objid = 728104953 AND d.datname = current_database()";
+    // A stand-in mail server: counts connections, accepts nothing.
+    let mailPort = 0;
+    let mailConnections = 0;
+    let mailServer: net.Server;
+    const CONTACT = JSON.stringify({ name: 'Fixture Person', email: 'fixture.person@example.test', message: 'Fixture message' });
+
+    beforeAll(async () => {
+      mailServer = net.createServer((socket) => {
+        mailConnections += 1;
+        socket.on('error', () => {});
+        socket.end('421 fixture listener\r\n');
+      });
+      await new Promise<void>((resolve) => mailServer.listen(0, '127.0.0.1', resolve));
+      mailPort = (mailServer.address() as net.AddressInfo).port;
+    });
+    afterAll(async () => {
+      await new Promise<void>((resolve) => mailServer.close(() => resolve()));
+    });
+
+    it('demo: no job is registered, the leader lock is never taken, and the contact form sends nothing and does not claim to', async () => {
+      const url = await createDatabase('nojobs', { schema: true });
+      // The suite's other starts opt out of the scheduler; these two leave it on.
+      const server = await boot({ ...demoEnv(url), DISABLE_SCHEDULER: '', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(mailPort) });
+      expect(await server.waitForHealth(), server.output()).not.toBeNull();
+
+      // Give an election (which runs right after listening when the scheduler is on) time to happen.
+      await new Promise((r) => setTimeout(r, 4000));
+      expect(server.output()).toMatch(/Scheduler not started: the demo environment runs no scheduled jobs/);
+      expect(server.output()).not.toMatch(/Scheduler disabled via DISABLE_SCHEDULER/);
+      expect(server.output()).not.toMatch(/acquired leadership/);
+      expect(server.output()).not.toMatch(/registering jobs/);
+      expect(await scalar(url, SCHEDULER_LOCKS)).toBe(0);
+
+      const before = mailConnections;
+      const contact = await fetchText(server.port, '/api/contact', { method: 'POST', body: CONTACT });
+      expect(contact.status).toBe(503);
+      expect(JSON.parse(contact.text).success).toBe(false);
+      expect(mailConnections).toBe(before);
+      await server.stop();
+    }, 240_000);
+
+    it('switch off (control): the scheduler takes the leader lock and registers its jobs; an unconfigured contact form behaves as before and sends nothing', async () => {
+      const url = await createDatabase('jobs', { schema: true });
+      // The suite's other starts opt out of the scheduler; these two leave it on.
+      const server = await boot({ ...productionEnv(url), DISABLE_SCHEDULER: '', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(mailPort) });
+      expect(await server.waitForHealth(), server.output()).not.toBeNull();
+
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline && !/acquired leadership, registering jobs/.test(server.output())) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      expect(server.output()).toMatch(/acquired leadership, registering jobs/);
+      expect(server.output()).not.toMatch(/Scheduler not started/);
+      expect(await scalar(url, SCHEDULER_LOCKS)).toBe(1);
+
+      // No mail credentials are configured, so this is the existing
+      // "logged, not emailed" answer; nothing is sent.
+      const before = mailConnections;
+      const contact = await fetchText(server.port, '/api/contact', { method: 'POST', body: CONTACT });
+      expect(contact.status).toBe(200);
+      expect(JSON.parse(contact.text).success).toBe(true);
+      expect(mailConnections).toBe(before);
+      await server.stop();
+    }, 240_000);
+  });
+
   describe('error reporting', () => {
     // The same failure in both environments: the built client is missing, so
     // startup fails after the checks and reaches the path that reports a

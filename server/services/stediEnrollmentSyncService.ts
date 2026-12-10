@@ -29,6 +29,7 @@
  * (db-free, unit-tested); re-exported here for back-compat.
  */
 
+import { payerFetch } from './payerHttp';
 import { storage } from '../storage';
 import logger from './logger';
 import { getStediApiKeyForPractice } from './stediService';
@@ -107,7 +108,7 @@ async function defaultFetchEnrollments(apiKey: string): Promise<StediEnrollmentR
 
   for (const url of candidates) {
     try {
-      const response = await fetch(url, {
+      const response = await payerFetch(url, {
         method: 'GET',
         headers: {
           Authorization: `Key ${apiKey}`,
