@@ -18,7 +18,7 @@ import {
   requestClaimedOrigin,
 } from '../services/appBaseUrl';
 
-const DEMO = 'https://demo.example.test';
+const DEMO = 'https://demo.therapybillai.com';
 const env = (values: Record<string, string>) => values as NodeJS.ProcessEnv;
 const demoEnv = (values: Record<string, string> = {}) =>
   env({ DEMO_ENVIRONMENT: 'true', APP_URL: DEMO, ALLOWED_ORIGINS: DEMO, ...values });
@@ -29,11 +29,11 @@ const hostileRequest = () => {
 
 describe('parseBaseUrl', () => {
   it.each([
-    ['https://demo.example.test', 'https://demo.example.test'],
-    ['https://demo.example.test/', 'https://demo.example.test'],
-    ['  https://demo.example.test  ', 'https://demo.example.test'],
-    ['HTTPS://Demo.Example.Test', 'https://demo.example.test'],
-    ['https://demo.example.test:8443', 'https://demo.example.test:8443'],
+    ['https://demo.therapybillai.com', 'https://demo.therapybillai.com'],
+    ['https://demo.therapybillai.com/', 'https://demo.therapybillai.com'],
+    ['  https://demo.therapybillai.com  ', 'https://demo.therapybillai.com'],
+    ['HTTPS://Demo.TherapyBillAI.com', 'https://demo.therapybillai.com'],
+    ['https://demo.therapybillai.com:8443', 'https://demo.therapybillai.com:8443'],
     ['http://localhost:5000', 'http://localhost:5000'],
     ['http://127.0.0.1:5000/', 'http://127.0.0.1:5000'],
   ])('accepts %j as %j', (raw, origin) => {
@@ -44,20 +44,20 @@ describe('parseBaseUrl', () => {
     [undefined, 'is not set'],
     ['', 'is not set'],
     ['   ', 'is not set'],
-    ['demo.example.test', 'is not a readable URL'],
-    ['//demo.example.test', 'is not a readable URL'],
-    ['ftp://demo.example.test', 'must start with https://'],
+    ['demo.therapybillai.com', 'is not a readable URL'],
+    ['//demo.therapybillai.com', 'is not a readable URL'],
+    ['ftp://demo.therapybillai.com', 'must start with https://'],
     ['javascript:alert(1)', 'must start with https://'],
-    ['http://demo.example.test', 'must use https'],
-    ['https://user:pass@demo.example.test', 'must not contain a user name or password'],
-    ['https://demo.example.test/app', 'must not contain a path'],
-    ['https://demo.example.test/?next=x', 'must not contain a query string or fragment'],
-    ['https://demo.example.test?', 'must not contain a query string or fragment'],
-    ['https://demo.example.test/#frag', 'must not contain a query string or fragment'],
-    ['https://demo.example.test\r\nX-Injected: 1', 'contains characters that are not allowed in an address'],
-    ['https://demo.example.test <script>', 'contains characters that are not allowed in an address'],
-    ['https://demo.example.test"', 'contains characters that are not allowed in an address'],
-    ['https://demo.example.test\\@attacker.example.test', 'contains characters that are not allowed in an address'],
+    ['http://demo.therapybillai.com', 'must use https'],
+    ['https://user:pass@demo.therapybillai.com', 'must not contain a user name or password'],
+    ['https://demo.therapybillai.com/app', 'must not contain a path'],
+    ['https://demo.therapybillai.com/?next=x', 'must not contain a query string or fragment'],
+    ['https://demo.therapybillai.com?', 'must not contain a query string or fragment'],
+    ['https://demo.therapybillai.com/#frag', 'must not contain a query string or fragment'],
+    ['https://demo.therapybillai.com\r\nX-Injected: 1', 'contains characters that are not allowed in an address'],
+    ['https://demo.therapybillai.com <script>', 'contains characters that are not allowed in an address'],
+    ['https://demo.therapybillai.com"', 'contains characters that are not allowed in an address'],
+    ['https://demo.therapybillai.com\\@attacker.example.test', 'contains characters that are not allowed in an address'],
   ])('rejects %j (%s)', (raw, reason) => {
     expect(parseBaseUrl(raw)).toEqual({ ok: false, reason });
   });
@@ -141,8 +141,8 @@ describe('demo environment', () => {
   it.each([
     ['unset', {}],
     ['blank', { APP_URL: '  ' }],
-    ['malformed', { APP_URL: 'demo.example.test' }],
-    ['with a path', { APP_URL: 'https://demo.example.test/x' }],
+    ['malformed', { APP_URL: 'demo.therapybillai.com' }],
+    ['with a path', { APP_URL: 'https://demo.therapybillai.com/x' }],
   ])('address %s: no link is built at all (throws), whatever fallback is offered', (_label, values) => {
     const e = env({ DEMO_ENVIRONMENT: 'true', ...values });
     const fallback = vi.fn(() => 'https://attacker.example.test');
@@ -160,10 +160,10 @@ describe('demo environment', () => {
 
   it.each([
     [{ APP_URL: '' }, 'APP_URL must be set in the demo environment'],
-    [{ APP_URL: 'demo.example.test' }, 'APP_URL is not a readable URL'],
-    [{ APP_URL: 'http://demo.example.test' }, 'APP_URL must use https'],
-    [{ APP_URL: 'https://demo.example.test/app' }, 'APP_URL must not contain a path'],
-    [{ APP_URL: 'https://u:p@demo.example.test' }, 'APP_URL must not contain a user name or password'],
+    [{ APP_URL: 'demo.therapybillai.com' }, 'APP_URL is not a readable URL'],
+    [{ APP_URL: 'http://demo.therapybillai.com' }, 'APP_URL must use https'],
+    [{ APP_URL: 'https://demo.therapybillai.com/app' }, 'APP_URL must not contain a path'],
+    [{ APP_URL: 'https://u:p@demo.therapybillai.com' }, 'APP_URL must not contain a user name or password'],
     [{ APP_URL: 'http://localhost:5000', ALLOWED_ORIGINS: 'http://localhost:5000' }, 'APP_URL must use https in the demo environment'],
     [{ APP_URL: 'https://localhost', ALLOWED_ORIGINS: 'https://localhost' }, 'APP_URL must not be a local address in the demo environment'],
     [{ APP_URL: 'https://app.therapybillai.com', ALLOWED_ORIGINS: 'https://app.therapybillai.com' }, 'APP_URL points at the production application'],
@@ -188,10 +188,11 @@ describe('demo environment', () => {
     expect(appBaseUrlAtModuleLoad('https://app.therapybillai.com', env({ APP_URL: 'https://app.example.test' }))).toBe('https://app.example.test');
   });
 
-  it('the approved demo address passes; so does a reserved .test name for local runs', () => {
-    const approved = 'https://demo.therapybillai.com';
-    expect(demoBaseUrlProblems(demoEnv({ APP_URL: approved, ALLOWED_ORIGINS: approved }))).toEqual([]);
-    expect(demoBaseUrlProblems(demoEnv({ APP_URL: 'https://scratch.test', ALLOWED_ORIGINS: 'https://scratch.test' }))).toEqual([]);
+  it('the approved demo address passes, and it is the only one', async () => {
+    const { APPROVED_DEMO_APP_ORIGIN } = await import('../services/demoEnvironment');
+    expect(APPROVED_DEMO_APP_ORIGIN).toBe('https://demo.therapybillai.com');
+    expect(DEMO).toBe(APPROVED_DEMO_APP_ORIGIN);
+    expect(demoBaseUrlProblems(demoEnv())).toEqual([]);
   });
 
   // Each of these sets ALLOWED_ORIGINS to the very same text as APP_URL, so
@@ -233,6 +234,9 @@ describe('demo environment', () => {
     'https://10.0.0.5',
     'https://192.168.1.10',
     'https://demo.example.com',
+    'https://demo.test',
+    'https://scratch.test',
+    'https://demo.example.test',
     'https://demo.test.',
     'https://test',
     'https://demo.test:8443',
@@ -256,7 +260,7 @@ describe('demo environment', () => {
     }
     expect(isLocalHost('0.0.0.0')).toBe(true);
     expect(isLocalHost('[::]')).toBe(true);
-    expect(isLocalHost('demo.example.test')).toBe(false);
+    expect(isLocalHost('demo.therapybillai.com')).toBe(false);
   });
 
   it('outside the demo environment nothing is pinned: any clean https origin is still accepted', () => {
@@ -268,8 +272,8 @@ describe('demo environment', () => {
   it('browser origins: the configured address only', () => {
     expect(isAllowedDemoOrigin(DEMO, demoEnv())).toBe(true);
     for (const origin of [
-      'https://app.therapybillai.com', 'https://demo.example.test.attacker.example.test', 'http://demo.example.test',
-      'https://demo.example.test:444', 'https://DEMO.example.test', 'http://localhost:5000', 'null', '',
+      'https://app.therapybillai.com', 'https://demo.therapybillai.com.attacker.example.test', 'http://demo.therapybillai.com',
+      'https://demo.therapybillai.com:444', 'https://DEMO.example.test', 'http://localhost:5000', 'null', '',
     ]) {
       expect(isAllowedDemoOrigin(origin, demoEnv()), origin).toBe(false);
     }

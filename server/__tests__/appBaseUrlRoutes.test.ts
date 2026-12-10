@@ -55,7 +55,7 @@ vi.mock('../replitAuth', () => ({
 import patientsRouter from '../routes/patients';
 import localAuthRouter from '../routes/localAuth';
 
-const DEMO = 'https://demo.example.test';
+const DEMO = 'https://demo.therapybillai.com';
 const ATTACKER = 'attacker.example.test';
 const PATIENT = { id: 1001, practiceId: 11, firstName: 'Syn', lastName: 'Patient', email: 'syn.patient@synthetic.test' };
 const MANAGED = ['DEMO_ENVIRONMENT', 'APP_URL', 'BASE_URL', 'ALLOWED_ORIGINS'];
@@ -122,7 +122,7 @@ describe('demo environment: every link uses the configured demo address', () => 
     const res = await forgot(app);
     expect(res.status).toBe(200);
     expect(h.sendEmail).toHaveBeenCalledTimes(1);
-    expect(hostsSent()).toEqual(['demo.example.test']);
+    expect(hostsSent()).toEqual(['demo.therapybillai.com']);
     expect(linksSent().some((link) => link.startsWith(`${DEMO}/reset-password/`))).toBe(true);
     expect(JSON.stringify(h.sendEmail.mock.calls)).not.toContain(ATTACKER);
     expect(JSON.stringify(h.sendEmail.mock.calls)).not.toMatch(/app\.therapybillai\.com|localhost/);
@@ -136,7 +136,7 @@ describe('demo environment: every link uses the configured demo address', () => 
   });
 
   it('a malformed address is treated the same way: no link from the request, production or localhost', async () => {
-    process.env.APP_URL = 'https://demo.example.test/app?x=1';
+    process.env.APP_URL = 'https://demo.therapybillai.com/app?x=1';
     const res = await forgot(app);
     expect(res.status).toBe(500);
     expect(h.sendEmail).not.toHaveBeenCalled();

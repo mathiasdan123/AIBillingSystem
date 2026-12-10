@@ -18,8 +18,6 @@
  */
 import {
   APPROVED_DEMO_APP_ORIGIN,
-  SCRATCH_DEMO_HOST_SUFFIX,
-  canonicalHost,
   isDemoEnvironment,
   isLocalHost,
   isLoopbackHost,
@@ -154,8 +152,8 @@ export function requestClaimedOrigin(req: { protocol: string; get: (name: string
 /**
  * Demo environment: what is wrong with the address settings. Empty when
  * they are usable. Stricter than parseBaseUrl: APP_URL must be exactly the
- * approved demo origin (or a reserved .test name for local and CI runs),
- * and every related setting must name that same origin.
+ * approved demo origin, and every related setting must name that same
+ * origin.
  *
  * Hosts are compared in one canonical spelling, so an equivalent way of
  * writing production's or a local address (a trailing dot, another loopback
@@ -173,11 +171,7 @@ export function demoBaseUrlProblems(env: NodeJS.ProcessEnv = process.env): strin
   if (!app.origin.startsWith('https://')) problems.push('APP_URL must use https in the demo environment');
   if (isLocalHost(app.host)) problems.push('APP_URL must not be a local address in the demo environment');
   if (isProductionAppHost(app.host)) problems.push('APP_URL points at the production application');
-  const isScratch =
-    app.host === canonicalHost(app.host) &&
-    app.host.endsWith(SCRATCH_DEMO_HOST_SUFFIX) &&
-    app.origin === `https://${app.host}`;
-  if (app.origin !== APPROVED_DEMO_APP_ORIGIN && !isScratch) {
+  if (app.origin !== APPROVED_DEMO_APP_ORIGIN) {
     problems.push(`APP_URL must be ${APPROVED_DEMO_APP_ORIGIN} in the demo environment`);
   }
 

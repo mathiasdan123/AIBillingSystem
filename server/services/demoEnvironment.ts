@@ -32,16 +32,11 @@ export const PRODUCTION_DATABASE_INSTANCE = 'therapybill-db';
 /** Host name of the production application. */
 export const PRODUCTION_APP_HOST = 'app.therapybillai.com';
 /**
- * The one address the deployed demo environment may use. APP_URL must be
- * exactly this origin there.
+ * The one address the demo environment may use. APP_URL must be exactly
+ * this origin whenever the demo switch is on. There is no exception and no
+ * setting that changes it; tests use this same value as their fixture.
  */
 export const APPROVED_DEMO_APP_ORIGIN = 'https://demo.therapybillai.com';
-/**
- * The only exception to the approved address: a name under the reserved
- * .test domain, which never resolves on the public internet. It exists so
- * local and CI runs can start a demo process on a made-up address.
- */
-export const SCRATCH_DEMO_HOST_SUFFIX = '.test';
 
 /**
  * One spelling per host, for comparisons: lower case, no brackets around an

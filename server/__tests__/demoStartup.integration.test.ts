@@ -236,8 +236,8 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     ...baseEnv(databaseUrl),
     DEMO_ENVIRONMENT: 'true',
     DEMO_DATABASE_HOST: adminHost,
-    APP_URL: 'https://demo.example.test',
-    ALLOWED_ORIGINS: 'https://demo.example.test',
+    APP_URL: 'https://demo.therapybillai.com',
+    ALLOWED_ORIGINS: 'https://demo.therapybillai.com',
     DEMO_LOGIN_ENABLED: 'true',
     DEMO_ADMIN_PASSWORD: 'startup-integration-demo-password',
     DEMO_REVIEWER_PASSWORD: 'startup-integration-reviewer-password',
@@ -477,7 +477,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
   });
 
   describe('application address and browser origins', () => {
-    const DEMO_ORIGIN = 'https://demo.example.test';
+    const DEMO_ORIGIN = 'https://demo.therapybillai.com';
     const PRODUCTION_ORIGIN = 'https://app.therapybillai.com';
     const allowOrigin = async (port: number, origin: string) =>
       (await fetchText(port, '/api/health', { headers: { Origin: origin } })).headers['access-control-allow-origin'];
@@ -488,7 +488,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(await server.waitForHealth(), server.output()).not.toBeNull();
 
       expect(await allowOrigin(server.port, DEMO_ORIGIN)).toBe(DEMO_ORIGIN);
-      for (const origin of [PRODUCTION_ORIGIN, 'https://attacker.example.test', 'https://demo.example.test.attacker.example.test', 'http://demo.example.test', 'http://localhost:5000']) {
+      for (const origin of [PRODUCTION_ORIGIN, 'https://attacker.example.test', 'https://demo.therapybillai.com.attacker.example.test', 'http://demo.therapybillai.com', 'http://localhost:5000']) {
         expect(await allowOrigin(server.port, origin), origin).toBeUndefined();
       }
 
@@ -502,13 +502,13 @@ run('demo environment startup (real entry point, real Postgres)', () => {
 
     let badAddressCase = 0;
     it.each([
-      ['APP_URL without https', { APP_URL: 'http://demo.example.test' }, /APP_URL must use https/],
-      ['APP_URL with a path', { APP_URL: 'https://demo.example.test/app' }, /APP_URL must not contain a path/],
-      ['APP_URL that is not a URL', { APP_URL: 'demo.example.test' }, /APP_URL is not a readable URL/],
+      ['APP_URL without https', { APP_URL: 'http://demo.therapybillai.com' }, /APP_URL must use https/],
+      ['APP_URL with a path', { APP_URL: 'https://demo.therapybillai.com/app' }, /APP_URL must not contain a path/],
+      ['APP_URL that is not a URL', { APP_URL: 'demo.therapybillai.com' }, /APP_URL is not a readable URL/],
       ['APP_URL unset', { APP_URL: '' }, /APP_URL must be set in the demo environment/],
       ['APP_URL naming production', { APP_URL: 'https://app.therapybillai.com', ALLOWED_ORIGINS: 'https://app.therapybillai.com' }, /APP_URL points at the production application/],
       ['BASE_URL naming another address', { BASE_URL: 'https://other.example.test' }, /BASE_URL does not match APP_URL/],
-      ['ALLOWED_ORIGINS with a second origin', { ALLOWED_ORIGINS: 'https://demo.example.test,https://other.example.test' }, /ALLOWED_ORIGINS must contain only the address in APP_URL/],
+      ['ALLOWED_ORIGINS with a second origin', { ALLOWED_ORIGINS: 'https://demo.therapybillai.com,https://other.example.test' }, /ALLOWED_ORIGINS must contain only the address in APP_URL/],
       ['ALLOWED_ORIGINS unset', { ALLOWED_ORIGINS: '' }, /ALLOWED_ORIGINS must be set to the demo address/],
       // Equivalent spellings, each with ALLOWED_ORIGINS set to the very same text.
       ['production written with a trailing dot', { APP_URL: 'https://app.therapybillai.com.', ALLOWED_ORIGINS: 'https://app.therapybillai.com.' }, /APP_URL points at the production application/],
@@ -520,6 +520,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       ['the IPv4-mapped loopback address', { APP_URL: 'https://[::ffff:127.0.0.1]', ALLOWED_ORIGINS: 'https://[::ffff:127.0.0.1]' }, /APP_URL must not be a local address/],
       ['the unspecified address', { APP_URL: 'https://0.0.0.0', ALLOWED_ORIGINS: 'https://0.0.0.0' }, /APP_URL must not be a local address/],
       ['an address that is not the approved one', { APP_URL: 'https://demo.example.com', ALLOWED_ORIGINS: 'https://demo.example.com' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
+      ['a reserved test name', { APP_URL: 'https://demo.example.test', ALLOWED_ORIGINS: 'https://demo.example.test' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
       ['the approved address with a trailing dot', { APP_URL: 'https://demo.therapybillai.com.', ALLOWED_ORIGINS: 'https://demo.therapybillai.com.' }, /APP_URL must be https:\/\/demo\.therapybillai\.com in the demo environment/],
     ])('demo with %s does not start', async (_label, overrides, message) => {
       const url = await createDatabase(`badaddr${(badAddressCase += 1)}`, { schema: true });
