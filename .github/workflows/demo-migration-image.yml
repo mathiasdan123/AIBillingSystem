@@ -1,0 +1,132 @@
+name: Demo schema push in the built images
+
+# Builds the two images that can run a schema push and runs the exact demo
+# command in each, against an empty PostgreSQL:
+#
+#   npm run db:push:demo -- --force
+#
+# It checks that the command succeeds and the schema exists afterwards, and
+# that a DIRECT_URL naming another host is rejected with nothing created.
+# The unit and integration suites run the same command from a checkout; this
+# is the check that the files it needs are really inside the images.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - drizzle.config.ts
+      - package.json
+      - package-lock.json
+      - scripts/build-server.mjs
+      - server/demoMigrationGuard.ts
+      - server/services/demoEnvironment.ts
+      - .github/workflows/demo-migration-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-migration-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packaged-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the migration image
+        run: docker build --target migrate -t tb-demo-push:migrate .
+
+      - name: Build the application image
+        run: docker build --target production -t tb-demo-push:production .
+
+      - name: Run the packaged command in each image
+        run: |
+          set -euo pipefail
+          PSQL="psql -h localhost -U postgres -v ON_ERROR_STOP=1 -At"
+          tables() { $PSQL -d "$1" -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"; }
+
+          # The demo configuration the command requires. The database host is
+          # "localhost"; 127.0.0.1 is the same server under another name.
+          demo_env=(
+            -e DEMO_ENVIRONMENT=true
+            -e DEMO_DATABASE_HOST=localhost
+            -e AI_PROVIDER=bedrock
+            -e APP_URL=https://demo.example.test
+            -e ALLOWED_ORIGINS=https://demo.example.test
+          )
+
+          for target in migrate production; do
+            image="tb-demo-push:${target}"
+            ok_db="push_ok_${target}"
+            named_db="push_named_${target}"
+            other_db="push_other_${target}"
+            for db in "$ok_db" "$named_db" "$other_db"; do
+              $PSQL -d postgres -c "CREATE DATABASE ${db}"
+            done
+
+            echo "::group::${target}: files the command needs"
+            docker run --rm "$image" sh -c 'ls -l dist/demoMigrationGuard.js drizzle.config.ts shared/schema.ts node_modules/.bin/drizzle-kit'
+            echo "::endgroup::"
+
+            echo "::group::${target}: empty database -> schema exists"
+            test "$(tables "$ok_db")" = "0"
+            docker run --rm --network host "${demo_env[@]}" \
+              -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${ok_db}" \
+              "$image" npm run db:push:demo -- --force
+            created="$(tables "$ok_db")"
+            echo "tables created: ${created}"
+            test "$created" -gt 50
+            test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'practices' AND column_name = 'is_demo'")" = "1"
+            echo "::endgroup::"
+
+            echo "::group::${target}: second run on the initialized database"
+            docker run --rm --network host "${demo_env[@]}" \
+              -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${ok_db}" \
+              "$image" npm run db:push:demo -- --force
+            test "$(tables "$ok_db")" = "$created"
+            echo "::endgroup::"
+
+            echo "::group::${target}: DIRECT_URL on another host -> rejected, nothing created"
+            if docker run --rm --network host "${demo_env[@]}" \
+              -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${named_db}" \
+              -e DIRECT_URL="postgresql://postgres:postgres@127.0.0.1:5432/${other_db}" \
+              "$image" npm run db:push:demo -- --force; then
+              echo "The command succeeded with a mismatched DIRECT_URL"; exit 1
+            fi
+            test "$(tables "$named_db")" = "0"
+            test "$(tables "$other_db")" = "0"
+            echo "::endgroup::"
+
+            echo "::group::${target}: the plain push command is stopped in demo"
+            if docker run --rm --network host "${demo_env[@]}" \
+              -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${named_db}" \
+              "$image" npx drizzle-kit push --force; then
+              echo "The plain push ran in the demo environment"; exit 1
+            fi
+            test "$(tables "$named_db")" = "0"
+            echo "::endgroup::"
+          done
+          echo "Packaged command verified in both images."

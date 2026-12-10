@@ -1,10 +1,20 @@
 // Sentry must be initialized before all other imports
 import * as Sentry from "@sentry/node";
 import { redactSensitiveUrl, redactTransactionName } from "@shared/redactSensitiveUrl";
+import { isErrorReportingEnabled } from "./services/errorReporting";
 
 const SENTRY_RELEASE = process.env.SENTRY_RELEASE || "development";
 
-if (process.env.SENTRY_DSN) {
+// One answer for every use below: initialization, the rejection hook, the
+// request error handler and the startup failure path. It is false in the
+// demo environment even when a DSN is configured, so nothing is initialized
+// and nothing is sent from there.
+const errorReportingEnabled = isErrorReportingEnabled();
+if (process.env.SENTRY_DSN && !errorReportingEnabled) {
+  console.log("Error reporting is off in the demo environment; the configured DSN is ignored");
+}
+
+if (errorReportingEnabled) {
   Sentry.init({
     dsn: process.env.SENTRY_DSN,
     environment: process.env.NODE_ENV || "development",
@@ -63,13 +73,14 @@ if (process.env.SENTRY_DSN) {
 // Prevent unhandled promise rejections from crashing the process
 process.on("unhandledRejection", (reason) => {
   console.error("Unhandled promise rejection:", reason);
-  if (process.env.SENTRY_DSN) {
+  if (errorReportingEnabled) {
     Sentry.captureException(reason);
   }
 });
 
 import express, { type Request, Response, NextFunction } from "express";
 import crypto from "crypto";
+import path from "path";
 import cors from "cors";
 import rateLimit, { type Store } from "express-rate-limit";
 import { registerRoutes } from "./routes";
@@ -83,6 +94,7 @@ import { globalErrorHandler } from "./middleware/errorHandler";
 import { apiVersionMiddleware, apiVersionRewrite } from "./middleware/apiVersion";
 import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
+import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
 import { RedisStore } from "rate-limit-redis";
 import { bruteForceProtection } from "./middleware/rate-limiter";
@@ -119,13 +131,30 @@ if (isDemoMode && !process.env.SESSION_SECRET) {
   console.warn('⚠️  Using auto-generated session secret - NOT FOR PRODUCTION DATA');
 }
 
+// The separate demo environment (DEMO_ENVIRONMENT=true): refuse to start
+// unless the configuration points at the demo database and carries nothing
+// that reaches outside the environment. The database itself is checked
+// below, before anything is seeded or served.
+const isDemoEnv = isDemoEnvironment();
+if (isDemoEnv) {
+  const demoProblems = demoEnvironmentConfigProblems();
+  if (demoProblems.length > 0) {
+    console.error('FATAL: demo environment configuration refused:');
+    demoProblems.forEach(problem => console.error(`  - ${problem}`));
+    process.exit(1);
+  }
+  console.log('✓ Demo environment configuration checks passed');
+}
+
 if (isProduction && !isDemoMode) {
   const requiredEnvVars = [
     'DATABASE_URL',
     'SESSION_SECRET',
     'PHI_ENCRYPTION_KEY',
     'ALLOWED_ORIGINS',
-    'SENTRY_DSN',
+    // Error reporting is required in production; the demo environment
+    // runs without it.
+    ...(isDemoEnv ? [] : ['SENTRY_DSN']),
   ];
 
   const missingVars = requiredEnvVars.filter(v => !process.env[v]);
@@ -291,7 +320,11 @@ app.use((req, res, next) => {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com",
       "img-src 'self' data: https: blob:",
-      "connect-src 'self' https://api.stripe.com https://api.openai.com https://*.ingest.sentry.io wss:",
+      // The demo environment reports no errors, so its pages are not allowed
+      // to reach the error tracker at all.
+      isDemoEnv
+        ? "connect-src 'self' https://api.stripe.com https://api.openai.com wss:"
+        : "connect-src 'self' https://api.stripe.com https://api.openai.com https://*.ingest.sentry.io wss:",
       "frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://cdn.plaid.com",
       "frame-ancestors 'none'",
       "object-src 'none'",
@@ -477,6 +510,20 @@ app.use((req, res, next) => {
 
 (async () => {
   try {
+    // Demo environment: check the database before anything touches it.
+    // seedDatabase() below alters tables, so this has to come first.
+    if (isDemoEnv) {
+      try {
+        const { getPool } = await import("./db");
+        const pool = await getPool();
+        await assertDemoDatabase((text) => pool.query(text));
+        console.log('✓ Demo environment database check passed');
+      } catch (error) {
+        console.error(`FATAL: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+      }
+    }
+
     // Initialize database with seed data
     await seedDatabase();
 
@@ -499,7 +546,7 @@ app.use((req, res, next) => {
   }
 
   // Sentry error handler — must be AFTER all routes but BEFORE other error handlers
-  if (process.env.SENTRY_DSN) {
+  if (errorReportingEnabled) {
     Sentry.setupExpressErrorHandler(app);
   }
 
@@ -516,7 +563,11 @@ app.use((req, res, next) => {
     const viteModule = await loadVite();
     await viteModule.setupVite(app, server);
   } else {
-    serveStatic(app);
+    // CLIENT_BUILD_DIR overrides where the built client is read from (used by
+    // the startup tests); unset, the build output next to the server is used.
+    serveStatic(app, process.env.CLIENT_BUILD_DIR ? path.resolve(process.env.CLIENT_BUILD_DIR) : undefined, {
+      demo: isDemoEnv,
+    });
   }
 
   // ALWAYS serve the app on the port specified in the environment variable PORT
@@ -562,7 +613,7 @@ app.use((req, res, next) => {
   process.on('SIGINT', () => shutdown('SIGINT'));
   } catch (err) {
     console.error('Fatal startup error:', err);
-    if (process.env.SENTRY_DSN) {
+    if (errorReportingEnabled) {
       Sentry.captureException(err);
       await Sentry.flush(5000);
     }

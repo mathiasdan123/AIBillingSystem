@@ -58,6 +58,7 @@ import { mcpOAuthCallbackLimiter } from "./middleware/mcpRateLimits";
 import logger from "./services/logger";
 import { cache } from "./services/cacheService";
 import { getRedisClient, isRedisReady } from "./services/redisClient";
+import { environmentLabel } from "./services/demoEnvironment";
 import { registerPatientRightsRoutes } from "./routes/patientRightsRoutes";
 import { registerBaaRoutes } from "./routes/baaRoutes";
 import { registerBreachNotificationRoutes } from "./routes/breachNotificationRoutes";
@@ -158,6 +159,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
       release: process.env.RELEASE_SHA || 'unknown',
+      environment: environmentLabel(),
       checks,
       responseTime: Date.now() - startTime
     });

@@ -95,4 +95,13 @@ RUN npm ci --include=dev && npm cache clean --force
 COPY drizzle.config.ts ./
 COPY shared ./shared
 
+# The pre-migration check for the demo environment, built here from its two
+# source files so this image can run `npm run db:push:demo` on its own (the
+# same file the production image carries as dist/demoMigrationGuard.js).
+COPY server/demoMigrationGuard.ts ./server/demoMigrationGuard.ts
+COPY server/services/demoEnvironment.ts ./server/services/demoEnvironment.ts
+RUN npx esbuild server/demoMigrationGuard.ts --bundle --platform=node --format=esm --packages=external \
+      --outfile=dist/demoMigrationGuard.js && \
+    rm -rf server
+
 CMD ["npx", "drizzle-kit", "push", "--force"]
