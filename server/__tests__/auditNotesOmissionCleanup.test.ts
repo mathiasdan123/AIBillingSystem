@@ -54,7 +54,8 @@ import {
   isOmissionStub,
   generateSoapNoteAndBilling,
   hasUnsupportedDocumentationDenialClause,
-  isOmissionOnlyRemainder,
+  isStandaloneDocumentationDenial,
+  removeOmissionFragments,
   stripUnsupportedDocumentationDenialClause,
   type AiSoapBillingRequest,
 } from '../services/aiSoapBillingService';
@@ -143,10 +144,73 @@ describe('cleanAuditNote', () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  const clean = (entry: string) => cleanAuditNote(entry, stripUnsupportedDocumentationDenialClause);
+  // The ordinary cleanup is stood in for by the identity function, so these
+  // cases show exactly what the audit-notes step itself removes.
+  const clean = (entry: string) => cleanAuditNote(entry, (text) => text);
+  const EVIDENCE = 'Units were taken from a documented 45-minute session.';
 
   it.each([...P4_FAILING, ...P4_WARNED])('drops: %s', (entry) => {
     expect(clean(entry)).toBeNull();
+  });
+
+  it('the original single-denial example keeps its billing evidence', () => {
+    expect(clean('No caregiver report was entered; units were taken from a documented 45-minute session.')).toBe(EVIDENCE);
+  });
+
+  describe('multi-denial semicolon entries', () => {
+    it.each([
+      'No caregiver report was entered; units were taken from a documented 45-minute session; mood was not recorded.',
+      'No caregiver report was entered; units were taken from a documented 45-minute session; none is stated in the note.',
+      'Mood was not recorded; no caregiver report was entered; units were taken from a documented 45-minute session.',
+      'Units were taken from a documented 45-minute session; no caregiver report was entered; mood was not recorded.',
+      'No caregiver report or home program was entered; none is stated in the note; units were taken from a documented 45-minute session; presentation was not documented.',
+    ])('keeps the evidence: %s', (entry) => {
+      expect(clean(entry)).toBe(EVIDENCE);
+    });
+
+    it('keeps every real clause, in order, with nothing reworded', () => {
+      expect(
+        clean('No caregiver report was entered; units were taken from a documented 45-minute session; mood was not recorded; 97530 follows from the obstacle course.'),
+      ).toBe('Units were taken from a documented 45-minute session; 97530 follows from the obstacle course.');
+    });
+
+    it('drops the entry only when every clause is an omission fragment', () => {
+      expect(clean('No caregiver report was entered; mood was not recorded; none is stated in the note.')).toBeNull();
+    });
+  });
+
+  describe('short real tails are never dropped', () => {
+    it.each([
+      ['No caregiver report was entered; two units.', 'Two units.'],
+      ['No caregiver report was entered; 97530.', '97530.'],
+      ['No caregiver report was entered. Two units.', 'Two units.'],
+      ['Two units; no caregiver report was entered.', 'Two units.'],
+      ['No caregiver report was entered; 45 min; mood was not recorded.', '45 min.'],
+      ['No caregiver report or home program was entered. None is stated in the note. OK.', 'OK.'],
+    ])('%s -> %s', (entry, expected) => {
+      expect(clean(entry)).toBe(expected);
+    });
+  });
+
+  describe('ambiguous mixed text is preserved intact', () => {
+    it.each([
+      // an absence joined to real content by a comma: not taken apart
+      'No caregiver report was entered, and units were taken from a documented 45-minute session.',
+      'Caregiver report was not entered, but units were taken from a documented 45-minute session.',
+      'Units were taken from a documented 45-minute session, and the caregiver report was not entered.',
+      // an absence with anything extra attached is not a standalone fragment
+      'No caregiver report was entered because the patient arrived alone for the 45-minute session.',
+      'No caregiver report was entered about the 45-minute session.',
+      'No caregiver report or billing modifier was entered.',
+    ])('unchanged: %s', (entry) => {
+      expect(clean(entry)).toBe(entry);
+    });
+
+    it('a stub joined to real content by a comma stays whole, while its neighbour sentence is still removed', () => {
+      expect(
+        clean('No caregiver report was entered. None is stated in the note, and units were taken from a documented 45-minute session.'),
+      ).toBe('None is stated in the note, and units were taken from a documented 45-minute session.');
+    });
   });
 
   it('keeps the other content of a mixed entry, in either order', () => {
@@ -160,11 +224,8 @@ describe('cleanAuditNote', () => {
 
   it('mixed entry with a denial sentence, a stub and real content: only the real content is kept', () => {
     const real = 'Session duration 45 minutes supports 3 timed units.';
-    // stub directly after the denial sentence, real content last
     expect(clean(`No caregiver report was entered. None is stated in the note. ${real}`)).toBe(real);
-    // real content first
     expect(clean(`${real} No caregiver report or home program was entered. None is stated in the note.`)).toBe(real);
-    // real content on both sides, and a second stub shape
     expect(
       clean(
         `${real} Mood/presentation and caregiver report were not entered. No subjective content was added. Obstacle Course with moderate assistance supports 97530.`,
@@ -172,75 +233,72 @@ describe('cleanAuditNote', () => {
     ).toBe(`${real} Obstacle Course with moderate assistance supports 97530.`);
   });
 
-  it('a mixed entry with no stub is returned exactly as the cleanup left it', () => {
-    const entry = 'Session duration 45 minutes supports 3 timed units.\nNo caregiver report was entered.\nObstacle Course supports 97530.';
-    const cleaned = stripUnsupportedDocumentationDenialClause(entry);
-    expect(clean(entry)).toBe(cleaned);
+  it('sentences that are kept are returned character for character, line breaks included', () => {
+    const entry = 'Session duration 45 minutes supports 3 timed units.\nNo caregiver report was entered.\nObstacle Course  supports 97530 (see Objective).';
+    expect(clean(entry)).toBe('Session duration 45 minutes supports 3 timed units.\nObstacle Course  supports 97530 (see Objective).');
   });
 
   it.each([...LEGITIMATE_AUDIT_POINTS, ...FALLBACK_AUDIT_NOTES, SUBJECTIVE_PLACEHOLDER])('never drops or alters: %s', (entry) => {
     expect(clean(entry)).toBe(entry);
+    expect(removeOmissionFragments(entry)).toBe(entry);
   });
 
-  it('does not judge an entry that held no denial sentence, even one that reads like a stub', () => {
+  it('does not examine an entry that held no denial sentence, even one that reads like a stub', () => {
     expect(clean('None is stated in the note.')).toBe('None is stated in the note.');
     expect(clean('')).toBe('');
   });
 
-  it('isOmissionOnlyRemainder: stubs and empties only', () => {
-    for (const stub of ['', '   ', 'None is stated in the note.', 'No subjective content was added.', 'Nothing was included. None was documented.']) {
-      expect(isOmissionOnlyRemainder(stub), stub).toBe(true);
-    }
-    for (const real of [...LEGITIMATE_AUDIT_POINTS, 'None is stated in the note. Session duration 45 minutes supports 3 timed units.']) {
-      expect(isOmissionOnlyRemainder(real), real).toBe(false);
-    }
+  it('asks the ordinary cleanup to leave denial sentences alone only for entries it handled', () => {
+    const calls: Array<[string, unknown]> = [];
+    const spy = (text: string, options?: unknown) => {
+      calls.push([text, options]);
+      return text;
+    };
+    cleanAuditNote('Session duration 45 minutes supports 3 timed units.', spy);
+    cleanAuditNote('No caregiver report was entered, and two units were billed.', spy);
+    expect(calls).toEqual([
+      ['Session duration 45 minutes supports 3 timed units.', undefined],
+      ['No caregiver report was entered, and two units were billed.', { keepDenialSentences: true }],
+    ]);
   });
 
-  describe('a sentence that opens with an absence phrase but carries real content', () => {
-    const EVIDENCE = 'Units were taken from a documented 45-minute session.';
-
-    it('the reported example keeps its billing evidence', () => {
-      expect(clean('No caregiver report was entered; units were taken from a documented 45-minute session.')).toBe(EVIDENCE);
+  describe('the fragment patterns are fully anchored', () => {
+    it.each([
+      'No caregiver report was entered.',
+      'No caregiver report or home program was entered',
+      'No mood/presentation, caregiver report, or home program was entered.',
+      'No caregiver report or patient mood was documented this session.',
+      'Mood/presentation and caregiver report were not entered.',
+      'mood was not recorded',
+      'Caregiver report was not obtained for this session.',
+      'and presentation was not documented in the note',
+    ])('standalone denial: %s', (text) => {
+      expect(isStandaloneDocumentationDenial(text)).toBe(true);
     });
 
     it.each([
       'No caregiver report was entered, and units were taken from a documented 45-minute session.',
-      'No caregiver report was entered for this session; units were taken from a documented 45-minute session.',
-      'No mood/presentation, caregiver report, or home program was entered; units were taken from a documented 45-minute session.',
-      'Caregiver report was not entered, but units were taken from a documented 45-minute session.',
-      'None is stated in the note; units were taken from a documented 45-minute session. No caregiver report was entered.',
-      'No caregiver report was entered. None is stated in the note, and units were taken from a documented 45-minute session.',
-    ])('keeps the substantive clause: %s', (entry) => {
-      expect(clean(entry)).toBe(EVIDENCE);
+      'No caregiver report was entered; two units.',
+      'No caregiver report was entered because the patient arrived alone.',
+      'No caregiver report or billing modifier was entered.',
+      'No home program was entered.',
+      'No modifier was entered.',
+      'Caregiver report was entered.',
+      'Mood was entered as calm.',
+      ...LEGITIMATE_AUDIT_POINTS,
+      ...FALLBACK_AUDIT_NOTES,
+      SUBJECTIVE_PLACEHOLDER,
+    ])('not a standalone denial: %s', (text) => {
+      expect(isStandaloneDocumentationDenial(text)).toBe(false);
     });
 
-    it('keeps real content that comes before the denial in the same sentence', () => {
-      expect(clean('Units were taken from a documented 45-minute session, and the caregiver report was not entered.')).toBe(EVIDENCE);
-    });
-
-    it('still drops an entry whose trailing clause is only another stub or denial', () => {
-      expect(clean('No caregiver report was entered, and none is stated in the note.')).toBeNull();
-      expect(clean('No caregiver report was entered; mood was not recorded.')).toBeNull();
-      expect(clean('No mood/presentation, caregiver report, or home program was entered.')).toBeNull();
-    });
-
-    it('through the real cleanup path, the evidence reaches the final note', async () => {
-      mockStorage.getPatient.mockResolvedValue({ id: 7, practiceId: 1, firstName: 'Mia', lastName: 'Example', dateOfBirth: '2018-01-01' });
-      reply.text = noteWith({
-        auditNotes: ['No caregiver report was entered; units were taken from a documented 45-minute session.'],
-      });
-      const result = await generateSoapNoteAndBilling(baseRequest());
-      expect(result.auditNotes).toEqual([EVIDENCE]);
-    });
-  });
-
-  describe('isOmissionStub is fully anchored', () => {
     it.each([
       'None is stated in the note.',
       'None is stated.',
       'None was documented in the note',
       'Nothing was included in this note.',
       'Neither was entered.',
+      'and none is stated in the note',
       'No subjective content was added.',
       'No subjective content was added to the note.',
     ])('stub: %s', (text) => {
@@ -252,10 +310,11 @@ describe('cleanAuditNote', () => {
       'None is stated in the note, and units were taken from a documented 45-minute session.',
       'None is stated in the note about units, which were taken from a documented 45-minute session.',
       'Nothing was included beyond the documented 45-minute session that supports 3 timed units.',
-      'No subjective content was added; units were taken from a documented 45-minute session.',
+      'No subjective content was added; two units.',
       'No modifier was added because a single timed code was billed.',
       'No additional information was entered about the 45-minute session.',
       'None of the documented activities was entered as an evaluation.',
+      'Two units.',
       SUBJECTIVE_PLACEHOLDER,
       ...LEGITIMATE_AUDIT_POINTS,
       ...FALLBACK_AUDIT_NOTES,
@@ -297,6 +356,26 @@ describe('through the real generation path', () => {
     // The genuine mood sentence survives.
     expect(result.subjective).toContain('presented as calm and cooperative');
     expect(JSON.stringify(result)).not.toMatch(/caregiver report/i);
+  });
+
+  it('evidence in multi-denial, short-tail and comma-joined entries reaches the final note', async () => {
+    reply.text = noteWith({
+      auditNotes: [
+        'No caregiver report was entered; units were taken from a documented 45-minute session.',
+        'No caregiver report was entered; units were taken from a documented 45-minute session; mood was not recorded.',
+        'No caregiver report was entered; two units.',
+        'No caregiver report was entered, and units were taken from a documented 45-minute session.',
+        'No caregiver report was entered; none is stated in the note.',
+      ],
+    });
+    const result = await generateSoapNoteAndBilling(baseRequest());
+
+    expect(result.auditNotes).toEqual([
+      'Units were taken from a documented 45-minute session.',
+      'Units were taken from a documented 45-minute session.',
+      'Two units.',
+      'No caregiver report was entered, and units were taken from a documented 45-minute session.',
+    ]);
   });
 
   it('a real caregiver report survives in Subjective and in an audit point', async () => {

@@ -1648,154 +1648,140 @@ export function stripUnsupportedDocumentationDenialClause(text: string): string 
 
 // ---------------------------------------------------------------------------
 // Audit notes only. An entry that says an optional input was blank is not a
-// documentation point, but the same entry -- even the same sentence -- can
-// also carry real billing evidence ("No caregiver report was entered; units
-// were taken from a documented 45-minute session."). So for an entry that
-// holds a documentation-denial sentence:
-//   1. the denial is removed, but a substantive clause joined to it by a
-//      comma or semicolon is kept;
-//   2. a leftover stub that only refers back to the removed statement
-//      ("None is stated in the note.") is removed;
-//   3. the entry is dropped only when nothing else is left.
-// An entry that never held a denial sentence is not examined at all.
+// documentation point, but the same entry can also carry real billing
+// evidence. The cleanup is deliberately conservative:
 //
-// The stub patterns are fully anchored: a known standalone omission phrase,
-// optionally followed by a known location ("in the note"), and nothing else.
-// Anything longer is real content and stays.
+//   - The entry is read one clause at a time, where a clause is delimited by
+//     a sentence end or a semicolon -- nothing finer.
+//   - A clause is removed only when the WHOLE clause is a known standalone
+//     omission fragment: a bare statement that a caregiver report / mood /
+//     presentation was not entered ("No caregiver report or home program was
+//     entered"), or a bare stub referring back to one ("None is stated in the
+//     note"). Both patterns are fully anchored.
+//   - Every other clause is kept exactly as written, whatever its length.
+//     That includes ambiguous mixed text, such as an absence joined to real
+//     content by a comma: it is left whole rather than taken apart, because
+//     guessing where the evidence starts is how evidence gets deleted.
+//   - The entry is dropped only when no clause is left.
+//
+// An entry that holds no documentation denial is not examined.
 // ---------------------------------------------------------------------------
-const OMISSION_STUB_LOCATION =
-  "(?:\\s+(?:in|on|for)\\s+(?:the|this)\\s+(?:note|session note|documentation|record|session))?";
+const OMISSION_LOCATION =
+  "(?:\\s+(?:(?:in|on|for|during)\\s+)?(?:the|this)\\s+(?:note|session note|documentation|record|session|visit))?";
+const OMISSION_VERB = "(?:documented|entered|obtained|provided|recorded|reported)";
+const OMISSION_SUBJECT =
+  "(?:the\\s+)?(?:patient(?:'s)?\\s+)?(?:caregiver report|mood/presentation|mood|presentation|home exercise program|home program)";
+const OMISSION_SUBJECT_LIST = `${OMISSION_SUBJECT}(?:(?:,\\s*(?:(?:or|and)\\s+)?|\\s+(?:or|and)\\s+)${OMISSION_SUBJECT})*`;
+
+const STANDALONE_DENIAL_PATTERNS: RegExp[] = [
+  // "No caregiver report or home program was entered [for this session]"
+  new RegExp(`^no\\s+${OMISSION_SUBJECT_LIST}\\s+(?:was|were)\\s+${OMISSION_VERB}${OMISSION_LOCATION}$`, "i"),
+  // "Mood/presentation and caregiver report were not entered [in the note]"
+  new RegExp(`^${OMISSION_SUBJECT_LIST}\\s+(?:was|were)\\s+not\\s+${OMISSION_VERB}${OMISSION_LOCATION}$`, "i"),
+];
 const OMISSION_STUB_PATTERNS: RegExp[] = [
-  // "None is stated [in the note]." / "Nothing was included." / "Neither was documented."
+  // "None is stated [in the note]" / "Nothing was included" / "Neither was documented"
   new RegExp(
-    `^(?:none|nothing|neither)\\s+(?:is|are|was|were|has\\s+been|have\\s+been)\\s+(?:stated|included|added|entered|documented|recorded|noted|mentioned|provided|reported)${OMISSION_STUB_LOCATION}[.!?]?$`,
+    `^(?:none|nothing|neither)\\s+(?:is|are|was|were|has\\s+been|have\\s+been)\\s+(?:stated|included|added|entered|documented|recorded|noted|mentioned|provided|reported)${OMISSION_LOCATION}$`,
     "i",
   ),
-  // "No subjective content was added [to the note]."
+  // "No subjective content was added [to the note]"
   new RegExp(
-    `^no\\s+subjective\\s+(?:content|information)\\s+(?:is|was|has\\s+been)\\s+(?:added|included|entered|stated|documented|provided)(?:\\s+to\\s+(?:the|this)\\s+note)?${OMISSION_STUB_LOCATION}[.!?]?$`,
+    `^no\\s+subjective\\s+(?:content|information)\\s+(?:is|was|has\\s+been)\\s+(?:added|included|entered|stated|documented|provided)(?:\\s+to\\s+(?:the|this)\\s+note)?$`,
     "i",
   ),
 ];
+const DENIAL_VOCABULARY = /\b(?:caregiver report|mood|presentation)\b/i;
 
-/** True only for a whole, standalone omission phrase. Never for the Subjective placeholder. */
+/** The clause without its closing punctuation, surrounding space or a leading "and". */
+function bareClause(text: string): string {
+  return (text || "").trim().replace(/[.!?]+$/, "").trim().replace(/^and\s+/i, "");
+}
+
+/** True only for a whole, standalone omission stub. */
 export function isOmissionStub(text: string): boolean {
-  const candidate = (text || "").trim();
-  if (!candidate || candidate === SUBJECTIVE_PLACEHOLDER) return false;
-  return OMISSION_STUB_PATTERNS.some((pattern) => pattern.test(candidate));
+  const clause = bareClause(text);
+  return !!clause && OMISSION_STUB_PATTERNS.some((pattern) => pattern.test(clause));
 }
 
-/** True when the text is empty or every sentence in it is an omission stub. */
-export function isOmissionOnlyRemainder(text: string): boolean {
-  const remaining = (text || "").trim();
-  if (!remaining) return true;
-  return splitSentences(remaining).every((sentence) => isOmissionStub(sentence));
+/** True only for a whole, standalone statement that a caregiver report / mood / presentation was not entered. */
+export function isStandaloneDocumentationDenial(text: string): boolean {
+  const clause = bareClause(text);
+  return (
+    !!clause &&
+    DENIAL_VOCABULARY.test(clause) &&
+    STANDALONE_DENIAL_PATTERNS.some((pattern) => pattern.test(clause))
+  );
 }
 
-function splitSentences(text: string): string[] {
-  return text
-    .split(/(?<=[.!?])\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-const DENIAL_SUBJECT = /\b(?:caregiver report|mood|presentation)\b/i;
-const DENIAL_AUXILIARY = /\b(?:was|were)\b/i;
-const DENIAL_VERB = /\b(?:documented|entered|obtained|provided|recorded|reported)\b/i;
-const LEADING_CONJUNCTION = /^(?:and|but|so|while|though|although)\s+/i;
-
-const capitalizeFirst = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-
-/** A clause worth keeping: real words, not a stub, not itself a denial. */
-function substantiveClause(raw: string): string | null {
-  const clause = raw.replace(/[.!?\s]+$/, "").trim().replace(LEADING_CONJUNCTION, "").trim();
-  if (clause.split(/\s+/).filter(Boolean).length < 3) return null;
-  if (isOmissionStub(clause)) return null;
-  if (hasUnsupportedDocumentationDenialClause(`${clause}.`)) return null;
-  return clause;
+function isOmissionFragment(clause: string): boolean {
+  return isStandaloneDocumentationDenial(clause) || isOmissionStub(clause);
 }
 
 /**
- * What survives of one documentation-denial sentence: the clause after the
- * denial (past the first comma or semicolon that follows its verb), and, when
- * the sentence does not open with "No ...", the clause before it. Returns ""
- * when the sentence was only the denial.
+ * Remove known standalone omission fragments from an audit-notes entry, one
+ * sentence- or semicolon-delimited clause at a time. Everything else comes
+ * back exactly as written. Returns "" when no clause is left.
  */
-function survivingClausesOfDenialSentence(sentence: string): string {
-  const subject = DENIAL_SUBJECT.exec(sentence);
-  if (!subject) return "";
-  const kept: string[] = [];
+export function removeOmissionFragments(entry: string): string {
+  const parts = (entry || "").split(/((?<=[.!?])\s+)/); // sentences at even indexes, separators at odd
+  const kept: Array<{ separator: string; sentence: string }> = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const sentence = parts[i];
+    const separator = i > 0 ? parts[i - 1] : "";
+    if (!sentence.trim()) continue;
 
-  if (!/^\s*no\b/i.test(sentence)) {
-    const lead = sentence.slice(0, subject.index);
-    const separator = Math.max(lead.lastIndexOf(";"), lead.lastIndexOf(","));
-    if (separator >= 0) {
-      const clause = substantiveClause(lead.slice(0, separator));
-      if (clause) kept.push(clause);
+    const terminal = /[.!?]+\s*$/.exec(sentence)?.[0] ?? "";
+    const body = terminal ? sentence.slice(0, sentence.length - terminal.length) : sentence;
+    const clauses = body.split(";");
+    const remaining = clauses.filter((clause) => !isOmissionFragment(clause));
+
+    if (remaining.length === clauses.length) {
+      kept.push({ separator, sentence }); // untouched
+      continue;
     }
+    if (remaining.length === 0) continue; // the whole sentence was omission fragments
+
+    const rejoined = remaining.map((clause) => clause.trim()).join("; ");
+    kept.push({
+      separator,
+      sentence: rejoined.charAt(0).toUpperCase() + rejoined.slice(1) + (terminal.trim() || "."),
+    });
   }
-
-  const afterSubject = sentence.slice(subject.index);
-  const auxiliary = DENIAL_AUXILIARY.exec(afterSubject);
-  if (auxiliary) {
-    const afterAuxiliary = afterSubject.slice(auxiliary.index);
-    const verb = DENIAL_VERB.exec(afterAuxiliary);
-    if (verb) {
-      const tail = afterAuxiliary.slice(verb.index + verb[0].length);
-      const separator = tail.search(/[;,]/);
-      if (separator >= 0) {
-        const clause = substantiveClause(tail.slice(separator + 1));
-        if (clause) kept.push(clause);
-      }
-    }
-  }
-
-  return kept.map((clause) => `${capitalizeFirst(clause)}.`).join(" ");
-}
-
-/** Remove a stub joined to real content by a comma or semicolon; keep the real content. */
-function dropStubClauses(sentence: string): string {
-  const first = sentence.search(/[;,]/);
-  if (first >= 0 && isOmissionStub(sentence.slice(0, first))) {
-    const rest = substantiveClause(sentence.slice(first + 1));
-    if (rest) return `${capitalizeFirst(rest)}.`;
-  }
-  const last = Math.max(sentence.lastIndexOf(";"), sentence.lastIndexOf(","));
-  if (last >= 0 && isOmissionStub(sentence.slice(last + 1).trim().replace(LEADING_CONJUNCTION, ""))) {
-    const head = sentence.slice(0, last).trim();
-    if (head) return `${head}.`;
-  }
-  return sentence;
-}
-
-/**
- * Clean one audit-notes entry. `clean` is the ordinary rationale cleanup.
- * Returns the entry to keep, or null when the entry should be dropped.
- */
-export function cleanAuditNote(original: string, clean: (text: string) => string): string | null {
-  if (!hasUnsupportedDocumentationDenialClause(original)) return clean(original);
-
-  DOCUMENTATION_DENIAL_CLAUSE.lastIndex = 0;
-  const withoutDenials = original
-    .replace(DOCUMENTATION_DENIAL_CLAUSE, (sentence) => survivingClausesOfDenialSentence(sentence))
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
+  return kept
+    .map((item, index) => (index === 0 ? "" : item.separator) + item.sentence)
+    .join("")
     .trim();
-  DOCUMENTATION_DENIAL_CLAUSE.lastIndex = 0;
+}
 
-  const cleaned = clean(withoutDenials);
-  const sentences = splitSentences((cleaned || "").trim());
-  const kept = sentences.map(dropStubClauses).filter((sentence) => !isOmissionStub(sentence));
-  if (kept.length === 0) {
+/**
+ * Clean one audit-notes entry. `clean` is the ordinary rationale cleanup; for
+ * an entry handled here it is asked to leave documentation-denial sentences
+ * alone, so that mixed text this function chose to preserve is not then
+ * removed wholesale. Returns the entry to keep, or null to drop it.
+ */
+export function cleanAuditNote(
+  original: string,
+  clean: (text: string, options?: { keepDenialSentences?: boolean }) => string,
+): string | null {
+  // Examined when the entry holds a documentation denial, either as the
+  // sentence-level backstop sees it or as a standalone clause after a
+  // semicolon (which that backstop does not look for).
+  const holdsDenial =
+    hasUnsupportedDocumentationDenialClause(original) ||
+    (original || "").split(/;|(?<=[.!?])\s+/).some((clause) => isStandaloneDocumentationDenial(clause));
+  if (!holdsDenial) return clean(original);
+
+  const pruned = removeOmissionFragments(original);
+  if (!pruned) {
     logger.warn("Dropped an audit-notes entry that only described a blank optional input");
     return null;
   }
-  const unchanged = kept.length === sentences.length && kept.every((sentence, i) => sentence === sentences[i]);
-  if (unchanged) return cleaned;
-  logger.warn("Removed a leftover omission stub from an audit-notes entry", {
-    removed: sentences.length - kept.length,
-  });
-  return kept.join(" ");
+  if (pruned !== original.trim()) {
+    logger.warn("Removed a standalone omission fragment from an audit-notes entry");
+  }
+  const cleaned = clean(pruned, { keepDenialSentences: true });
+  return cleaned && cleaned.trim() ? cleaned : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2300,12 +2286,13 @@ export async function validateAndEnhanceResponse(
   // Rationale fields get every text backstop S/O/A/P get (pipeline eval run
   // 2026-11-04T21-26: a documentation-denial sentence surfaced in an
   // auditNote) plus the two rationale-only softeners.
-  const cleanRationale = (text: string) => {
+  const cleanRationale = (text: string, options: { keepDenialSentences?: boolean } = {}) => {
+    const moodChecked = stripUnsupportedMoodClause(softenAbsolutistCodingClaim(text), hasMoodForRationale);
     const base = removeCaseAContinuityWording(
       stripUnsupportedNegativeFindings(
-        stripUnsupportedDocumentationDenialClause(
-          stripUnsupportedMoodClause(softenAbsolutistCodingClaim(text), hasMoodForRationale),
-        ),
+        // Audit notes pass keepDenialSentences: cleanAuditNote has already
+        // removed the standalone omission fragments and chose to keep the rest.
+        options.keepDenialSentences ? moodChecked : stripUnsupportedDocumentationDenialClause(moodChecked),
         evidence,
       ),
       hasMostRecentPlanContext,
