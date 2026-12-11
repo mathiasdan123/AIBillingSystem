@@ -177,6 +177,7 @@ run('nightly demo reset (real Postgres)', () => {
     await setup.query("INSERT INTO cpt_codes (code, description, category) VALUES ('97530', 'Synthetic reference row', 'synthetic') ON CONFLICT DO NOTHING");
     // The ledger, created the way the demo pre-migration check creates it.
     await (await import('../services/demoEnvironment')).provisionDemoResetLedger((text) => setup.query(text));
+    await (await import('../services/demoEnvironment')).provisionDemoAiUsage((text) => setup.query(text));
     await setup.end();
 
     process.env.DEMO_RESET_TEST_DATABASE_URL = dbUrl();
@@ -645,6 +646,32 @@ run('nightly demo reset (real Postgres)', () => {
         expect(claim).toBeGreaterThan(second);
       });
     });
+
+    it('the AI budget row is not touched by a nightly reset, a recovery, or a manual reset', async () => {
+      const { admitDemoAiCall } = await import('../services/demoAiBudget');
+      const query = (text: string, values: unknown[]) => pool.query(text, values);
+      const now = new Date('2027-11-03T07:01:00Z'); // 03:01 EDT, inside the reset window
+      await pool.query('TRUNCATE demo_ops.ai_daily_usage');
+      for (let n = 0; n < 50; n++) await admitDemoAiCall({ query, now });
+      const row = () => q("SELECT usage_date::text AS day, admitted FROM demo_ops.ai_daily_usage");
+      expect(await row()).toEqual([{ day: '2027-11-03', admitted: 50 }]);
+
+      await addVisitorData();
+      const practiceBefore = await one('SELECT id FROM practices WHERE is_demo IS TRUE');
+      expect((await runReset({ now })).outcome).toBe('completed');
+      const practiceAfter = await one('SELECT id FROM practices WHERE is_demo IS TRUE');
+      expect(practiceAfter.id).not.toBe(practiceBefore.id); // the practice really was replaced
+      expect(await q('SELECT 1 FROM sessions')).toEqual([]); // and everyone was signed out
+
+      expect(await row()).toEqual([{ day: '2027-11-03', admitted: 50 }]);
+      await expect(admitDemoAiCall({ query, now })).rejects.toMatchObject({ code: 'demo_ai_daily_limit' });
+
+      const { runGatedDemoPracticeReset } = await import('../services/demoReset');
+      expect((await runGatedDemoPracticeReset(practiceAfter.id as number)).kind).toBe('reset');
+      expect(await row()).toEqual([{ day: '2027-11-03', admitted: 50 }]);
+      await expect(admitDemoAiCall({ query, now })).rejects.toMatchObject({ code: 'demo_ai_daily_limit' });
+      await pool.query('TRUNCATE demo_ops.ai_daily_usage');
+    }, 120_000);
 
     it('without the ledger table nothing is removed', async () => {
       await addVisitorData();

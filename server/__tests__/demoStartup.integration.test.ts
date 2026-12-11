@@ -68,6 +68,8 @@ const scalar = (url: string, sql: string) =>
   withClient(url, async (client) => Number((await client.query(sql)).rows[0].n));
 
 /** 1 when the nightly reset's ledger exists in this database, else 0. */
+const aiUsagePresent = (url: string) =>
+  withClient(url, async (client) => Number((await client.query("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'demo_ops' AND table_name = 'ai_daily_usage'")).rows[0].n));
 const ledgerPresent = (url: string) =>
   scalar(url, "SELECT (to_regclass('demo_ops.reset_runs') IS NOT NULL)::int AS n");
 const publicTableCount = (url: string) =>
@@ -687,6 +689,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(result.output).toMatch(/Demo pre-migration check passed/);
       // Its last step: the nightly reset's ledger, outside the public schema.
       expect(await ledgerPresent(url)).toBe(1);
+      expect(await aiUsagePresent(url)).toBe(1);
       expect(await publicTableCount(url)).toBe(0);
     }, 120_000);
 
@@ -697,6 +700,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(result.code, result.output).toBe(1);
       expect(result.output).toMatch(/not a demo practice/);
       expect(await ledgerPresent(url)).toBe(0); // a refused check creates nothing
+      expect(await aiUsagePresent(url)).toBe(0);
     }, 120_000);
 
     it('the pre-migration check refuses a host other than the one named for the demo, and refuses to run outside demo', async () => {
@@ -709,6 +713,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(outsideDemo.code, outsideDemo.output).toBe(1);
       expect(outsideDemo.output).toMatch(/demo environment only/);
       expect(await ledgerPresent(url)).toBe(0);
+      expect(await aiUsagePresent(url)).toBe(0);
     }, 120_000);
 
     describe('the packaged command: npm run db:push:demo -- --force', () => {
@@ -769,6 +774,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         // The ledger was created by the check, before the push, on a clean
         // database; the push neither created it in public nor removed it.
         expect(await ledgerPresent(url)).toBe(1);
+        expect(await aiUsagePresent(url)).toBe(1);
         expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%reset_runs%'")).toBe(0);
         expect(
           await withClient(url, async (client) => (await client.query(
@@ -802,7 +808,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         expect(await publicTableCount(named)).toBe(0);
         expect(await publicTableCount(other)).toBe(0);
         expect(await ledgerPresent(named)).toBe(0);
+        expect(await aiUsagePresent(named)).toBe(0);
         expect(await ledgerPresent(other)).toBe(0);
+        expect(await aiUsagePresent(other)).toBe(0);
       }, 180_000);
 
       it('a non-demo fixture stops the packaged command before the push', async () => {
@@ -812,6 +820,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         expect(result.code, result.output).not.toBe(0);
         expect(result.output).toMatch(/not a demo practice/);
         expect(await ledgerPresent(url)).toBe(0);
+        expect(await aiUsagePresent(url)).toBe(0);
       }, 180_000);
 
       it('the plain push outside the demo environment (production\'s command) creates no ledger and no extra table', async () => {
@@ -821,6 +830,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         const expectedTables = schemaStatements.filter((statement) => /^CREATE TABLE /i.test(statement)).length;
         expect(await publicTableCount(url)).toBe(expectedTables);
         expect(await ledgerPresent(url)).toBe(0);
+        expect(await aiUsagePresent(url)).toBe(0);
         expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.schemata WHERE schema_name = 'demo_ops'")).toBe(0);
         expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name LIKE '%reset_runs%'")).toBe(0);
       }, 300_000);
