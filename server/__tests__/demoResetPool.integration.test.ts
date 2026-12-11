@@ -129,9 +129,23 @@ run('the reset gate with a small application pool (real Postgres)', () => {
   const advisoryLocks = async () =>
     (await one("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")).n;
 
-  /** Nothing held, nobody waiting, and both pools still do work. */
+  /**
+   * Nothing held, nobody waiting, and both pools still do work.
+   *
+   * A sign-in is answered while it still holds the gate; only then does the
+   * server unlock, restore the connection's settings and hand the connection
+   * back. So a caller can have its answer a moment before the gate's
+   * connection is idle again. The settling wait below therefore covers every
+   * condition asserted after it, including that last hand-back. It is
+   * bounded: a connection that is never handed back still fails the
+   * assertion.
+   */
   const expectQuiet = async () => {
-    for (let i = 0; i < 100 && ((await advisoryLocks()) > 0 || pool.waitingCount > 0 || reset.demoGatePoolState().waiting > 0); i++) await sleep(50);
+    const settling = async () => {
+      const gate = reset.demoGatePoolState();
+      return (await advisoryLocks()) > 0 || pool.waitingCount > 0 || gate.waiting > 0 || gate.idle !== gate.total;
+    };
+    for (let i = 0; i < 100 && (await settling()); i++) await sleep(50);
     expect(await advisoryLocks(), 'advisory locks still held').toBe(0);
     expect(pool.waitingCount, 'callers waiting for the application pool').toBe(0);
     expect(pool.totalCount).toBeLessThanOrEqual(APP_POOL);
