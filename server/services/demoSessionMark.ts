@@ -71,4 +71,3 @@ export function mintDemoSessionMark(
   const mark = { userId: identity.userId, practiceId: identity.practiceId, epoch: identity.epoch, issuedAt: now };
   req.session[DEMO_SESSION_MARK] = { ...mark, sig: signDemoSessionMark(req.sessionID, mark) };
 }
-
