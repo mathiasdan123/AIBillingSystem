@@ -99,6 +99,11 @@ jobs:
             created="$(tables "$ok_db")"
             echo "tables created: ${created}"
             test "$created" -gt 50
+            # The nightly reset's ledger: created by the check, outside the
+            # public schema, so the push neither creates nor drops it.
+            test "$($PSQL -d "$ok_db" -c "SELECT to_regclass('demo_ops.reset_runs') IS NOT NULL")" = "t"
+            test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%reset_runs%'")" = "0"
+            $PSQL -d "$ok_db" -c "INSERT INTO demo_ops.reset_runs (reset_date, status, removed_at) VALUES ('2027-01-05', 'completed', now())"
             test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'practices' AND column_name = 'is_demo'")" = "1"
             echo "::endgroup::"
 
@@ -107,6 +112,7 @@ jobs:
               -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${ok_db}" \
               "$image" npm run db:push:demo -- --force
             test "$(tables "$ok_db")" = "$created"
+            test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM demo_ops.reset_runs")" = "1"
             echo "::endgroup::"
 
             echo "::group::${target}: DIRECT_URL on another host -> rejected, nothing created"
@@ -118,6 +124,8 @@ jobs:
             fi
             test "$(tables "$named_db")" = "0"
             test "$(tables "$other_db")" = "0"
+            test "$($PSQL -d "$named_db" -c "SELECT to_regclass('demo_ops.reset_runs') IS NULL")" = "t"
+            test "$($PSQL -d "$other_db" -c "SELECT to_regclass('demo_ops.reset_runs') IS NULL")" = "t"
             echo "::endgroup::"
 
             echo "::group::${target}: the plain push command is stopped in demo"

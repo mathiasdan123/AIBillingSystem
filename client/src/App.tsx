@@ -16,6 +16,7 @@ import NotFound from "@/pages/not-found";
 import { RouteErrorBoundary as ErrorBoundary } from "@/components/RouteErrorBoundary";
 import AiBillingAssistant from "@/components/AiBillingAssistant";
 import VersionUpdateBanner from "@/components/VersionUpdateBanner";
+import DemoEnvironmentBanner from "@/components/DemoEnvironmentBanner";
 import { openBlanche } from "@/lib/blancheControl";
 import { clearSensitiveStorage } from "@/lib/clearSensitiveStorage";
 
@@ -405,6 +406,7 @@ function App() {
         <TooltipProvider>
           <Toaster />
           <AuthErrorListener />
+          <DemoEnvironmentBanner />
           <Router />
           <AiBillingAssistant />
           <BlancheShortcut />

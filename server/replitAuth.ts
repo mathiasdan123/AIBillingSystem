@@ -6,6 +6,8 @@ import { storage } from "./storage";
 import { isPlatformAdminEmail } from "./services/platformAdmin";
 import { isAllowedWithoutPractice, isPlatformFunctionPath, NO_PRACTICE_RESPONSE } from "./utils/practiceScope";
 import localAuthRoutes from "./routes/localAuth";
+import { isDemoEnvironment } from "./services/demoEnvironment";
+import { guardDemoSessionStore, noteDemoRequestEpoch } from "./services/demoSessionStore";
 
 // Detect environment for logging
 const isLocalDev = process.env.NODE_ENV === 'development';
@@ -66,7 +68,9 @@ export function getSession() {
   });
   return session({
     secret: process.env.SESSION_SECRET!,
-    store: sessionStore,
+    // Demo environment: sessions from before a nightly reset are never
+    // honoured or written back. Elsewhere the store is used as it is.
+    store: isDemoEnvironment() ? guardDemoSessionStore(sessionStore) : sessionStore,
     resave: false,
     saveUninitialized: false,
     rolling: true, // HIPAA: Reset timer on activity
@@ -83,6 +87,10 @@ export function getSession() {
 
 export async function setupAuth(app: Express) {
   app.set("trust proxy", 1);
+  // Demo environment: each request first notes the reset epoch it arrived
+  // in, which is what any session it stores is stamped with. Elsewhere
+  // nothing is added.
+  if (isDemoEnvironment()) app.use(noteDemoRequestEpoch());
   app.use(getSession());
   app.use(passport.initialize());
   app.use(passport.session());

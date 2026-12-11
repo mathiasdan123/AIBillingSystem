@@ -22,7 +22,7 @@
     "test:e2e": "playwright test",
     "docs:api": "node --import=tsx scripts/generate-openapi.ts",
     "test:stedi-e2e": "vitest run server/__tests__/stediTestMode.e2e.test.ts",
-    "test:demo-startup": "vitest run server/__tests__/demoStartup.integration.test.ts",
+    "test:demo-startup": "vitest run server/__tests__/demoStartup.integration.test.ts server/__tests__/demoNightlyReset.integration.test.ts server/__tests__/demoSessionReset.integration.test.ts server/__tests__/demoResetPool.integration.test.ts",
     "test:demo-provision": "vitest run server/__tests__/demoProvision.integration.test.ts",
     "test:claim-cohort": "vitest run server/__tests__/claimCohort.integration.test.ts",
     "test:database-suites": "vitest run server/__tests__/clinicalTenantIsolation.integration.test.ts server/__tests__/clinicalRoutingIsolation.integration.test.ts server/__tests__/soapSessionOwnership.integration.test.ts server/__tests__/soapNoteListSignOwnership.integration.test.ts server/__tests__/soapNoteCosignOwnership.integration.test.ts server/__tests__/soapPendingCosignScope.integration.test.ts server/__tests__/soapNoteSigningIntegrity.integration.test.ts server/__tests__/soapSaveOperation.integration.test.ts server/__tests__/messagesOwnership.integration.test.ts server/__tests__/incidentRoutesOwnership.integration.test.ts server/__tests__/reviewRoutesOwnership.integration.test.ts server/__tests__/accountAndInsightRoutesScope.integration.test.ts server/__tests__/consentAndRightsRoutesScope.integration.test.ts server/__tests__/practiceResolverScope.integration.test.ts",

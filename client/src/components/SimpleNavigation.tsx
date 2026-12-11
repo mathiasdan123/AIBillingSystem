@@ -500,7 +500,7 @@ export default function SimpleNavigation() {
       <nav
         role="navigation"
         aria-label={t('nav.mainNavigation')}
-        className="hidden md:flex fixed left-0 top-0 bottom-0 w-64 bg-background border-r border-border flex-col z-10"
+        className="hidden md:flex fixed left-0 top-[var(--demo-banner-h,0px)] bottom-0 w-64 bg-background border-r border-border flex-col z-10"
       >
         {/* Logo row — single structural anchor; keeps its bottom border */}
         <div className="flex items-center h-14 px-4 border-b border-border">
@@ -679,7 +679,7 @@ export default function SimpleNavigation() {
       </nav>
 
       {/* Mobile: Top header bar */}
-      <div className="md:hidden fixed top-0 left-0 right-0 z-40 bg-background border-b border-border">
+      <div className="md:hidden fixed top-[var(--demo-banner-h,0px)] left-0 right-0 z-40 bg-background border-b border-border">
         <div className="flex items-center justify-between h-14 px-4">
           <div className="flex items-center">
             <div className="w-7 h-7 bg-primary rounded-md flex items-center justify-center mr-2">

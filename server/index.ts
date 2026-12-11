@@ -94,6 +94,7 @@ import { globalErrorHandler } from "./middleware/errorHandler";
 import { apiVersionMiddleware, apiVersionRewrite } from "./middleware/apiVersion";
 import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
+import { startDemoNightlyResetJob, stopDemoNightlyResetJob } from "./services/demoNightlyResetJob";
 import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
 import { baseUrlStartupWarnings, demoBaseUrlProblems, getAppBaseUrl, isAllowedDemoOrigin } from "./services/appBaseUrl";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
@@ -603,6 +604,8 @@ app.use((req, res, next) => {
 
     // Start the scheduler for daily reports
     startScheduler();
+    // Demo environment only: its single job, the nightly reset. A no-op otherwise.
+    startDemoNightlyResetJob();
   });
 
   // Graceful shutdown handlers.
@@ -623,6 +626,7 @@ app.use((req, res, next) => {
       log('HTTP server closed');
     });
     stopScheduler();
+    stopDemoNightlyResetJob();
     await shutdownRedis();
     setTimeout(() => {
       log('Forcing shutdown after timeout');

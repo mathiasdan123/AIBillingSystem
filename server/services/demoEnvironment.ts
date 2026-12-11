@@ -257,3 +257,51 @@ export async function assertDemoDatabase(
     );
   }
 }
+
+// ---------------------------------------------------------------------------
+// The nightly reset's ledger
+// ---------------------------------------------------------------------------
+
+/**
+ * Where the nightly demo reset records that it ran. One row per Eastern
+ * calendar date, written in the same transaction as the removal.
+ *
+ * It is deliberately NOT in shared/schema.ts and not in the public schema:
+ * the schema push (production's and the demo's) reads only that file and
+ * only looks at `public`, so it never creates, alters or drops this table,
+ * and no other environment ever gets it.
+ *
+ * It is created by the demo pre-migration check (server/demoMigrationGuard.ts),
+ * as the last step after all of that check's refusals have passed, on every
+ * `npm run db:push:demo`. The application never creates it: if it is
+ * missing, the nightly reset refuses and removes nothing.
+ */
+export const DEMO_RESET_LEDGER_SCHEMA = 'demo_ops';
+export const DEMO_RESET_LEDGER_TABLE = 'demo_ops.reset_runs';
+
+const DEMO_RESET_LEDGER_DDL: ReadonlyArray<string> = [
+  `CREATE SCHEMA IF NOT EXISTS ${DEMO_RESET_LEDGER_SCHEMA}`,
+  // No foreign keys: the practice a row names is itself replaced by a reset.
+  // status: removed = data removed and committed, seeding not yet confirmed;
+  //         completed = seeded again and checked.
+  // last_failure is a fixed code, never free text.
+  `CREATE TABLE IF NOT EXISTS ${DEMO_RESET_LEDGER_TABLE} (
+     id serial PRIMARY KEY,
+     reset_date date NOT NULL UNIQUE,
+     status varchar NOT NULL CHECK (status IN ('removed', 'completed')),
+     removed_at timestamptz NOT NULL,
+     removed_rows integer NOT NULL DEFAULT 0,
+     completed_at timestamptz,
+     seeded_practice_ref integer,
+     recovery_attempts integer NOT NULL DEFAULT 0,
+     last_failure varchar
+   )`,
+];
+
+/**
+ * Create the ledger if it is not there. For the demo pre-migration check
+ * only, after its checks have passed. Safe to repeat; never touches rows.
+ */
+export async function provisionDemoResetLedger(query: (text: string) => Promise<unknown>): Promise<void> {
+  for (const statement of DEMO_RESET_LEDGER_DDL) await query(statement);
+}

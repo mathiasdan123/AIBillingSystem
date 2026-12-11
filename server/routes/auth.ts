@@ -22,6 +22,8 @@ import { setMfaVerified, clearMfaVerification, isMfaSessionValid, MFA_PROTECTED_
 import { authLimiter, mfaChallengeLimiter } from '../middleware/rate-limiter';
 import logger from '../services/logger';
 import { isDemoLoginEnabled } from '../services/demoLoginGate';
+import { DEMO_ACCOUNTS } from '../services/demoAccounts';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import { isPlatformAdminEmail } from '../services/platformAdmin';
 
 const router = Router();
@@ -900,14 +902,7 @@ router.post('/therapists', isAuthenticated, isAdmin, async (req: any, res) => {
 
 // ==================== DEMO / DEV ACCOUNTS ====================
 
-// Demo accounts that can be auto-created and logged into
-const _demoAdminPassword = process.env.DEMO_ADMIN_PASSWORD || 'demo1234';
-const _demoReviewerPassword = process.env.DEMO_REVIEWER_PASSWORD || 'TherapyDemo2024#';
-const DEMO_ACCOUNTS: Record<string, { password: string; firstName: string; lastName: string; role: string }> = {
-  'demo@therapybill.com': { password: _demoAdminPassword, firstName: 'Demo', lastName: 'Admin', role: 'admin' },
-  'reviewer1@demo.com': { password: _demoReviewerPassword, firstName: 'Reviewer', lastName: 'Demo', role: 'admin' },
-  'reviewer2@demo.com': { password: _demoReviewerPassword, firstName: 'Reviewer', lastName: 'Two', role: 'admin' },
-};
+// Demo accounts that can be auto-created and logged into: server/services/demoAccounts.ts
 
 // Demo login endpoint - creates demo user if needed and logs in.
 // SAFE IN PRODUCTION: every demo account is bound to the isolated demo practice
@@ -923,6 +918,67 @@ const demoLoginRateLimit = async (req: any, res: any, next: any) => {
 };
 
 router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
+  // Demo environment: a sign-in and a reset never overlap. The sign-in holds
+  // the reset gate (shared with other sign-ins) from before it looks up the
+  // practice until its session has been stored, so a reset cannot replace
+  // the practice underneath it or leave a session that points at the old one.
+  if (!isDemoEnvironment() || !isDemoLoginEnabled()) return demoLogin(req, res);
+  const busy = () => {
+    if (res.headersSent) return;
+    res.set('Retry-After', '10');
+    res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
+  };
+  const { withDemoResetGate, DemoGateRevoked, DEMO_RESET_LEDGER_TABLE } = await import('../services/demoReset');
+  const { DemoSignInFence } = await import('../services/demoSessionStore');
+  let fence: InstanceType<typeof DemoSignInFence> | undefined;
+  try {
+    const gate = await withDemoResetGate('shared', async (held) => {
+      const over = () => res.closed || res.destroyed || res.writableFinished;
+      // The caller went away while this request waited at the gate.
+      if (over()) return;
+      // The reset generation this sign-in belongs to, read while it holds
+      // the gate (no reset can be under way). Its session is stamped with
+      // this and with nothing later, and is tied to the gate: see
+      // DemoSignInFence.
+      const read = await held.client.query(`SELECT COALESCE(max(id), 0)::int AS epoch FROM ${DEMO_RESET_LEDGER_TABLE}`);
+      const mine = new DemoSignInFence(Number(read.rows[0].epoch), held);
+      fence = mine;
+      mine.attach(req);
+      held.onRevoke(() => mine.revoke());
+      // Hold the gate until the answer has gone out. A response that is
+      // aborted closes, which also ends the hold.
+      const finished = new Promise<void>((resolve) => {
+        res.once('finish', () => resolve());
+        res.once('close', () => resolve());
+      });
+      await demoLogin(req, res, mine);
+      if (!over()) await finished;
+      // Cut off before the answer was fully sent: the caller never got the
+      // session, so it is not kept.
+      if (!res.writableFinished) await mine.revoke();
+    });
+    if (!gate.ran) busy();
+  } catch (error) {
+    if (error instanceof DemoGateRevoked) {
+      // The gate is gone, so a reset may now run. By now the fence has
+      // removed anything this sign-in stored and will refuse anything it
+      // tries to store later. It must not answer as signed in either.
+      await fence?.revoke();
+      req.session = null;
+      if (res.headersSent) res.destroy();
+      else busy();
+      return;
+    }
+    logger.error('Demo login error', { error: error instanceof Error ? error.name : 'error' });
+    if (!res.headersSent) res.status(500).json({ message: 'Demo login failed' });
+  }
+});
+
+/**
+ * `fence` is given only in the demo environment (see the route above).
+ * Without it this behaves exactly as it always has.
+ */
+async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; commit: (req: any) => Promise<boolean> }) {
   // Off unless DEMO_LOGIN_ENABLED=true (server/services/demoLoginGate.ts):
   // a public, credential-free login is not something to leave reachable by
   // default. 404, as if the route did not exist.
@@ -973,7 +1029,13 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
     }
     // Log in the demo user directly via session
     const userObj = { claims: { sub: user.id } };
+    // Demo environment: this sign-in lost the reset gate while it was
+    // working (see the route). It goes no further.
+    if (fence?.revoked) return;
     req.login(userObj, (err: any) => {
+      // Demo environment: already answered ("try again") because the gate
+      // was lost. There is nothing left to say, and no session to issue.
+      if (fence && (fence.revoked || res.headersSent)) return;
       if (err) {
         logger.error('Demo req.login error', { error: err instanceof Error ? err.message : String(err) });
         return res.status(500).json({ message: 'Demo login failed', detail: 'session' });
@@ -982,16 +1044,28 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
         (req.session as any).mfaVerifiedAt = Date.now();
         (req.session as any).mfaUserId = user!.id;
       }
-      res.json({
-        message: 'Demo login successful',
-        user: { id: user!.id, email: user!.email, firstName: user!.firstName, lastName: user!.lastName, role: user!.role },
+      const answer = () =>
+        res.json({
+          message: 'Demo login successful',
+          user: { id: user!.id, email: user!.email, firstName: user!.firstName, lastName: user!.lastName, role: user!.role },
+        });
+      if (!fence) return answer();
+      // Demo environment: the session is stored, with the gate confirmed
+      // held, before the answer says "signed in".
+      void fence.commit(req).then((issued) => {
+        if (res.headersSent) return;
+        if (issued) return answer();
+        req.session = null;
+        res.set('Retry-After', '10');
+        res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
       });
     });
   } catch (error) {
+    if (fence && (fence.revoked || res.headersSent)) return;
     logger.error('Demo login error', { error: error instanceof Error ? error.stack : String(error) });
     res.status(500).json({ message: 'Demo login failed', detail: error instanceof Error ? error.message : 'unknown' });
   }
-});
+}
 
 // Development user endpoint - DISABLED IN PRODUCTION
 if (process.env.NODE_ENV === 'development' && process.env.ENABLE_DEV_USER === 'true') {

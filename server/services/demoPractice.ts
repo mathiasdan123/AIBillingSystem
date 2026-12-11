@@ -29,6 +29,7 @@ import crypto from 'crypto';
 import type { PoolClient } from 'pg';
 import { storage } from '../storage';
 import { getPool } from '../db';
+import { currentDemoGateConnection } from './demoGateContext';
 import logger from './logger';
 import { encryptRemittanceLineItem } from './phiEncryptionService';
 import { POSTING_CONFIRMED_MARKER } from './eraDenialService';
@@ -215,8 +216,14 @@ export async function ensureDemoPractice(): Promise<Practice> {
   // reads), so two simultaneous "Try Free Demo" clicks must serialize rather
   // than both apply the same shift. The lock is released on this same
   // connection before it returns to the pool.
-  const pool = await getPool();
-  const client = await pool.connect();
+  //
+  // Demo environment: the caller already holds the reset gate on a
+  // connection of its own, and the lock is taken on that one. Holding a
+  // second pooled connection here while the queries below ask for more is
+  // what lets a few simultaneous callers use up a small pool. Elsewhere
+  // there is no gate and the connection comes from the pool, as before.
+  const gateClient = currentDemoGateConnection();
+  const client = gateClient ?? (await (await getPool()).connect());
   try {
     await client.query('SELECT pg_advisory_lock($1)', [DEMO_LOCK_KEY]);
 
@@ -252,9 +259,10 @@ export async function ensureDemoPractice(): Promise<Practice> {
     await runDemoRepairs(practice.id, client);
     return practice;
   } finally {
-    // Unlock on the SAME connection, then return it to the pool.
+    // Unlock on the SAME connection, then return it to the pool (the gate's
+    // connection stays with the gate).
     await client.query('SELECT pg_advisory_unlock($1)', [DEMO_LOCK_KEY]).catch(() => {});
-    client.release();
+    if (!gateClient) client.release();
   }
 }
 
