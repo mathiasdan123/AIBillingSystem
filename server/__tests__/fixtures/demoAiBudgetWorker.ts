@@ -3,19 +3,31 @@
  * own process so that nothing in memory is shared with the other tasks.
  *
  * Real: the model client exactly as the server builds it (createAiClient),
- * the budget guard, the admit statement, Postgres. Fake: the provider. The
- * process-wide fetch is replaced, so "reached the provider" means "fetch was
- * called", and no network is used.
+ * its budgeted transport, the admit statement, the application's own
+ * database module, Postgres. Fake: the provider. The process-wide fetch is
+ * replaced and counted, so "sent to the provider" means "fetch was called",
+ * and no network is used.
  *
- * argv[2] is JSON: { url, calls, guard, startAt }. Prints one JSON line.
+ * argv[2] is JSON: { calls, respond, appRetries, stream, startAt }.
+ * Prints one JSON line.
  */
-import pg from 'pg';
+const args = JSON.parse(process.argv[2] ?? '{}') as {
+  calls: number;
+  respond?: 'ok' | '500' | '429';
+  /** Extra tries the "application" makes after a failed call (not after a budget refusal). */
+  appRetries?: number;
+  startAt?: number;
+};
 
-const args = JSON.parse(process.argv[2] ?? '{}') as { url?: string; calls: number; guard: boolean; startAt?: number };
-
-let fetches = 0;
+let sends = 0;
 globalThis.fetch = (async () => {
-  fetches++;
+  sends++;
+  if (args.respond === '500' || args.respond === '429') {
+    return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'synthetic' } }), {
+      status: Number(args.respond),
+      headers: { 'content-type': 'application/json', 'retry-after-ms': '1' },
+    });
+  }
   return new Response(
     JSON.stringify({
       id: 'msg_fake', type: 'message', role: 'assistant', model: 'fake',
@@ -28,31 +40,27 @@ globalThis.fetch = (async () => {
 
 async function main() {
   const { createAiClient } = await import('../../services/aiProvider');
-  const budget = await import('../../services/demoAiBudget');
-  let pool: pg.Pool | null = null;
-  let installError: string | null = null;
-  if (args.guard) {
-    pool = new pg.Pool({ connectionString: args.url, max: 4 });
-    const query = (text: string, values: unknown[]) => pool!.query(text, values);
-    try {
-      budget.installDemoAiBudgetGuard(() => budget.admitDemoAiCall({ query }));
-    } catch (error) {
-      installError = error instanceof Error ? error.message : String(error);
-    }
-  }
+  const { demoAiRefusalOf } = await import('../../services/demoAiBudget');
   const client = createAiClient();
   if (args.startAt) await new Promise((resolve) => setTimeout(resolve, Math.max(0, args.startAt! - Date.now())));
-  const outcomes = await Promise.all(
-    Array.from({ length: args.calls }, () =>
-      client.messages
-        .create({ model: 'claude-haiku-4-5', max_tokens: 8, messages: [{ role: 'user', content: 'synthetic' }] })
-        .then(() => 'ok', (error: unknown) => (error as { code?: string })?.code ?? 'other'),
-    ),
-  );
+
   const tally: Record<string, number> = {};
-  for (const outcome of outcomes) tally[outcome] = (tally[outcome] ?? 0) + 1;
-  await pool?.end();
-  console.log(JSON.stringify({ tally, fetches, installed: budget.demoAiBudgetGuardInstalled(), installError }));
+  const count = (key: string) => { tally[key] = (tally[key] ?? 0) + 1; };
+  const one = async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await client.messages.create({ model: 'claude-haiku-4-5', max_tokens: 8, messages: [{ role: 'user', content: 'synthetic' }] });
+        return count('ok');
+      } catch (error) {
+        const refusal = demoAiRefusalOf(error);
+        if (refusal) return count(refusal.code);
+        if (attempt >= (args.appRetries ?? 0)) return count('provider_error');
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: args.calls }, one));
+  console.log(JSON.stringify({ tally, sends, maxRetries: (client as unknown as { maxRetries: number }).maxRetries }));
+  process.exit(0);
 }
 
 main().catch((error) => {

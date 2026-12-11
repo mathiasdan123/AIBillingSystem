@@ -21,6 +21,8 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
+import { isDemoEnvironment } from './demoEnvironment';
+import { admitDemoAiCall } from './demoAiBudget';
 
 export function useBedrock(): boolean {
   return (process.env.AI_PROVIDER || '').toLowerCase() === 'bedrock';
@@ -103,7 +105,35 @@ function wrapWithModelMapping<T extends { messages: any }>(client: T): T {
  * Construct the AI client for server-side Claude calls. Call sites keep the
  * `Anthropic` type — the Bedrock client exposes the same messages surface.
  */
+/**
+ * Demo environment only: the transport the demo's Bedrock client sends
+ * through. Every outbound attempt first takes one unit of the demo's shared
+ * daily budget (see demoAiBudget.ts); if the budget is used up or cannot be
+ * checked, this throws and nothing is sent. It is the only way out for that
+ * client, so whatever re-sends a request, at any layer above, is counted
+ * again here.
+ */
+const demoBudgetedFetch = async (...args: Parameters<typeof fetch>): Promise<Response> => {
+  await admitDemoAiCall();
+  return globalThis.fetch(...args);
+};
+
 export function createAiClient(opts: { apiKey?: string } = {}): Anthropic {
+  if (isDemoEnvironment()) {
+    // The demo environment has one model path: Bedrock, through the budgeted
+    // transport, with the library's automatic re-sends turned off so that one
+    // admitted model call is exactly one outbound attempt. There is no
+    // un-budgeted client to fall back to.
+    if (!useBedrock()) {
+      throw new Error('The demo environment sends model requests through Bedrock only');
+    }
+    const bedrock = new AnthropicBedrock({
+      awsRegion: process.env.AWS_REGION || 'us-east-1',
+      maxRetries: 0,
+      fetch: demoBudgetedFetch,
+    });
+    return wrapWithModelMapping(bedrock) as unknown as Anthropic;
+  }
   if (useBedrock()) {
     const bedrock = new AnthropicBedrock({
       awsRegion: process.env.AWS_REGION || 'us-east-1',

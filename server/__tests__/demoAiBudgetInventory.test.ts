@@ -34,8 +34,64 @@ describe('where the server can reach a billable AI provider', () => {
     expect(filesMatching(/bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/)).toEqual([]);
   });
 
-  it('the budget guard sits on the base class of that client, and is the only thing that replaces its request method', () => {
-    expect(filesMatching(/BaseAnthropic/)).toEqual(['services/demoAiBudget.ts']);
+  it('nothing replaces a method on the provider library: no startup patch anywhere', () => {
+    expect(filesMatching(/BaseAnthropic/)).toEqual([]);
+    expect(filesMatching(/\.prototype\.request\b|prototype\s*\)?\.request\s*=/)).toEqual([]);
+    expect(filesMatching(/installDemoAiBudgetGuard|demoAiBudgetGuardInstalled/)).toEqual([]);
+    // The budget module no longer imports the provider library at all.
+    const budget = FILES.find(({ file }) => file === 'services/demoAiBudget.ts')!.text;
+    expect(budget).not.toMatch(/@anthropic-ai/);
+  });
+
+  it('the startup file has nothing about the AI budget: it is identical in every environment', () => {
+    const index = FILES.find(({ file }) => file === 'index.ts')!.text;
+    expect(index).not.toMatch(/demoAiBudget|AiBudget/);
+  });
+
+  describe('the provider factory', () => {
+    const factory = FILES.find(({ file }) => file === 'services/aiProvider.ts')!.text;
+    const body = factory.slice(factory.indexOf('export function createAiClient'));
+    const demoStart = body.indexOf('if (isDemoEnvironment()) {');
+    const rest = body.indexOf('  if (useBedrock()) {\n    const bedrock = new AnthropicBedrock({\n      awsRegion');
+    const demoBranch = body.slice(demoStart, rest);
+
+    it('the demo branch comes first and always ends in a return or a throw', () => {
+      expect(demoStart).toBeGreaterThan(0);
+      expect(rest).toBeGreaterThan(demoStart);
+      expect(demoBranch).toMatch(/throw new Error\('The demo environment sends model requests through Bedrock only'\)/);
+      expect(demoBranch.trimEnd().endsWith('}')).toBe(true);
+      expect(demoBranch).toMatch(/return wrapWithModelMapping\(bedrock\) as unknown as Anthropic;\n  \}\n$/);
+    });
+
+    it('the demo client is built with the budgeted transport and the library re-sends off, and with nothing else', () => {
+      expect(demoBranch).toMatch(/new AnthropicBedrock\(\{\n\s+awsRegion: process\.env\.AWS_REGION \|\| 'us-east-1',\n\s+maxRetries: 0,\n\s+fetch: demoBudgetedFetch,\n\s+\}\)/);
+      expect(demoBranch.match(/new Anthropic/g)).toHaveLength(1); // the Bedrock one; no first-party client in demo
+    });
+
+    it('the transport takes a unit before it sends, and has no path that sends without one', () => {
+      const transport = factory.slice(factory.indexOf('const demoBudgetedFetch'), factory.indexOf('export function createAiClient'));
+      expect(transport.replace(/\s+/g, ' ')).toContain('=> { await admitDemoAiCall(); return globalThis.fetch(...args); };');
+      expect(transport.match(/fetch\(/g)).toHaveLength(1);
+      expect(transport).not.toMatch(/catch|try/);
+    });
+
+    it('the construction used outside the demo environment is the text it was before', () => {
+      expect(body.slice(rest)).toBe(
+        [
+          '  if (useBedrock()) {',
+          '    const bedrock = new AnthropicBedrock({',
+          "      awsRegion: process.env.AWS_REGION || 'us-east-1',",
+          '    });',
+          '    return wrapWithModelMapping(bedrock) as unknown as Anthropic;',
+          '  }',
+          '  return new Anthropic({',
+          '    apiKey: opts.apiKey ?? process.env.ANTHROPIC_API_KEY ?? process.env.CLAUDE_API_KEY,',
+          '  });',
+          '}',
+          '',
+        ].join('\n'),
+      );
+    });
   });
 
   it('every other AI provider path is one of these, each behind a setting the demo environment refuses', () => {
@@ -64,23 +120,6 @@ describe('where the server can reach a billable AI provider', () => {
     expect(
       filesMatching(/from ['"](@google\/generative-ai|@google-cloud\/[a-z-]*(speech|ai)[a-z-]*|cohere-ai|@mistralai\/[a-z-]+|replicate|groq-sdk|@deepgram\/sdk|assemblyai|@aws-sdk\/client-(textract|comprehend[a-z]*|rekognition|sagemaker-runtime))['"]/),
     ).toEqual([]);
-  });
-});
-
-describe('startup', () => {
-  const index = FILES.find(({ file }) => file === 'index.ts')!.text;
-
-  it('the guard is installed once, inside the demo-only block, before the server starts, and a failure stops the process', () => {
-    expect(index.match(/installDemoAiBudgetGuard\(\)/g)).toHaveLength(1);
-    const block = index.indexOf('if (isDemoEnv) {');
-    const install = index.indexOf('installDemoAiBudgetGuard()');
-    const serve = index.indexOf('(async () => {', block);
-    expect(block).toBeGreaterThan(0);
-    expect(install).toBeGreaterThan(block);
-    expect(install).toBeLessThan(serve);
-    expect(index.slice(install, install + 400)).toMatch(/process\.exit\(1\)/);
-    // Nothing between the top of the file and the demo block installs it.
-    expect(index.slice(0, block)).not.toMatch(/installDemoAiBudgetGuard\(/);
   });
 });
 

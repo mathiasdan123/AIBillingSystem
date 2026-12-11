@@ -1,35 +1,30 @@
 /**
- * Demo environment only: one shared daily budget for calls to the model
- * provider.
+ * Demo environment only: one shared daily budget for outbound attempts to
+ * the model provider.
  *
- * WHAT IS COUNTED. One unit is one request made through the model client
- * (the Anthropic SDK client, which is also the Bedrock client). Every
- * server-side model call is built on that client, so the count is taken
- * underneath every route, helper and background path at once, rather than
- * at a list of routes that could miss one. The library's own retries of a
- * failed HTTP attempt happen below this point and are part of the same unit.
+ * WHAT IS COUNTED. One unit is one outbound request to Bedrock. The demo's
+ * model client is built in aiProvider.ts with a transport that calls
+ * admitDemoAiCall() before each send, and with the library's automatic
+ * re-sends off, so one model call is one attempt and one unit. Anything that
+ * sends again (a retry in application code, or any layer that re-sends)
+ * goes through the same transport and takes another unit.
  *
  * WHERE IT IS COUNTED. One row per Eastern calendar day in the demo-only
  * schema (see DEMO_AI_USAGE_TABLE). The admit is a single statement, so
  * tasks competing for the last unit cannot both get it, and the day is read
  * from the database clock in that same statement.
  *
- * FAILURE. If the limit is reached the call is refused. If the count cannot
- * be taken (database unreachable, table missing, no answer in time) the call
- * is refused. A unit is spent when the call is admitted and is not returned
- * if the provider then fails.
+ * FAILURE. If the limit is reached the attempt is refused. If the count
+ * cannot be taken (database unreachable, table missing, no answer in time)
+ * the attempt is refused. A unit is spent when the attempt is admitted and
+ * is never returned, whatever happens to the attempt afterwards.
  *
- * Nothing here runs unless the demo switch is on: the guard is installed
- * only by the demo startup path.
+ * This is a count of attempts. It is not a cost or token limit.
  */
-import { BaseAnthropic } from '@anthropic-ai/sdk/client';
-import { Anthropic } from '@anthropic-ai/sdk';
-import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
 import {
   DEMO_AI_BUDGET_TIME_ZONE,
   DEMO_AI_USAGE_TABLE,
   demoAiDailyLimit,
-  isDemoEnvironment,
 } from './demoEnvironment';
 import logger from './logger';
 
@@ -137,57 +132,4 @@ export async function admitDemoAiCall(options: DemoAiAdmitOptions = {}): Promise
   }
   logger.info('Demo AI budget: call admitted', { used, limit, day: String(rows[0].day) });
   return { used, limit, day: String(rows[0].day) };
-}
-
-const GUARDED = Symbol.for('therapybill.demoAiBudgetGuard');
-type Admit = () => Promise<unknown>;
-let currentAdmit: Admit = () => admitDemoAiCall();
-
-function carriesGuard(prototype: object): boolean {
-  for (let p: object | null = prototype; p; p = Object.getPrototypeOf(p)) {
-    const own = Object.getOwnPropertyDescriptor(p, 'request');
-    if (own) return !!(own.value as { [GUARDED]?: true } | undefined)?.[GUARDED];
-  }
-  return false;
-}
-
-/**
- * Put the budget in front of every request the model client makes, for this
- * process. Demo environment only; throws anywhere else, and throws if it
- * cannot confirm that both client classes go through it (startup then
- * fails rather than serving unguarded).
- *
- * The client's `request` is the one method every API call starts in, and it
- * is looked up on the client at call time, so clients built before or after
- * this runs are covered alike. Retries re-enter below it.
- */
-export function installDemoAiBudgetGuard(admit?: Admit): void {
-  if (!isDemoEnvironment()) throw new Error('The demo AI budget guard is for the demo environment only');
-  if (admit) currentAdmit = admit;
-
-  const prototype = BaseAnthropic.prototype as unknown as { request: (...args: any[]) => unknown };
-  if (!(prototype.request as { [GUARDED]?: true })[GUARDED]) {
-    const original = prototype.request;
-    if (typeof original !== 'function') throw new Error('Demo AI budget: the model client has no request method to guard');
-    const guarded = function (this: unknown, options: unknown, ...rest: unknown[]) {
-      // The client awaits its options before doing anything else, so a
-      // refusal here ends the call before any connection is opened.
-      const admitted = Promise.resolve(options).then(async (resolved) => {
-        await currentAdmit();
-        return resolved;
-      });
-      return original.call(this, admitted, ...rest);
-    };
-    Object.defineProperty(guarded, GUARDED, { value: true });
-    prototype.request = guarded;
-  }
-
-  if (!carriesGuard(Anthropic.prototype) || !carriesGuard(AnthropicBedrock.prototype)) {
-    throw new Error('Demo AI budget: the guard is not in front of the model client');
-  }
-}
-
-/** Whether the guard is installed in this process (health and tests). */
-export function demoAiBudgetGuardInstalled(): boolean {
-  return carriesGuard(Anthropic.prototype) && carriesGuard(AnthropicBedrock.prototype);
 }

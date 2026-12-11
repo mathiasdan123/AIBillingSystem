@@ -2,11 +2,13 @@
  * The demo AI daily budget against a real disposable Postgres, with a fake
  * provider.
  *
- * Real: the model client exactly as the server builds it (createAiClient,
- * Bedrock and first-party), the guard, the admit statement, the table as
- * the demo pre-migration check creates it. Fake: the provider. fetch is
- * replaced process-wide and counted, so "reached the provider" means "fetch
- * was called". Competing tasks are separate OS processes.
+ * Real: the model client exactly as the server builds it (createAiClient)
+ * with its budgeted transport, the admit statement, the table as the demo
+ * pre-migration check creates it. Fake: the provider. fetch is replaced
+ * process-wide and counted, so "sent to the provider" means "fetch was
+ * called", and every count below is of actual outbound attempts. Competing
+ * tasks are separate OS processes using the application's own database
+ * module.
  *
  * Self-skips unless DEMO_STARTUP_DATABASE_URL is set.
  */
@@ -29,8 +31,10 @@ const dbUrl = () => {
 vi.mock('../services/logger', () => ({
   default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }));
-
-// The one real service driven end to end below reads a treatment plan first.
+// The application's database handle, pointed at whatever pool the test puts here.
+const database = vi.hoisted(() => ({ pool: null as unknown }));
+vi.mock('../db', () => ({ getPool: async () => database.pool }));
+// The one real service driven end to end below reads a patient and a plan first.
 vi.mock('../storage', () => ({
   storage: {
     getPatient: vi.fn(async () => ({ id: 1, practiceId: 1, firstName: 'Synthetic', lastName: 'Fixture' })),
@@ -46,17 +50,18 @@ const FAKE_AWS = {
   AWS_EC2_METADATA_DISABLED: 'true',
 };
 
-interface WorkerResult { tally: Record<string, number>; fetches: number; installed: boolean; installError: string | null }
+interface WorkerResult { tally: Record<string, number>; sends: number; maxRetries: number; fatal?: string }
+interface WorkerArgs { calls: number; respond?: 'ok' | '500' | '429'; appRetries?: number; startAt?: number }
 
 /** Start one task process. `env` is the whole environment it sees, apart from PATH and HOME. */
-function task(args: { calls: number; guard: boolean; startAt?: number }, env: Record<string, string>): Promise<WorkerResult> {
+function task(args: WorkerArgs, env: Record<string, string>): Promise<WorkerResult> {
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
-      ['--import', 'tsx', WORKER, JSON.stringify({ ...args, url: dbUrl() })],
-      { cwd: REPO_ROOT, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...FAKE_AWS, ...env }, timeout: 90_000 },
+      ['--import', 'tsx', WORKER, JSON.stringify(args)],
+      { cwd: REPO_ROOT, env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...FAKE_AWS, ...env }, timeout: 110_000 },
       (error, stdout, stderr) => {
-        const line = stdout.trim().split('\n').pop() ?? '';
+        const line = stdout.trim().split('\n').filter((l) => l.startsWith('{')).pop() ?? '';
         try {
           resolve(JSON.parse(line) as WorkerResult);
         } catch {
@@ -66,13 +71,15 @@ function task(args: { calls: number; guard: boolean; startAt?: number }, env: Re
     );
   });
 }
-const DEMO_TASK_ENV = { DEMO_ENVIRONMENT: 'true', AI_PROVIDER: 'bedrock', NODE_ENV: 'production' };
+const demoTaskEnv = () => ({ DEMO_ENVIRONMENT: 'true', AI_PROVIDER: 'bedrock', NODE_ENV: 'production', DATABASE_URL: dbUrl() });
+const sum = (results: WorkerResult[], key: string) => results.reduce((total, result) => total + (result.tally[key] ?? 0), 0);
+const sends = (results: WorkerResult[]) => results.reduce((total, result) => total + result.sends, 0);
 
 run('demo AI daily budget (real Postgres, fake provider)', () => {
   let pool: Pool;
   let budget: typeof import('../services/demoAiBudget');
   let createAiClient: typeof import('../services/aiProvider').createAiClient;
-  let fetches: Array<{ url: string }> = [];
+  let fetches = 0;
   let respond: () => Response;
   const realFetch = globalThis.fetch;
   const saved: Record<string, string | undefined> = {};
@@ -86,12 +93,21 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
       }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
+  const errorBody = (status: number) => () =>
+    new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'synthetic' } }), {
+      status, headers: { 'content-type': 'application/json', 'retry-after-ms': '1' },
+    });
   const q = async (text: string, values: unknown[] = []) => (await pool.query(text, values)).rows;
   const usage = () => q('SELECT usage_date::text AS day, admitted FROM demo_ops.ai_daily_usage ORDER BY usage_date');
+  const used = async () => Number((await usage())[0]?.admitted ?? 0);
+  const setUsed = (n: number) =>
+    q(`INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date, $1)
+       ON CONFLICT (usage_date) DO UPDATE SET admitted = $1`, [n]);
   const admit = (options: Record<string, unknown> = {}) =>
     budget.admitDemoAiCall({ query: (text, values) => pool.query(text, values), ...options });
-  const call = (client: ReturnType<typeof createAiClient>) =>
-    client.messages.create({ model: 'claude-haiku-4-5', max_tokens: 8, messages: [{ role: 'user', content: 'synthetic' }] });
+  const params = { model: 'claude-haiku-4-5', max_tokens: 8, messages: [{ role: 'user' as const, content: 'synthetic' }] };
+  const call = (client = createAiClient()) => client.messages.create(params);
+  const streamed = (client = createAiClient()) => client.messages.stream(params).finalMessage();
   const outcome = (p: Promise<unknown>) => p.then(() => 'ok', (error: unknown) => budget.demoAiRefusalOf(error)?.code ?? `other:${(error as Error)?.name}`);
 
   beforeAll(async () => {
@@ -106,19 +122,20 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
     await setup.end();
     pool = new Pool({ connectionString: dbUrl(), max: 10 });
 
-    for (const [name, value] of Object.entries({ ...FAKE_AWS, ...DEMO_TASK_ENV })) {
+    for (const [name, value] of Object.entries({ ...FAKE_AWS, DEMO_ENVIRONMENT: 'true', AI_PROVIDER: 'bedrock', NODE_ENV: 'production' })) {
       saved[name] = process.env[name];
       process.env[name] = value;
     }
-    saved.DEMO_AI_DAILY_LIMIT = process.env.DEMO_AI_DAILY_LIMIT;
-    delete process.env.DEMO_AI_DAILY_LIMIT;
-    globalThis.fetch = (async (input: unknown) => {
-      fetches.push({ url: String((input as { url?: string })?.url ?? input) });
+    for (const name of ['DEMO_AI_DAILY_LIMIT', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY']) {
+      saved[name] = process.env[name];
+      delete process.env[name];
+    }
+    globalThis.fetch = (async () => {
+      fetches++;
       return respond();
     }) as typeof fetch;
     budget = await import('../services/demoAiBudget');
     ({ createAiClient } = await import('../services/aiProvider'));
-    budget.installDemoAiBudgetGuard(() => admit());
   }, 120_000);
 
   afterAll(async () => {
@@ -136,153 +153,172 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
 
   beforeEach(async () => {
     await pool.query('TRUNCATE demo_ops.ai_daily_usage');
-    fetches = [];
+    database.pool = pool;
+    fetches = 0;
     respond = okBody;
+    process.env.DEMO_ENVIRONMENT = 'true';
+    process.env.AI_PROVIDER = 'bedrock';
     delete process.env.DEMO_AI_DAILY_LIMIT;
-    budget.installDemoAiBudgetGuard(() => admit());
   });
 
   describe('one task', () => {
-    it('calls 1 to 50 are admitted and reach the provider; 51 to 60 are refused and never do', async () => {
+    it('attempts 1 to 50 are admitted and sent; 51 to 60 are refused and never sent', async () => {
       const client = createAiClient();
       for (let n = 1; n <= 50; n++) {
         expect(await outcome(call(client))).toBe('ok');
-        expect(fetches).toHaveLength(n);
-        expect((await usage())[0].admitted).toBe(n);
+        expect(fetches).toBe(n);
+        expect(await used()).toBe(n);
       }
-      for (let n = 51; n <= 60; n++) {
-        expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
-      }
-      expect(fetches).toHaveLength(50);
-      expect((await usage())[0].admitted).toBe(50);
+      for (let n = 51; n <= 60; n++) expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
+      expect(fetches).toBe(50);
+      expect(await used()).toBe(50);
     }, 120_000);
 
-    it('the refusal is a 429 with fixed text, and names no visitor data', async () => {
-      await q("INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date, 50)");
-      const error = await call(createAiClient()).catch((e: unknown) => e as Error & { status?: number });
-      expect(error).toBeInstanceOf(budget.DemoAiLimitReached);
-      expect((error as { status?: number }).status).toBe(429);
-      expect((error as Error).message).toBe('The demo has used its AI requests for today. They are available again after midnight Eastern.');
-      expect(fetches).toHaveLength(0);
+    it('the refusal carries a fixed message and no detail', async () => {
+      await setUsed(50);
+      const error = await call().catch((e: unknown) => e);
+      const refusal = budget.demoAiRefusalOf(error);
+      expect(refusal).toBeInstanceOf(budget.DemoAiLimitReached);
+      expect(refusal?.status).toBe(429);
+      expect(refusal?.message).toBe('The demo has used its AI requests for today. They are available again after midnight Eastern.');
+      expect(fetches).toBe(0);
     });
 
-    it('a streamed call is one unit, and is refused the same way without reaching the provider', async () => {
-      process.env.AI_PROVIDER = 'anthropic';
-      process.env.ANTHROPIC_API_KEY = 'fake-key-for-tests-only';
-      try {
-        const sse = [
-          ['message_start', { type: 'message_start', message: { id: 'msg_fake', type: 'message', role: 'assistant', model: 'fake', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } }],
-          ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
-          ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }],
-          ['content_block_stop', { type: 'content_block_stop', index: 0 }],
-          ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
-          ['message_stop', { type: 'message_stop' }],
-        ].map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('');
-        respond = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-        const client = createAiClient();
-        const stream = () => client.messages.stream({ model: 'claude-haiku-4-5', max_tokens: 8, messages: [{ role: 'user', content: 'synthetic' }] }).finalMessage();
-        const message = await stream();
-        expect(message.content[0]).toMatchObject({ type: 'text', text: 'ok' });
-        expect(fetches).toHaveLength(1);
-        expect((await usage())[0].admitted).toBe(1);
-
-        await q('UPDATE demo_ops.ai_daily_usage SET admitted = 50');
-        expect(await outcome(stream())).toBe('demo_ai_daily_limit');
-        expect(fetches).toHaveLength(1);
-      } finally {
-        process.env.AI_PROVIDER = 'bedrock';
-        delete process.env.ANTHROPIC_API_KEY;
+    it('the demo client is the Bedrock client with automatic re-sends off; a new client is built the same way every time', () => {
+      for (const client of [createAiClient(), createAiClient({ apiKey: 'ignored' })]) {
+        expect((client as unknown as { maxRetries: number }).maxRetries).toBe(0);
+        expect(client.constructor.name).toBe('AnthropicBedrock');
       }
     });
 
-    it('a client built BEFORE the guard was installed is covered too', async () => {
-      // The guard sits on the method every client looks up at call time.
-      const early = createAiClient();
-      await q("INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date, 50)");
-      expect(await outcome(call(early))).toBe('demo_ai_daily_limit');
-      expect(fetches).toHaveLength(0);
+    it('with any other provider setting the demo environment builds no client at all', () => {
+      for (const value of ['anthropic', '', 'Bedrock ']) {
+        process.env.AI_PROVIDER = value;
+        process.env.ANTHROPIC_API_KEY = 'fake-key-for-tests-only';
+        expect(() => createAiClient()).toThrow('The demo environment sends model requests through Bedrock only');
+      }
+      delete process.env.ANTHROPIC_API_KEY;
+      expect(fetches).toBe(0);
     });
 
-    it('DEMO_AI_DAILY_LIMIT can lower the limit, including to zero (no database needed to refuse)', async () => {
+    it('DEMO_AI_DAILY_LIMIT can lower the limit, including to zero', async () => {
       process.env.DEMO_AI_DAILY_LIMIT = '3';
-      const client = createAiClient();
       const results = [];
-      for (let n = 0; n < 5; n++) results.push(await outcome(call(client)));
+      for (let n = 0; n < 5; n++) results.push(await outcome(call()));
       expect(results).toEqual(['ok', 'ok', 'ok', 'demo_ai_daily_limit', 'demo_ai_daily_limit']);
-      expect(fetches).toHaveLength(3);
+      expect(fetches).toBe(3);
 
       process.env.DEMO_AI_DAILY_LIMIT = '0';
-      budget.installDemoAiBudgetGuard(() => budget.admitDemoAiCall({ query: async () => { throw new Error('must not be asked'); } }));
-      expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
-      expect(fetches).toHaveLength(3);
+      await pool.query('TRUNCATE demo_ops.ai_daily_usage');
+      database.pool = { query: async () => { throw new Error('must not be asked'); } };
+      expect(await outcome(call())).toBe('demo_ai_daily_limit');
+      expect(await outcome(streamed())).toBe('demo_ai_daily_limit');
+      expect(fetches).toBe(3);
     });
 
-    it('a limit above 50, or unreadable, refuses every call', async () => {
+    it('no setting raises it: above 50 or unreadable refuses every attempt', async () => {
       for (const value of ['51', '500', 'many', '-1', '5.5']) {
         process.env.DEMO_AI_DAILY_LIMIT = value;
-        expect(await outcome(call(createAiClient()))).toBe('demo_ai_budget_unavailable');
+        expect(await outcome(call())).toBe('demo_ai_budget_unavailable');
       }
-      expect(fetches).toHaveLength(0);
+      expect(fetches).toBe(0);
       expect(await usage()).toEqual([]);
+    });
+  });
+
+  describe('streaming', () => {
+    it('a streamed call is one attempt and one unit; at the limit it is refused and never sent', async () => {
+      // The fake provider answers with JSON, which is not a Bedrock event
+      // stream, so the stream itself fails to parse. What is under test is
+      // the send: exactly one, counted once.
+      await outcome(streamed());
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(1);
+
+      await setUsed(50);
+      expect(await outcome(streamed())).toBe('demo_ai_daily_limit');
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(50);
+    });
+
+    it('a streamed call that fails with a retryable error is not sent again', async () => {
+      respond = errorBody(500);
+      expect(await outcome(streamed())).toMatch(/^other:/);
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(1);
+    });
+  });
+
+  describe('provider failures (mocked): one attempt per unit, nothing given back', () => {
+    it.each([500, 529, 429, 408, 409])('a retryable %i is sent once, not three times, and costs one unit', async (status) => {
+      respond = errorBody(status);
+      expect(await outcome(call())).toMatch(/^other:/);
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(1);
+    });
+
+    it('a connection failure is sent once and costs one unit', async () => {
+      respond = () => { throw new TypeError('fetch failed'); };
+      expect(await outcome(call())).toMatch(/^other:/);
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(1);
+    });
+
+    it('a per-call request for retries still cannot send past the budget: each re-send takes its own unit', async () => {
+      respond = errorBody(500);
+      await setUsed(48);
+      const client = createAiClient();
+      expect(await outcome(client.messages.create(params, { maxRetries: 5 }))).not.toBe('ok');
+      expect(fetches).toBe(2); // units 49 and 50; the third try was refused before sending
+      expect(await used()).toBe(50);
+    }, 60_000);
+
+    it('an application retry is a new attempt and a new unit; with one unit left the second try is never sent', async () => {
+      respond = errorBody(500);
+      await setUsed(49);
+      const client = createAiClient();
+      expect(await outcome(call(client))).toMatch(/^other:/);
+      expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
+      expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(50);
     });
   });
 
   describe('a real application service, unchanged', () => {
     const input = { patientId: 1, subjective: 'synthetic', objective: 'synthetic', assessment: 'synthetic', plan: 'synthetic' } as never;
 
-    it('under the limit its model call goes out and costs one unit; at the limit it is refused before the provider', async () => {
+    it('under the limit its model call is sent once; at the limit it is refused before sending', async () => {
       const { runSoapDocCheck } = await import('../services/soapDocCheckService');
-      // The fake provider's reply is not the JSON this service wants, so it
-      // reports a failed check. The call still went out, once.
+      // The fake reply is not the JSON this service wants, so it reports a failed check. The call still went out, once.
       await expect(runSoapDocCheck(input)).rejects.toThrow(/failed to produce a result/);
-      expect(fetches).toHaveLength(1);
-      expect((await usage())[0].admitted).toBe(1);
+      expect(fetches).toBe(1);
+      expect(await used()).toBe(1);
 
-      await q('UPDATE demo_ops.ai_daily_usage SET admitted = 50');
+      await setUsed(50);
       const refused = await runSoapDocCheck(input).catch((e: unknown) => e);
       expect(budget.demoAiRefusalOf(refused)?.code).toBe('demo_ai_daily_limit');
-      expect(fetches).toHaveLength(1);
-      expect((await usage())[0].admitted).toBe(50);
+      expect(fetches).toBe(1);
     });
   });
 
-  describe('provider failures (mocked)', () => {
-    it('a provider error still costs its unit: nothing is given back', async () => {
-      respond = () => new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'synthetic' } }), { status: 400, headers: { 'content-type': 'application/json' } });
-      expect(await outcome(call(createAiClient()))).toMatch(/^other:/);
-      expect(fetches).toHaveLength(1);
-      expect((await usage())[0].admitted).toBe(1);
-    });
-
-    it("the library's own retries of a failing attempt happen under ONE unit (3 attempts, 1 unit)", async () => {
-      respond = () => new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'synthetic' } }), { status: 500, headers: { 'content-type': 'application/json' } });
-      expect(await outcome(call(createAiClient()))).toMatch(/^other:/);
-      expect(fetches).toHaveLength(3); // the first attempt and the library's two retries
-      expect((await usage())[0].admitted).toBe(1);
-    }, 60_000);
-
-    it('with one unit left, a failing provider cannot be retried past the limit by calling again', async () => {
-      await q("INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date, 49)");
-      respond = () => new Response('{}', { status: 400, headers: { 'content-type': 'application/json' } });
-      const client = createAiClient();
-      expect(await outcome(call(client))).toMatch(/^other:/);
-      expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
-      expect(await outcome(call(client))).toBe('demo_ai_daily_limit');
-      expect(fetches).toHaveLength(1);
-    });
-  });
-
-  describe('the limiter cannot be consulted', () => {
+  describe('the limiter cannot be consulted: nothing is sent', () => {
     const expectRefused = async () => {
-      expect(await outcome(call(createAiClient()))).toBe('demo_ai_budget_unavailable');
-      expect(fetches).toHaveLength(0);
+      expect(await outcome(call())).toBe('demo_ai_budget_unavailable');
+      expect(await outcome(streamed())).toBe('demo_ai_budget_unavailable');
+      expect(fetches).toBe(0);
     };
 
     it('database unreachable', async () => {
       const dead = new Pool({ connectionString: 'postgresql://nobody@127.0.0.1:1/none', connectionTimeoutMillis: 500 });
-      budget.installDemoAiBudgetGuard(() => budget.admitDemoAiCall({ query: (text, values) => dead.query(text, values) }));
+      database.pool = dead;
       await expectRefused();
       await dead.end().catch(() => {});
+    });
+
+    it('no database handle at all', async () => {
+      database.pool = null;
+      await expectRefused();
     });
 
     it('table missing', async () => {
@@ -294,25 +330,26 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
       }
     });
 
-    it('no answer in time (the row is locked by something else)', async () => {
-      await q("INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date, 1)");
+    it('no answer within 5 seconds (the row is locked by something else)', async () => {
+      await setUsed(1);
       const blocker = new Client({ connectionString: dbUrl() });
       await blocker.connect();
       await blocker.query('BEGIN');
       await blocker.query('SELECT 1 FROM demo_ops.ai_daily_usage FOR UPDATE');
-      budget.installDemoAiBudgetGuard(() => admit({ timeoutMs: 300 }));
       try {
-        await expectRefused();
+        expect(await outcome(call())).toBe('demo_ai_budget_unavailable');
+        expect(fetches).toBe(0);
       } finally {
         await blocker.query('ROLLBACK');
         await blocker.end();
       }
-      // The late statement may still land: it can only use a unit up, never add one.
+      // The late statement may still land: it can only use a unit up, never add one or send anything.
       await new Promise((resolve) => setTimeout(resolve, 300));
-      expect((await usage())[0].admitted).toBeLessThanOrEqual(2);
-    });
+      expect(await used()).toBeLessThanOrEqual(2);
+      expect(fetches).toBe(0);
+    }, 30_000);
 
-    it('a synchronous failure, a wrong answer, and a count above the limit are all refusals', async () => {
+    it('a throwing query, a wrong answer, a count above the limit and no answer are all refusals', async () => {
       for (const query of [
         () => { throw new Error('synthetic'); },
         async () => ({ rows: [{ admitted: 'abc', day: 'x' }] }),
@@ -320,7 +357,7 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
         async () => ({ rows: [{ admitted: 0, day: 'x' }] }),
         async () => undefined,
       ]) {
-        budget.installDemoAiBudgetGuard(() => budget.admitDemoAiCall({ query: query as never }));
+        database.pool = { query };
         await expectRefused();
       }
     });
@@ -328,9 +365,9 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
     it('nothing from the database error reaches the caller or the log', async () => {
       const logger = (await import('../services/logger')).default as unknown as { error: ReturnType<typeof vi.fn> };
       logger.error.mockClear();
-      budget.installDemoAiBudgetGuard(() => budget.admitDemoAiCall({ query: async () => { throw new Error('secret-detail patient@example.test'); } }));
-      const error = await call(createAiClient()).catch((e: unknown) => e as Error);
-      expect((error as Error).message).toBe('AI is not available in the demo right now.');
+      database.pool = { query: async () => { throw new Error('secret-detail patient@example.test'); } };
+      const error = await call().catch((e: unknown) => e);
+      expect(budget.demoAiRefusalOf(error)?.message).toBe('AI is not available in the demo right now.');
       expect(JSON.stringify(logger.error.mock.calls)).not.toContain('secret-detail');
     });
   });
@@ -352,6 +389,13 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
       await expect(at('2027-07-11T03:00:00Z')).rejects.toBeInstanceOf(budget.DemoAiLimitReached);
     });
 
+    it('a full yesterday does not stop today\'s sends, through the real client', async () => {
+      await q("INSERT INTO demo_ops.ai_daily_usage (usage_date, admitted) VALUES ((clock_timestamp() AT TIME ZONE 'America/New_York')::date - 1, 50)");
+      expect(await outcome(call())).toBe('ok');
+      expect(fetches).toBe(1);
+      expect((await usage()).map((row) => row.admitted)).toEqual([50, 1]);
+    });
+
     it('without a test clock the day comes from the database clock, in the same statement as the count', async () => {
       const { day } = await admit();
       const [{ today }] = await q("SELECT (clock_timestamp() AT TIME ZONE 'America/New_York')::date::text AS today");
@@ -360,66 +404,121 @@ run('demo AI daily budget (real Postgres, fake provider)', () => {
   });
 
   describe('competing tasks (separate processes, no shared memory)', () => {
-    it('3 tasks x 40 simultaneous calls: exactly 50 reach the provider in total, 70 are refused', async () => {
-      const startAt = Date.now() + 6_000;
-      const results = await Promise.all([1, 2, 3].map(() => task({ calls: 40, guard: true, startAt }, DEMO_TASK_ENV)));
+    it('3 tasks x 40 simultaneous calls: exactly 50 are sent in total, 70 are refused', async () => {
+      const startAt = Date.now() + 8_000;
+      const results = await Promise.all([1, 2, 3].map(() => task({ calls: 40, startAt }, demoTaskEnv())));
       for (const result of results) {
-        expect(result.installError).toBeNull();
-        expect(result.installed).toBe(true);
-        expect(result.fetches).toBe(result.tally.ok ?? 0); // a task reaches the provider only for calls it was admitted
+        expect(result.fatal).toBeUndefined();
+        expect(result.maxRetries).toBe(0);
+        expect(result.sends).toBe(result.tally.ok ?? 0); // a task sends only what it was admitted
       }
-      const total = (key: string) => results.reduce((sum, result) => sum + (result.tally[key] ?? 0), 0);
-      expect(total('ok')).toBe(50);
-      expect(results.reduce((sum, result) => sum + result.fetches, 0)).toBe(50);
-      expect(total('demo_ai_daily_limit')).toBe(70);
-      expect(total('demo_ai_budget_unavailable')).toBe(0);
+      expect(sum(results, 'ok')).toBe(50);
+      expect(sends(results)).toBe(50);
+      expect(sum(results, 'demo_ai_daily_limit')).toBe(70);
+      expect(sum(results, 'demo_ai_budget_unavailable')).toBe(0);
       expect(await usage()).toHaveLength(1);
-      expect((await usage())[0].admitted).toBe(50);
-      // More than one task got a share: they really competed.
-      expect(results.filter((result) => (result.tally.ok ?? 0) > 0).length).toBeGreaterThan(1);
+      expect(await used()).toBe(50);
+      expect(results.filter((result) => (result.tally.ok ?? 0) > 0).length).toBeGreaterThan(1); // they really competed
     }, 120_000);
 
-    it('in-process: 200 simultaneous admits over separate pools give exactly 50', async () => {
+    it.each(['500', '429'] as const)(
+      'provider answers every attempt with a retryable %s; 3 tasks x 40 calls, each retried twice by the application: 50 sends in total, never more',
+      async (respondWith) => {
+        const startAt = Date.now() + 8_000;
+        const results = await Promise.all([1, 2, 3].map(() => task({ calls: 40, respond: respondWith, appRetries: 2, startAt }, demoTaskEnv())));
+        for (const result of results) {
+          expect(result.fatal).toBeUndefined();
+          expect(result.maxRetries).toBe(0);
+        }
+        // 120 calls x up to 3 tries each would be 360 sends, and with the
+        // library's own re-sends 1,080. The budget allows 50 attempts.
+        expect(sends(results)).toBe(50);
+        expect(await used()).toBe(50);
+        expect(sum(results, 'ok')).toBe(0);
+        expect(sum(results, 'demo_ai_daily_limit') + sum(results, 'provider_error')).toBe(120);
+
+        // Exhausted: a fresh task, retrying, sends nothing at all.
+        const after = await task({ calls: 20, respond: respondWith, appRetries: 2 }, demoTaskEnv());
+        expect(after.sends).toBe(0);
+        expect(after.tally).toEqual({ demo_ai_daily_limit: 20 });
+        expect(await used()).toBe(50);
+      },
+      120_000,
+    );
+
+    it('competing tasks while the limiter is down: zero sends', async () => {
+      const env = { ...demoTaskEnv(), DATABASE_URL: 'postgresql://nobody@127.0.0.1:1/none' };
+      const results = await Promise.all([1, 2, 3].map(() => task({ calls: 20, respond: '500', appRetries: 2 }, env)));
+      expect(sends(results)).toBe(0);
+      expect(sum(results, 'demo_ai_budget_unavailable')).toBe(60);
+      expect(await usage()).toEqual([]);
+    }, 120_000);
+
+    it('in-process: 200 simultaneous admits over separate pools give exactly 50, each number once', async () => {
       const pools = [0, 1, 2, 3].map(() => new Pool({ connectionString: dbUrl(), max: 5 }));
       const results = await Promise.all(
         Array.from({ length: 200 }, (_unused, i) =>
           budget.admitDemoAiCall({ query: (text, values) => pools[i % 4].query(text, values) }).then((r) => r.used, () => 0)),
       );
       await Promise.all(pools.map((p) => p.end()));
-      const admitted = results.filter((used) => used > 0);
+      const admitted = results.filter((n) => n > 0);
       expect(admitted).toHaveLength(50);
-      expect([...admitted].sort((a, b) => a - b)).toEqual(Array.from({ length: 50 }, (_unused, i) => i + 1)); // each number given once
+      expect([...admitted].sort((a, b) => a - b)).toEqual(Array.from({ length: 50 }, (_unused, i) => i + 1));
     });
 
-    it('a task restart does not give anything back: 30 used, new process, 30 asked, 20 admitted', async () => {
-      const first = await task({ calls: 30, guard: true }, DEMO_TASK_ENV);
+    it('a task restart gives nothing back: 30 sent, new process asks for 30, 20 sent; a third sends none', async () => {
+      const first = await task({ calls: 30 }, demoTaskEnv());
       expect(first.tally.ok).toBe(30);
-      const second = await task({ calls: 30, guard: true }, DEMO_TASK_ENV);
-      expect(second.tally.ok).toBe(20);
-      expect(second.tally.demo_ai_daily_limit).toBe(10);
-      expect(second.fetches).toBe(20);
-      const third = await task({ calls: 5, guard: true }, DEMO_TASK_ENV);
+      const second = await task({ calls: 30 }, demoTaskEnv());
+      expect(second.tally).toEqual({ ok: 20, demo_ai_daily_limit: 10 });
+      expect(second.sends).toBe(20);
+      const third = await task({ calls: 5 }, demoTaskEnv());
       expect(third.tally).toEqual({ demo_ai_daily_limit: 5 });
-      expect(third.fetches).toBe(0);
+      expect(third.sends).toBe(0);
     }, 120_000);
   });
 
-  describe('the demo switch off', () => {
-    it('a task without the switch: the guard refuses to install, and calls go straight to the provider with no database', async () => {
-      const result = await task({ calls: 60, guard: true }, { AI_PROVIDER: 'bedrock', NODE_ENV: 'production' });
-      expect(result.installError).toBe('The demo AI budget guard is for the demo environment only');
-      expect(result.installed).toBe(false);
+  describe('the demo switch off: the client and its retries are as they were', () => {
+    const offEnv = () => ({ AI_PROVIDER: 'bedrock', NODE_ENV: 'production', DATABASE_URL: 'postgresql://nobody@127.0.0.1:1/none' });
+
+    it('60 calls all reach the provider, with no database and no row', async () => {
+      const result = await task({ calls: 60 }, offEnv());
       expect(result.tally).toEqual({ ok: 60 });
-      expect(result.fetches).toBe(60);
+      expect(result.sends).toBe(60);
+      expect(result.maxRetries).toBe(2); // the library default, untouched
       expect(await usage()).toEqual([]);
     }, 120_000);
 
-    it('a task that never asks for the guard has an untouched client', async () => {
-      const result = await task({ calls: 60, guard: false }, { AI_PROVIDER: 'bedrock', NODE_ENV: 'production' });
-      expect(result.installed).toBe(false);
-      expect(result.tally).toEqual({ ok: 60 });
+    it('a retryable 500 is still sent three times per call by the library (first try and two re-sends)', async () => {
+      const result = await task({ calls: 4, respond: '500' }, offEnv());
+      expect(result.tally).toEqual({ provider_error: 4 });
+      expect(result.sends).toBe(12);
       expect(await usage()).toEqual([]);
     }, 120_000);
+
+    it('in-process, both providers: the library default of two re-sends, the plain transport, no budget consulted', async () => {
+      delete process.env.DEMO_ENVIRONMENT;
+      database.pool = { query: async () => { throw new Error('must not be asked'); } };
+      try {
+        respond = errorBody(500);
+        const bedrock = createAiClient();
+        expect((bedrock as unknown as { maxRetries: number }).maxRetries).toBe(2);
+        expect(await outcome(call(bedrock))).toMatch(/^other:/);
+        expect(fetches).toBe(3);
+
+        process.env.AI_PROVIDER = 'anthropic';
+        const direct = createAiClient({ apiKey: 'fake-key-for-tests-only' });
+        expect(direct.constructor.name).toBe('Anthropic');
+        expect((direct as unknown as { maxRetries: number }).maxRetries).toBe(2);
+        respond = okBody;
+        expect(await outcome(call(direct))).toBe('ok');
+        expect(fetches).toBe(4);
+      } finally {
+        process.env.DEMO_ENVIRONMENT = 'true';
+        process.env.AI_PROVIDER = 'bedrock';
+      }
+      expect(await usage()).toEqual([]);
+    }, 60_000);
   });
 
   describe('the table', () => {

@@ -305,7 +305,6 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     expect(firstHealth!.status).toBe(200);
     expect(firstHealth!.body.environment).toBe('demo');
     expect(first.output()).toMatch(/Demo environment configuration checks passed/);
-    expect(first.output()).toMatch(/Demo AI daily budget guard installed/);
     expect(first.output()).toMatch(/Demo environment database check passed/);
     expect(first.output()).toMatch(/no sample practice created/);
     // This task is opted out of scheduled work (DISABLE_SCHEDULER=1): the
