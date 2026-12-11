@@ -25,6 +25,16 @@ Do **not** run `scripts/run-reconcile-demo-practice.sh` to "fix" a count
 mismatch: it wipes the demo practice, and the reseed restores the fixtures
 anyway.
 
+## Target host
+
+The script checks `app.therapybillai.com` unless the canary has an
+environment variable `CANARY_TARGET_HOST`. The only other value it accepts is
+`demo.therapybillai.com`; anything else makes the run fail at load. Moving
+the canary to the demo environment is therefore a configuration change on
+the canary (Edit canary → Environment variables), made once the demo address
+is serving, and is undone by removing the variable. Deploying this script
+does not change what the canary checks.
+
 ## Deploying a script change
 
 From a machine or AWS CloudShell session with the account's credentials:

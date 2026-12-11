@@ -15,6 +15,9 @@ on:
 
 env:
   PROD_URL: https://app.therapybillai.com
+  # Used only by the demo job below, which is off until the repository
+  # variable DEMO_HEALTH_CHECK_ENABLED is "true".
+  DEMO_URL: https://demo.therapybillai.com
 
 permissions:
   issues: write
@@ -179,3 +182,23 @@ jobs:
                 labels: ['production-alert', 'bug']
               });
             }
+
+  # Staged for the demo environment. Does not run until the repository
+  # variable DEMO_HEALTH_CHECK_ENABLED is "true"; until then the job above is
+  # the only check and is unchanged. Read-only requests; no sign-in unless
+  # DEMO_SIGNED_IN_SMOKE_ENABLED is also "true"; no AI request. A failure
+  # shows as a failed run with a generic annotation. It opens no issue and
+  # prints no address, response or record.
+  demo-health-check:
+    if: vars.DEMO_HEALTH_CHECK_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Demo environment check
+        env:
+          SMOKE_MODE: monitor
+          SMOKE_SIGNED_IN: ${{ vars.DEMO_SIGNED_IN_SMOKE_ENABLED == 'true' }}
+        run: bash scripts/deploy/demo-smoke.sh

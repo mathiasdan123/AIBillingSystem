@@ -1,0 +1,48 @@
+version: 0.2
+
+# Candidate build for the deploy workflow's demo stage. Used only by the
+# candidate build project. It pushes ONE image, to the candidate repository,
+# under the tag the workflow passes in IMAGE_TAG. It never writes to the
+# repository production pulls from; buildspec.yml (production's build) is
+# separate and unchanged.
+#
+# It reads no secret and uploads nothing anywhere except the candidate image
+# (and its layer cache) to the candidate repository.
+
+env:
+  variables:
+    ECR_REPO: "773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app-candidate"
+    DOCKER_BUILDKIT: "1"
+
+phases:
+  pre_build:
+    commands:
+      - 'case "${IMAGE_TAG:-}" in c-*) ;; *) echo "IMAGE_TAG must be a candidate tag"; exit 1 ;; esac'
+      - echo Logging in to Amazon ECR...
+      - aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 773320320189.dkr.ecr.us-east-1.amazonaws.com
+      - export SENTRY_RELEASE="therapybill-$(date +%Y%m%d-%H%M%S)"
+      - echo "Release ID:" $SENTRY_RELEASE
+      - export RELEASE_SHA=$(cat .release-sha 2>/dev/null || echo "unknown")
+      - echo "Release SHA:" $RELEASE_SHA
+      - echo Setting up Docker buildx...
+      - docker buildx create --use --name tbbuilder --driver docker-container || docker buildx use tbbuilder
+      - docker buildx inspect --bootstrap
+  build:
+    commands:
+      - echo Building candidate image...
+      - >-
+        docker buildx build
+        --pull
+        --build-arg SENTRY_RELEASE=$SENTRY_RELEASE
+        --build-arg RELEASE_SHA=$RELEASE_SHA
+        --target production
+        --cache-from type=registry,ref=$ECR_REPO:buildcache
+        --cache-to type=registry,ref=$ECR_REPO:buildcache,mode=max
+        --load
+        -t therapybill-app:candidate .
+      - docker tag therapybill-app:candidate $ECR_REPO:$IMAGE_TAG
+  post_build:
+    commands:
+      - echo Pushing candidate image...
+      - docker push $ECR_REPO:$IMAGE_TAG
+      - echo Candidate build completed

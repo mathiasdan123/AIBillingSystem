@@ -1,0 +1,261 @@
+name: Deploy to Production
+
+# Runs the same chain as the manual playbook: archive → S3 → CodeBuild → ECS rollout → smoke test.
+# Triggers on push to main once CI has gone green, plus a manual button for re-deploys.
+#
+# Auth: GitHub OIDC → IAM role `therapybill-github-deploy` (trust scoped to refs/heads/main).
+# Production gate: `environment: production` — configure required reviewers in repo settings
+# if you want a human in the loop before the ECS step.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA to deploy (defaults to current main HEAD)"
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  id-token: write   # required for OIDC
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ACCOUNT_ID: "773320320189"
+  S3_BUCKET: therapybill-build-source-773320320189
+  S3_KEY: source.zip
+  CODEBUILD_PROJECT: therapybill-build
+  ECS_CLUSTER: therapybill-cluster
+  ECS_SERVICE: therapybill-service
+  ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-deploy
+
+jobs:
+  # CI must pass before we deploy. We re-run the same checks the ci.yml workflow runs
+  # so this workflow is self-sufficient and the production gate sees a single status.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Resolve target SHA
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-deploy-${{ github.run_id }}
+
+      - name: Build source.zip with embedded SHA
+        run: |
+          # Embed the deployed commit SHA so /api/health can report it.
+          echo "${{ steps.sha.outputs.sha }}" > .release-sha
+          # git archive skips untracked + .git; we just need the SHA file added on top.
+          git archive --format=zip -o /tmp/source.zip HEAD
+          zip -j /tmp/source.zip .release-sha
+          ls -lh /tmp/source.zip
+
+      - name: Upload to S3
+        run: aws s3 cp /tmp/source.zip "s3://${{ env.S3_BUCKET }}/${{ env.S3_KEY }}"
+
+      - name: Trigger CodeBuild and wait
+        id: build
+        run: |
+          BUILD_ID=$(aws codebuild start-build \
+            --project-name "${{ env.CODEBUILD_PROJECT }}" \
+            --query 'build.id' --output text)
+          echo "Started CodeBuild: $BUILD_ID"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          # Poll every 30s; CodeBuild typically takes ~9 minutes.
+          while true; do
+            STATUS=$(aws codebuild batch-get-builds --ids "$BUILD_ID" \
+              --query 'builds[0].buildStatus' --output text)
+            echo "Build status: $STATUS"
+            case "$STATUS" in
+              SUCCEEDED) break ;;
+              FAILED|FAULT|STOPPED|TIMED_OUT) echo "Build did not succeed"; exit 1 ;;
+              IN_PROGRESS) sleep 30 ;;
+              *) echo "Unexpected status: $STATUS"; exit 1 ;;
+            esac
+          done
+
+      # Run pending schema migrations BEFORE rolling the app forward.
+      #
+      # Why this step exists: on 2026-05-27 PRs #149 and #150 added new
+      # nullable columns to `patients` and `appointments`. The app code
+      # deployed but the columns didn't, because nothing in this workflow
+      # was running migrations. The patients page returned 500 for the
+      # first few hours of the day because Drizzle's schema expected
+      # columns the DB didn't have. CLAUDE.md claimed there was a
+      # `therapybill-migrate` ECS task that ran migrations — there wasn't.
+      # This step is the real version of that claim.
+      #
+      # Mechanism: launch a one-off ECS task using the SAME task
+      # definition + image the app uses, but override its command to run
+      # `npm run db:push` (Drizzle Kit pushes pending schema changes).
+      #
+      # ⚠️  KNOWN GAP — destructive changes are NOT blocked before this
+      # runs. An earlier version of this comment claimed they were
+      # "blocked at PR-merge time by scripts/lint-migrations.sh". That is
+      # false, and the reasoning is worth spelling out so nobody restores
+      # it:
+      #
+      #   * `drizzle-kit push` diffs shared/schema.ts against the live DB
+      #     and applies the DDL directly. It never reads migrations/*.sql.
+      #   * Nothing in this repo runs `drizzle-kit generate` or `migrate`,
+      #     so migrations/*.sql has had no new entries since 2026-05-28
+      #     and its meta/ snapshots are frozen at 2026-03-10.
+      #   * lint-migrations.sh (ci.yml) scans migrations/*.sql — a
+      #     directory nothing writes to. It therefore passes vacuously and
+      #     never sees a schema change of any kind, destructive included.
+      #   * `--force` is documented by drizzle-kit as "Auto-approve all
+      #     data loss statements... may truncate your tables and data".
+      #
+      # Net effect: deleting a column from shared/schema.ts will DROP it
+      # from production RDS here, with CI green.
+      #
+      # Do NOT "fix" this by removing --force. Measured behaviour of
+      # drizzle-kit 0.31.9 with stdin closed (as in this task):
+      #   * column with no data  -> dropped silently anyway, exit 0.
+      #   * column with data     -> prompts, defaults to abort, and STILL
+      #     EXITS 0 — so this step reports success while applying nothing,
+      #     including any additive changes bundled in the same diff. The
+      #     app then rolls forward against an un-migrated schema, which is
+      #     the exact 2026-05-27 outage described above.
+      #
+      # The real fix is baseline reconciliation + generate/migrate, so the
+      # linter guards the SQL that actually runs. See
+      # docs/migration-safety-gap.md.
+      #
+      # We pull the network configuration from the existing app service
+      # so the migration task lands in the same VPC/subnets/SG and can
+      # reach RDS.
+      - name: Run pending DB migrations
+        run: |
+          set -euo pipefail
+
+          # Network config from the live service (avoids hardcoding subnets).
+          NET=$(aws ecs describe-services \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --services "${{ env.ECS_SERVICE }}" \
+            --query 'services[0].networkConfiguration' \
+            --output json)
+          TASK_DEF=$(aws ecs describe-services \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --services "${{ env.ECS_SERVICE }}" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+          CONTAINER=$(aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF" \
+            --query 'taskDefinition.containerDefinitions[0].name' \
+            --output text)
+          echo "Using task def $TASK_DEF, container $CONTAINER"
+
+          # Data-safety pre-check (therapybill-qa #3), REPORT ONLY: before
+          # db:push creates the unique index idx_soap_draft_therapist_patient
+          # on soap_note_drafts, look for duplicate (therapist_id, patient_id)
+          # rows, which would make CREATE UNIQUE INDEX fail mid-migration.
+          # No duplicates -> exit 0 and db:push runs as before. Duplicates ->
+          # the payload prints every group and row (ids, timestamps), exits 1,
+          # db:push never runs, and the deploy halts below with old tasks
+          # still serving. It never deletes or updates a row; what to do with
+          # duplicates, if any turn up, is a separate decision. The payload
+          # is handed over as an env var so none of its source needs shell
+          # quoting.
+          OVERRIDES=$(jq -Rs --arg name "$CONTAINER" \
+            '{containerOverrides:[{name:$name,
+              environment:[{name:"SOAP_DRAFT_DEDUPE_JS",value:.}],
+              command:["sh","-c","node -e \"$SOAP_DRAFT_DEDUPE_JS\" && npm run db:push -- --force"]}]}' \
+            scripts/dedupe-soap-drafts-payload.cjs)
+
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --launch-type FARGATE \
+            --task-definition "$TASK_DEF" \
+            --network-configuration "$NET" \
+            --overrides "$OVERRIDES" \
+            --started-by "github-deploy-migrate-${{ github.run_id }}" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+          echo "Migration task: $TASK_ARN"
+
+          # Wait for the task to stop (success OR failure both count as stopped).
+          aws ecs wait tasks-stopped \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --tasks "$TASK_ARN"
+
+          # Inspect exit code — non-zero means the migration failed; halt the
+          # deploy here so the new app code never rolls against an un-migrated DB.
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+          REASON=$(aws ecs describe-tasks \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].stoppedReason' \
+            --output text)
+          echo "Migration exit code: $EXIT_CODE  reason: $REASON"
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "❌ Migration failed — halting deploy. App tasks NOT rolled forward."
+            exit 1
+          fi
+          echo "✅ Migrations applied successfully."
+
+      - name: Force new ECS deployment
+        run: |
+          aws ecs update-service \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --service "${{ env.ECS_SERVICE }}" \
+            --force-new-deployment \
+            --query 'service.serviceName' --output text
+
+      - name: Wait for ECS service to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --services "${{ env.ECS_SERVICE }}"
+
+      - name: Smoke test + verify deployed SHA
+        run: |
+          bash scripts/post-deploy-smoke-test.sh
+          DEPLOYED=$(curl -s https://app.therapybillai.com/api/health | jq -r .release)
+          EXPECTED="${{ steps.sha.outputs.sha }}"
+          echo "Deployed SHA: $DEPLOYED"
+          echo "Expected SHA: $EXPECTED"
+          if [ "$DEPLOYED" != "$EXPECTED" ]; then
+            echo "❌ /api/health is not reporting the SHA we just deployed."
+            exit 1
+          fi
+          echo "✅ Production is running $EXPECTED."

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake git for the deploy pipeline tests.
+case "$1 $2" in
+  "rev-parse HEAD") echo "${FAKE_GIT_SHA:?}" ;;
+  "archive "*) while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then : > "$2"; fi; shift; done ;;
+  *) echo "fake git: unsupported $*" >&2; exit 99 ;;
+esac
