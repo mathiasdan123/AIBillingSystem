@@ -38,6 +38,8 @@ else if (key === 'ecr get-login-password') need('ecr:GetAuthorizationToken', '*'
 else if (key === 'ecr describe-images') need('ecr:DescribeImages', lib.arn.repository(one('repository-name')));
 else if (key === 'ecr batch-get-image') need('ecr:BatchGetImage', lib.arn.repository(one('repository-name')));
 else if (key === 'ecr put-image') need('ecr:PutImage', lib.arn.repository(one('repository-name')));
+else if (key === 'ecr batch-delete-image') need('ecr:BatchDeleteImage', lib.arn.repository(one('repository-name')));
+else if (key === 'secretsmanager get-secret-value') need('secretsmanager:GetSecretValue', lib.arn.secret(one('secret-id')));
 else if (key === 'ecs describe-services') for (const s of flags.services || []) need('ecs:DescribeServices', lib.arn.service(cluster, s));
 else if (key === 'ecs describe-task-definition') need('ecs:DescribeTaskDefinition', '*');
 else if (key === 'ecs register-task-definition') {
@@ -51,8 +53,8 @@ else if (key === 'ecs register-task-definition') {
   for (const role of def ? [def.executionRoleArn, def.taskRoleArn] : []) if (role) need('iam:PassRole', role);
 } else if (key === 'ecs update-service') need('ecs:UpdateService', lib.arn.service(cluster, one('service')));
 else if (key === 'ecs list-tasks') need('ecs:ListTasks', '*');
-else if (key === 'ecs describe-tasks') need('ecs:DescribeTasks', '*');
-else if (key === 'ecs wait') need(positional[0] === 'services-stable' ? 'ecs:DescribeServices' : 'ecs:DescribeTasks', positional[0] === 'services-stable' ? lib.arn.service(cluster, (flags.services || [])[0]) : '*');
+else if (key === 'ecs describe-tasks') for (const t of flags.tasks || []) need('ecs:DescribeTasks', t);
+else if (key === 'ecs wait') need(positional[0] === 'services-stable' ? 'ecs:DescribeServices' : 'ecs:DescribeTasks', positional[0] === 'services-stable' ? lib.arn.service(cluster, (flags.services || [])[0]) : (flags.tasks || [])[0]);
 else fail(`fake aws: unsupported call ${key}`, 99);
 
 const denied = needs.find((n) => !lib.allowed(process.env.FAKE_ROLE, n));
@@ -69,15 +71,29 @@ if (key === 's3 cp') {
   state.builds = (state.builds || 0) + 1;
   const project = one('project-name');
   const spec = state.codebuild[project] || fail(`project ${project} not found`);
-  if (spec.status === 'SUCCEEDED') {
+  const id = `${project}:${state.builds}`;
+  // The build itself runs under the PROJECT's service role, not the caller's:
+  // it reads its source, signs in to the registry and pushes one image.
+  const source = one('source-location-override') || spec.source || '';
+  const buildNeeds = [
+    { action: 's3:GetObject', resource: `arn:aws:s3:::${source}` },
+    { action: 'ecr:GetAuthorizationToken', resource: '*' },
+    { action: 'ecr:PutImage', resource: lib.arn.repository(spec.repository) },
+    ...(spec.alsoReadsSecret ? [{ action: 'secretsmanager:GetSecretValue', resource: lib.arn.secret(spec.alsoReadsSecret) }] : []),
+  ];
+  const buildDenied = buildNeeds.find((n) => !lib.allowed(spec.serviceRole, n));
+  if (spec.serviceRole) lib.log({ tool: 'build', project, serviceRole: spec.serviceRole, needs: buildNeeds.map((n) => `${n.action} ${n.resource}`), denied: buildDenied ? buildDenied.action : undefined }, state);
+  state.buildResults = state.buildResults || {};
+  state.buildResults[id] = buildDenied ? 'FAILED' : spec.status;
+  if (state.buildResults[id] === 'SUCCEEDED') {
     const override = /name=IMAGE_TAG,value=([^,]+)/.exec(one('environment-variables-override') || '');
     const tag = override ? override[1] : spec.defaultTag;
     lib.putTag(state, spec.repository, tag, spec.digest);
   }
   lib.writeState(state);
-  result = { build: { id: `${project}:${state.builds}` } };
+  result = { build: { id } };
 } else if (key === 'codebuild batch-get-builds') {
-  result = { builds: [{ buildStatus: state.codebuild[String(one('ids')).split(':')[0]].status }] };
+  result = { builds: [{ buildStatus: (state.buildResults || {})[one('ids')] || state.codebuild[String(one('ids')).split(':')[0]].status }] };
 } else if (key === 'ecr get-login-password') {
   result = 'fake-registry-password';
 } else if (key === 'ecr describe-images') {
@@ -97,6 +113,22 @@ if (key === 's3 cp') {
   lib.putTag(state, one('repository-name'), one('image-tag'), digest);
   lib.writeState(state);
   result = { image: { imageId: { imageDigest: digest } } };
+} else if (key === 'ecr batch-delete-image') {
+  const r = repo(one('repository-name'));
+  delete r.tags[idOf('image-ids').imageTag];
+  lib.writeState(state);
+  result = { imageIds: [] };
+} else if (key === 'secretsmanager get-secret-value') {
+  result = { SecretString: 'FAKE-SECRET-VALUE' };
+} else if (key === 'ecs describe-services' && ((state.raw || {}).describeServices || {})[(flags.services || []).join(',')] !== undefined) {
+  // a canned (possibly malformed) answer, for the configuration-check tests
+  const canned = state.raw.describeServices[(flags.services || []).join(',')];
+  if (canned === 'ERROR') fail('An error occurred (ServerException)');
+  result = canned;
+} else if (key === 'ecs describe-task-definition' && ((state.raw || {}).describeTaskDefinition || {})[one('task-definition')] !== undefined) {
+  const canned = state.raw.describeTaskDefinition[one('task-definition')];
+  if (canned === 'ERROR') fail('An error occurred (ServerException)');
+  result = canned;
 } else if (key === 'ecs describe-services') {
   result = {
     services: (flags.services || []).filter((n) => state.services[n]).map((n) => ({
@@ -127,18 +159,20 @@ if (key === 's3 cp') {
   state.migrations = state.migrations || {};
   state.migrations[one('task-definition')] = spec.imageDigest || digest;
   lib.writeState(state);
-  result = { tasks: spec.startFails ? [] : [{ taskArn: `arn:fake:task/migrate/${one('task-definition')}` }] };
+  result = { tasks: spec.startFails ? [] : [{ taskArn: lib.arn.task(cluster, `migrate.${family}.${one('task-definition').split(':').pop()}`) }] };
 } else if (key === 'ecs wait') {
   result = '';
 } else if (key === 'ecs describe-tasks') {
   result = {
     tasks: (flags.tasks || []).map((arn) => {
-      const migrate = /^arn:fake:task\/migrate\/(.+)$/.exec(arn);
+      const id = arn.split('/').pop();
+      const migrate = /^migrate\.([^.]+)\.(\d+)$/.exec(id);
       if (migrate) {
-        const spec = (state.runTask || {})[familyOf(migrate[1])] || {};
-        return { taskArn: arn, stoppedReason: 'Essential container in task exited', containers: [{ exitCode: spec.exitCode === undefined ? 0 : spec.exitCode, imageDigest: state.migrations[migrate[1]] }] };
+        const spec = (state.runTask || {})[migrate[1]] || {};
+        const td = `${lib.arn.taskDefinitionPrefix}${migrate[1]}:${migrate[2]}`;
+        return { taskArn: arn, stoppedReason: 'Essential container in task exited', containers: [{ exitCode: spec.exitCode === undefined ? 0 : spec.exitCode, imageDigest: state.migrations[td] }] };
       }
-      const [, svc, index] = /^arn:fake:task\/svc\/([^/]+)\/(\d+)$/.exec(arn);
+      const [, svc, index] = /^svc\.([^.]+)\.(\d+)$/.exec(id);
       return { taskArn: arn, containers: [{ imageDigest: state.services[svc].runningDigests[Number(index)] }] };
     }),
   };
@@ -158,6 +192,7 @@ if (key === 's3 cp') {
   // Things that happen "meanwhile", keyed by the service being rolled.
   const meanwhile = (state.meanwhile || {})[name] || {};
   if (meanwhile.productionTaskRestarts) lib.restartOneProductionTask(state);
+  if (meanwhile.tagMoves) lib.putTag(state, meanwhile.tagMoves.repository, meanwhile.tagMoves.tag, meanwhile.tagMoves.digest);
   if (meanwhile.anotherRunRollsDemo) {
     const demo = state.services[meanwhile.anotherRunRollsDemo.service];
     demo.taskDefinition = meanwhile.anotherRunRollsDemo.taskDefinition;
@@ -167,7 +202,7 @@ if (key === 's3 cp') {
   result = { service: { serviceName: name } };
 } else if (key === 'ecs list-tasks') {
   const name = one('service-name');
-  result = { taskArns: (state.services[name].runningDigests || []).map((_d, i) => `arn:fake:task/svc/${name}/${i}`) };
+  result = { taskArns: (state.services[name].runningDigests || []).map((_d, i) => lib.arn.task(cluster, `svc.${name}.${i}`)) };
 }
 
 // --query: the plain paths the workflow uses (a.b[0].c).

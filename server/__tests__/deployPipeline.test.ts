@@ -58,6 +58,8 @@ const BUILD_ROLE = E.BUILD_ROLE_ARN.split('/').pop()!;
 const DEMO_ROLE = E.DEMO_DEPLOY_ROLE_ARN.split('/').pop()!;
 const PROMOTE_ROLE = E.PROMOTE_ROLE_ARN.split('/').pop()!;
 const PROD_ROLE = E.ROLE_ARN.split('/').pop()!;
+const VERIFY_ROLE = E.VERIFY_ROLE_ARN.split('/').pop()!;
+const CODEBUILD_ROLE = 'therapybill-codebuild-candidate-role';
 const role = (name: string) => `arn:aws:iam::${ACCOUNT}:role/${name}`;
 const demoSecret = (name: string) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${E.DEMO_SECRET_PREFIX}${name}-AbCdEf`;
 const prodSecret = (name: string) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:therapybill/${name}-AbCdEf`;
@@ -70,7 +72,8 @@ function world() {
   return {
     codebuild: {
       'therapybill-build': { status: 'SUCCEEDED', digest: BUILT, repository: PRODREPO, defaultTag: 'latest' },
-      [E.CANDIDATE_CODEBUILD_PROJECT]: { status: 'SUCCEEDED', digest: BUILT, repository: CAND },
+      // the candidate project runs under its own service role, enforced by the fake
+      [E.CANDIDATE_CODEBUILD_PROJECT]: { status: 'SUCCEEDED', digest: BUILT, repository: CAND, serviceRole: CODEBUILD_ROLE } as Record<string, any>,
     } as Record<string, any>,
     ecr: {
       [PRODREPO]: { tags: { latest: OLD } as Record<string, string>, digests: [OLD] },
@@ -118,6 +121,7 @@ function world() {
     register: {} as Record<string, any>,
     copy: {} as Record<string, any>,
     meanwhile: {} as Record<string, any>,
+    raw: {} as Record<string, any>,
     http: {
       [`GET ${PROD}/api/health`]: { status: 200, body: { status: 'healthy', release: SHA, environment: 'production', demo: false } },
       [`GET ${PROD}/`]: { status: 200, body: INDEX },
@@ -141,7 +145,7 @@ const run = (o: Partial<RunOptions> & { state?: World } = {}) =>
   runWorkflow({ workflow: WORKFLOW, stub: { verify: 'success' }, state: world(), sha: SHA, ...o });
 const ENABLED = { DEMO_DEPLOY_ENABLED: 'true' };
 
-const sig = (c: CallRecord) => (c.tool === 'aws' ? `aws ${c.service} ${c.op} ${JSON.stringify(c.flags)}` : `${c.tool} ${c.method} ${c.url}`);
+const sig = (c: CallRecord) => (c.tool === 'build' ? `build ${c.serviceRole}` : c.tool === 'aws' ? `aws ${c.service} ${c.op} ${JSON.stringify(c.flags)}` : `${c.tool} ${c.method} ${c.url}`);
 const touchesDemoOrCandidate = (c: CallRecord) => /demo|candidate/.test(JSON.stringify({ ...c, role: null }));
 const WRITES = ['cp', 'start-build', 'register-task-definition', 'run-task', 'update-service', 'put-image'];
 const writes = (calls: CallRecord[]) => calls.filter((c) => c.tool === 'skopeo' || (c.tool === 'aws' && WRITES.includes(c.op!)));
@@ -151,7 +155,7 @@ const label = (c: CallRecord) =>
 /** Nothing production runs, pulls or is configured with has changed. */
 function productionUntouched(r: RunResult) {
   expect(r.calls.filter((c) => c.job === 'deploy')).toEqual([]);
-  expect(r.calls.filter((c) => c.role === PROMOTE_ROLE || c.role === PROD_ROLE)).toEqual([]);
+  expect(r.calls.filter((c) => c.role === PROMOTE_ROLE || c.role === PROD_ROLE || c.role === VERIFY_ROLE)).toEqual([]);
   const s = r.finalState;
   expect(s.ecr[PRODREPO]).toEqual({ tags: { latest: OLD }, digests: [OLD] });
   expect(s.services[PROD_SVC].taskDefinition).toBe(PROD_TD);
@@ -222,6 +226,13 @@ describe('demo stage off or unset: production-only, unchanged', () => {
     for (const p of registryPaths) expect(p.endsWith('/therapybill-app-candidate')).toBe(true);
     expect(candidate).not.toContain(':latest');
     expect(candidate).not.toContain(':migrate');
+    // it reads no secret and uploads nothing but the candidate image
+    for (const word of ['secretsmanager', 'get-secret-value', 'SENTRY_AUTH_TOKEN', 'sentry-cli', 'sourcemap', 'npm install', 'ssm ', 'curl ', 'aws s3']) expect(candidate).not.toContain(word);
+    const awsCalls = candidate.split('\n').filter((l) => /\baws\s/.test(l) && !l.trim().startsWith('#'));
+    expect(awsCalls.length).toBe(1);
+    expect(awsCalls[0]).toContain('aws ecr get-login-password');
+    // production's own build spec is byte-identical to main's
+    expect(fs.readFileSync(path.join(REPO_ROOT, 'buildspec.yml'), 'utf8')).toBe(fs.readFileSync(path.join(FIXTURES, 'buildspec.before.yml'), 'utf8'));
   });
 
   it('triggers, concurrency and permissions are unchanged; the only new input is skip_demo, off by default', () => {
@@ -252,7 +263,7 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
     });
     expect(r.jobs.build.roles).toEqual([BUILD_ROLE]);
     expect(r.jobs['deploy-demo'].roles).toEqual([DEMO_ROLE]);
-    expect(r.jobs.deploy.roles).toEqual([PROMOTE_ROLE, PROD_ROLE, PROMOTE_ROLE]);
+    expect(r.jobs.deploy.roles).toEqual([PROMOTE_ROLE, PROD_ROLE, VERIFY_ROLE]);
     expect(r.jobs.deploy.environment).toBe('production');
     expect(r.jobs.build.environment).toBeUndefined();
     expect(r.jobs['deploy-demo'].environment).toBeUndefined();
@@ -403,8 +414,6 @@ describe('a failed or cancelled demo stage promotes nothing', () => {
     ['demo is missing its reference catalogs', (w) => { w.http[`GET ${DEMO}/api/health/data`].body.checks.cptCatalog.ok = false; }, /reference catalogs missing/],
     ['production reports itself as the demo environment', (w) => { w.http[`GET ${PROD}/api/health`].body.demo = true; }, /production does not report that it is not the demo environment/],
     ['production configuration enables the sample sign-in', (w) => { prodEnv(w)[1].value = 'true'; }, /Production configuration enables a demo-only switch/],
-    ['production configuration enables it with odd spacing or case', (w) => { prodEnv(w)[1].value = ' TRUE '; }, /Production configuration enables a demo-only switch/],
-    ['production configuration has the demo switch on', (w) => { prodEnv(w).push({ name: 'DEMO_ENVIRONMENT', value: 'true' }); }, /Production configuration enables a demo-only switch/],
     ['(signed-in checks on) the sample sign-in fails', (w) => { w.http[`POST ${DEMO}/api/demo-login`] = { status: 500, body: {} }; }, /✗ sample account sign-in/, { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }],
     ['(signed-in checks on) too little sample data', (w) => { w.http[`GET ${DEMO}/api/patients`].body = patients(5); }, /✗ sample data missing/, { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }],
   ];
@@ -419,7 +428,8 @@ describe('a failed or cancelled demo stage promotes nothing', () => {
       // production config changes in the fixture aside, nothing production pulls, runs or is configured with moved
       if (!name.startsWith('production configuration')) productionUntouched(r);
       else {
-        expect(r.calls.filter((c) => c.job === 'deploy' || (c.job === 'deploy-demo' && writes([c]).length > 0))).toEqual([]);
+        // refused before the demo job registers, starts or rolls anything, and before any request
+        expect(r.calls.filter((c) => c.job === 'deploy' || c.tool === 'curl' || (c.job === 'deploy-demo' && writes([c]).length > 0))).toEqual([]);
         expect(r.finalState.ecr[PRODREPO].tags).toEqual({ latest: OLD });
       }
     });
@@ -486,7 +496,7 @@ describe('the demo schema push is refused before anything is registered or start
     ['the demo service assigns public addresses', (w) => { w.services[DEMO_SVC].networkConfiguration.awsvpcConfiguration.assignPublicIp = 'ENABLED'; }, /public addresses/],
     ['the demo service does not exist', (w) => { delete w.services[DEMO_SVC]; }, /demo service was not found/],
     ['the demo service is not active', (w) => { w.services[DEMO_SVC].status = 'INACTIVE'; }, /demo service was not found/],
-    ['the built digest is not in the candidate repository', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].repository = PRODREPO; w.ecr[PRODREPO].tags[`c-${SHA}-4242-1`] = BUILT; }, /Could not read the digest|not in the candidate repository/],
+    ['the built digest is not in the candidate repository', (w) => { /* a misdirected build, with the project-role boundary taken away so the script's own check is what is tested */ delete w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].serviceRole; w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].repository = PRODREPO; w.ecr[PRODREPO].tags[`c-${SHA}-4242-1`] = BUILT; }, /Could not read the digest|not in the candidate repository/],
   ];
   for (const [name, breakIt, message] of cases) {
     it(name, () => {
@@ -596,6 +606,32 @@ describe('promotion: stale runs and mismatches leave what production pulls uncha
     expect(r.output).toMatch(/therapybill-service is not running only the image this run verified/);
   });
 
+  it('the final check runs under the read-only role, covers the tag and the running tasks, and is the last thing with credentials', () => {
+    const r = run({ vars: ENABLED });
+    const final = r.calls.filter((c) => c.role === VERIFY_ROLE && c.tool === 'aws');
+    expect(final.map((c) => `${c.service} ${c.op}`)).toEqual(['ecr describe-images', 'ecs list-tasks', 'ecs describe-tasks']);
+    expect(final[0].flags).toMatchObject({ 'repository-name': [PRODREPO], 'image-ids': ['imageTag=latest'] });
+    expect(final[1].flags).toMatchObject({ 'service-name': [PROD_SVC] });
+    expect(final.filter((c) => c.denied)).toEqual([]);
+    const lastAws = r.calls.filter((c) => c.tool === 'aws').pop()!;
+    expect(lastAws.role).toBe(VERIFY_ROLE);
+    // the promotion role is used for promotion only: nothing after the repoint
+    const repoint = r.calls.findIndex((c) => c.op === 'put-image');
+    expect(r.calls.slice(repoint + 1).filter((c) => c.role === PROMOTE_ROLE).map((c) => c.op)).toEqual(['describe-images']);
+    const step = r.steps.find((x) => x.name === 'Confirm production pulls and runs the image the demo stage tested')!;
+    expect(step.role).toBe(VERIFY_ROLE);
+    expect(step.output).toContain(`Tag points at the verified image (${BUILT})`);
+    expect(step.output).toContain(`${PROD_SVC} runs the verified image (${BUILT})`);
+  });
+
+  it('the final check fails if the tag was moved again after promotion', () => {
+    const state = world();
+    state.meanwhile[PROD_SVC] = { tagMoves: { repository: PRODREPO, tag: 'latest', digest: OTHER } };
+    const r = run({ vars: ENABLED, state });
+    expect(r.jobs.deploy.result).toBe('failure');
+    expect(r.output).toMatch(/The tag does not point at the image this run verified/);
+  });
+
   it('production refuses a commit other than the one the demo stage built, before assuming any role', () => {
     const r = run({ vars: ENABLED, shaByJob: { deploy: 'f'.repeat(40) } });
     expect(r.jobs['deploy-demo'].result).toBe('success');
@@ -695,9 +731,10 @@ describe('the build and demo roles cannot write to production', () => {
     expect(assumed('plan')).toEqual([]);
     expect(assumed('build')).toEqual(['${{ env.BUILD_ROLE_ARN }}']);
     expect(assumed('deploy-demo')).toEqual(['${{ env.DEMO_DEPLOY_ROLE_ARN }}']);
-    expect(assumed('deploy')).toEqual(['${{ env.PROMOTE_ROLE_ARN }}', '${{ env.ROLE_ARN }}', '${{ env.PROMOTE_ROLE_ARN }}']);
+    expect(assumed('deploy')).toEqual(['${{ env.PROMOTE_ROLE_ARN }}', '${{ env.ROLE_ARN }}', '${{ env.VERIFY_ROLE_ARN }}']);
+    expect(POLICIES[VERIFY_ROLE].trustSubjects).toEqual(['repo:mathiasdan123/AIBillingSystem:environment:production']);
     expect(doc.jobs.deploy.environment).toBe('production');
-    expect(new Set([E.BUILD_ROLE_ARN, E.DEMO_DEPLOY_ROLE_ARN, E.PROMOTE_ROLE_ARN, E.ROLE_ARN]).size).toBe(4);
+    expect(new Set([E.BUILD_ROLE_ARN, E.DEMO_DEPLOY_ROLE_ARN, E.PROMOTE_ROLE_ARN, E.VERIFY_ROLE_ARN, E.ROLE_ARN]).size).toBe(5);
   });
 
   it('in a full enabled run the build and demo roles make no write outside the candidate and demo resources', () => {
@@ -705,6 +742,280 @@ describe('the build and demo roles cannot write to production', () => {
     const pre = writes(r.calls).filter((c) => c.role === BUILD_ROLE || c.role === DEMO_ROLE);
     expect(pre.length).toBe(5);
     for (const c of pre) expect(JSON.stringify([c.flags, c.positional])).toMatch(/candidate|demo/);
+  });
+});
+
+describe('production demo-off check: read-only and fail-closed', () => {
+  const check = (state: World, env: Record<string, string> = {}) => {
+    const file = stateFile(state);
+    const log = `${file}.log`;
+    fs.writeFileSync(log, '');
+    const p = spawnSync('bash', [path.join(SCRIPTS, 'verify-prod-demo-off.sh')], {
+      env: { ...process.env, ECS_CLUSTER: E.ECS_CLUSTER, PROD_ECS_SERVICE: PROD_SVC, PROD_CONTAINER_NAME: E.PROD_CONTAINER_NAME, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: log, FAKE_ROLE: DEMO_ROLE, FAKE_JOB: 'deploy-demo', ...env },
+      encoding: 'utf8',
+    });
+    const calls: CallRecord[] = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    return { status: p.status, out: `${p.stdout}${p.stderr}`, calls, unchanged: JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))) === JSON.stringify(state) };
+  };
+  const c = (w: World) => w.taskDefs[PROD_TD].containerDefinitions[0];
+  const setEnv = (w: World, entries: Array<Record<string, unknown>>) => { c(w).environment = [{ name: 'NODE_ENV', value: 'production' }, ...entries]; };
+
+  const passing: Array<[string, (w: World) => void]> = [
+    ['both switches unset', (w) => setEnv(w, [])],
+    ['sample sign-in explicitly false, demo switch unset (production today)', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'false' }])],
+    ['both explicitly false', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'false' }, { name: 'DEMO_ENVIRONMENT', value: 'false' }])],
+    ['off spelled FALSE with padding, and an empty value', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: ' FALSE ' }, { name: 'DEMO_ENVIRONMENT', value: '' }])],
+    ['no environment list at all', (w) => { delete c(w).environment; }],
+    ['empty environmentFiles and unrelated secrets', (w) => { c(w).environmentFiles = []; }],
+    ['a sidecar container that declares neither switch', (w) => { w.taskDefs[PROD_TD].containerDefinitions.push({ name: 'sidecar', image: 'x', environment: [{ name: 'OTHER', value: 'true' }] }); }],
+  ];
+  for (const [name, arrange] of passing) {
+    it(`passes: ${name}`, () => {
+      const state = world();
+      arrange(state);
+      const r = check(state);
+      expect(r.out).toContain('sample sign-in off, demo switch off');
+      expect(r.status).toBe(0);
+    });
+  }
+
+  const refusing: Array<[string, (w: World) => void, RegExp]> = [
+    ['sample sign-in on', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'true' }]), /enables a demo-only switch/],
+    ['sample sign-in on, odd case and padding', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: ' TRUE ' }]), /enables a demo-only switch/],
+    ['demo switch on', (w) => setEnv(w, [{ name: 'DEMO_ENVIRONMENT', value: 'true' }]), /enables a demo-only switch/],
+    ['a value that is neither on nor a known off: 1', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: '1' }]), /cannot be read as off/],
+    ['a value that is neither on nor a known off: yes', (w) => setEnv(w, [{ name: 'DEMO_ENVIRONMENT', value: 'yes' }]), /cannot be read as off/],
+    ['a non-string value', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: true }]), /cannot be read as off/],
+    ['declared twice (false then true)', (w) => setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'false' }, { name: 'DEMO_LOGIN_ENABLED', value: 'true' }]), /declared more than once/],
+    ['declared twice, both false', (w) => setEnv(w, [{ name: 'DEMO_ENVIRONMENT', value: 'false' }, { name: 'DEMO_ENVIRONMENT', value: 'false' }]), /declared more than once/],
+    ['declared under a different spelling', (w) => setEnv(w, [{ name: 'Demo_Login_Enabled', value: 'true' }]), /different spelling/],
+    ['sample sign-in supplied from a secret', (w) => { c(w).secrets.push({ name: 'DEMO_LOGIN_ENABLED', valueFrom: prodSecret('demo-login') }); }, /supplied from a secret/],
+    ['demo switch supplied from a secret', (w) => { c(w).secrets.push({ name: 'DEMO_ENVIRONMENT', valueFrom: 'arn:aws:ssm:us-east-1:773320320189:parameter/x' }); }, /supplied from a secret/],
+    ['declared false in plain AND supplied from a secret', (w) => { setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'false' }]); c(w).secrets.push({ name: 'DEMO_LOGIN_ENABLED', valueFrom: prodSecret('x') }); }, /supplied from a secret/],
+    ['the container loads an environment file', (w) => { c(w).environmentFiles = [{ type: 's3', value: 'arn:aws:s3:::bucket/prod.env' }]; }, /environment files/],
+    ['environment file present even with both switches explicitly false', (w) => { setEnv(w, [{ name: 'DEMO_LOGIN_ENABLED', value: 'false' }, { name: 'DEMO_ENVIRONMENT', value: 'false' }]); c(w).environmentFiles = [{ type: 's3', value: 'arn:aws:s3:::bucket/prod.env' }]; }, /environment files/],
+    ['a switch declared in another container', (w) => { w.taskDefs[PROD_TD].containerDefinitions.push({ name: 'sidecar', image: 'x', environment: [{ name: 'DEMO_LOGIN_ENABLED', value: 'true' }] }); }, /another container/],
+    ['the intended container is missing', (w) => { c(w).name = 'renamed'; }, /intended application container is not in/],
+    ['two containers have the intended name', (w) => { w.taskDefs[PROD_TD].containerDefinitions.push({ ...c(w) }); }, /more than one container with the intended name/],
+    ['the environment list is malformed', (w) => { c(w).environment = { DEMO_LOGIN_ENABLED: 'false' }; }, /could not be evaluated/],
+    ['an environment entry has no name', (w) => setEnv(w, [{ value: 'true' }]), /entry in the production container is malformed/],
+    ['the task definition has no container list', (w) => { w.raw.describeTaskDefinition = { [PROD_TD]: { taskDefinition: { taskDefinitionArn: PROD_TD } } }; }, /lists no containers/],
+    ['the task definition cannot be read', (w) => { w.raw.describeTaskDefinition = { [PROD_TD]: 'ERROR' }; }, /task definition could not be read/],
+    ['the task definition answer is empty', (w) => { w.raw.describeTaskDefinition = { [PROD_TD]: {} }; }, /answer is malformed/],
+    ['the answer is for a different task definition', (w) => { w.raw.describeTaskDefinition = { [PROD_TD]: { taskDefinition: { ...w.taskDefs[PROD_TD], taskDefinitionArn: `${TD}therapybill-app:6` } } }; }, /not the one the production service is on/],
+    ['the service cannot be read', (w) => { w.raw.describeServices = { [PROD_SVC]: 'ERROR' }; }, /service configuration could not be read/],
+    ['the service is not found', (w) => { w.raw.describeServices = { [PROD_SVC]: { services: [] } }; }, /not found exactly once/],
+    ['the service answer lists it twice', (w) => { const one = { serviceName: PROD_SVC, status: 'ACTIVE', taskDefinition: PROD_TD }; w.raw.describeServices = { [PROD_SVC]: { services: [one, one] } }; }, /not found exactly once/],
+    ['the service is not active', (w) => { w.services[PROD_SVC].status = 'DRAINING'; }, /not active/],
+    ['the service names no task definition', (w) => { w.raw.describeServices = { [PROD_SVC]: { services: [{ serviceName: PROD_SVC, status: 'ACTIVE' }] } }; }, /names no task definition/],
+    ['the task definition reference is malformed', (w) => { w.raw.describeServices = { [PROD_SVC]: { services: [{ serviceName: PROD_SVC, status: 'ACTIVE', taskDefinition: 'therapybill-app' }] } }; }, /reference is malformed/],
+    ['the answer is not JSON-shaped as expected', (w) => { w.raw.describeServices = { [PROD_SVC]: { services: 'nope' } }; }, /could not be parsed|not found exactly once/],
+  ];
+  for (const [name, arrange, message] of refusing) {
+    it(`refuses: ${name}`, () => {
+      const state = world();
+      arrange(state);
+      const r = check(state);
+      expect(r.status).toBe(1);
+      expect(r.out).toMatch(message);
+      expect(r.out).toContain('::error title=Production configuration not proven::');
+    });
+  }
+
+  it('reads the task definition the service is actually on, not the newest one in the family', () => {
+    const state = world();
+    // a newer revision exists with the switch on, but the service is still on :7
+    state.taskDefs[`${TD}therapybill-app:8`] = { ...state.taskDefs[PROD_TD], containerDefinitions: [{ ...c(state), environment: [{ name: 'DEMO_LOGIN_ENABLED', value: 'true' }] }] };
+    expect(check(state).status).toBe(0);
+    state.services[PROD_SVC].taskDefinition = `${TD}therapybill-app:8`;
+    expect(check(state).status).toBe(1);
+  });
+
+  it('is two read-only configuration calls and nothing else: no request to production, no secret or file read, no change', () => {
+    const state = world();
+    c(state).secrets.push({ name: 'DEMO_LOGIN_ENABLED', valueFrom: prodSecret('demo-login') });
+    c(state).environmentFiles = [{ type: 's3', value: 'arn:aws:s3:::bucket/prod.env' }];
+    for (const w of [world(), state]) {
+      const r = check(w);
+      expect(r.calls.map((x) => `${x.tool} ${x.service} ${x.op}`)).toEqual(['aws ecs describe-services', 'aws ecs describe-task-definition']);
+      expect(r.unchanged).toBe(true);
+    }
+    const source = fs.readFileSync(path.join(SCRIPTS, 'verify-prod-demo-off.sh'), 'utf8');
+    const code = source.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
+    for (const word of ['curl', 'http', 'secretsmanager', 'ssm ', 's3 ', 'get-secret', 'get-object', 'valueFrom']) expect(code).not.toContain(word);
+    expect(code.match(/\baws\s+\w+\s+[\w-]+/g)).toEqual(['aws ecs describe-services', 'aws ecs describe-task-definition']);
+  });
+
+  it('never prints a configured value', () => {
+    const state = world();
+    setEnv(state, [{ name: 'DEMO_LOGIN_ENABLED', value: 'maybe-VALUE-MARKER' }, { name: 'SOMETHING_ELSE', value: 'OTHER-VALUE-MARKER' }]);
+    const r = check(state);
+    expect(r.status).toBe(1);
+    expect(r.out).not.toContain('VALUE-MARKER');
+  });
+
+  it('in the workflow it runs first in the demo job, with the intended container name, before anything is registered or started', () => {
+    const steps = doc.jobs['deploy-demo'].steps.filter((x: any) => x.run).map((x: any) => x.run);
+    expect(steps[1]).toBe('bash scripts/deploy/verify-prod-demo-off.sh');
+    expect(E.PROD_CONTAINER_NAME).toBe('therapybill-app');
+  });
+});
+
+describe('the final verification role can read and nothing else', () => {
+  const as = (roleName: string, args: string[]) => {
+    const file = stateFile(readyToPromote());
+    const p = spawnSync('aws', args, { env: { ...process.env, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: '/dev/null', FAKE_ROLE: roleName }, encoding: 'utf8' });
+    return { status: p.status, err: p.stderr, unchanged: JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))) === JSON.stringify(readyToPromote()) };
+  };
+  const cluster = E.ECS_CLUSTER;
+  const taskArn = `arn:aws:ecs:us-east-1:${ACCOUNT}:task/${cluster}/svc.${PROD_SVC}.0`;
+
+  it('the reads the check needs are allowed', () => {
+    expect(as(VERIFY_ROLE, ['ecr', 'describe-images', '--repository-name', PRODREPO, '--image-ids', 'imageTag=latest']).status).toBe(0);
+    expect(as(VERIFY_ROLE, ['ecs', 'list-tasks', '--cluster', cluster, '--service-name', PROD_SVC]).status).toBe(0);
+    expect(as(VERIFY_ROLE, ['ecs', 'describe-tasks', '--cluster', cluster, '--tasks', taskArn]).status).toBe(0);
+  });
+
+  const forbidden: Array<[string, string[]]> = [
+    ['overwrite the image production pulls', ['ecr', 'put-image', '--repository-name', PRODREPO, '--image-tag', 'latest', '--image-manifest', `manifest-of:${OTHER}`]],
+    ['write any other tag', ['ecr', 'put-image', '--repository-name', PRODREPO, '--image-tag', 'x', '--image-manifest', `manifest-of:${OTHER}`]],
+    ['delete an image', ['ecr', 'batch-delete-image', '--repository-name', PRODREPO, '--image-ids', 'imageTag=latest']],
+    ['write to the candidate repository', ['ecr', 'put-image', '--repository-name', CAND, '--image-tag', 'x', '--image-manifest', `manifest-of:${OTHER}`]],
+    ['read the candidate repository', ['ecr', 'describe-images', '--repository-name', CAND, '--image-ids', `imageDigest=${BUILT}`]],
+    ['pull image content', ['ecr', 'batch-get-image', '--repository-name', PRODREPO, '--image-ids', 'imageTag=latest']],
+    ['sign in to the registry', ['ecr', 'get-login-password']],
+    ['run a production task', ['ecs', 'run-task', '--cluster', cluster, '--task-definition', PROD_TD]],
+    ['run a demo task', ['ecs', 'run-task', '--cluster', cluster, '--task-definition', PINNED_TD]],
+    ['roll the production service', ['ecs', 'update-service', '--cluster', cluster, '--service', PROD_SVC, '--force-new-deployment']],
+    ['change the demo service', ['ecs', 'update-service', '--cluster', cluster, '--service', DEMO_SVC, '--task-definition', DEMO_TD]],
+    ['register a task definition', ['ecs', 'register-task-definition', '--cli-input-json', JSON.stringify({ family: 'x', containerDefinitions: [{ name: 'x', image: 'y' }] })]],
+    ['read a task definition (variables)', ['ecs', 'describe-task-definition', '--task-definition', PROD_TD]],
+    ['read a secret', ['secretsmanager', 'get-secret-value', '--secret-id', 'therapybill/stedi-api-key']],
+    ['start a build', ['codebuild', 'start-build', '--project-name', E.CODEBUILD_PROJECT]],
+    ['upload build source', ['s3', 'cp', '/dev/null', `s3://${E.S3_BUCKET}/${E.S3_KEY}`]],
+    ['read tasks in another cluster', ['ecs', 'list-tasks', '--cluster', 'another', '--service-name', PROD_SVC]],
+    ['describe a task in another cluster', ['ecs', 'describe-tasks', '--cluster', 'another', '--tasks', `arn:aws:ecs:us-east-1:${ACCOUNT}:task/another/svc.${PROD_SVC}.0`]],
+  ];
+  for (const [what, args] of forbidden) {
+    it(`cannot ${what}`, () => {
+      const a = as(VERIFY_ROLE, args);
+      expect(a.status).not.toBe(0);
+      expect(a.err).toMatch(/AccessDenied/);
+      expect(a.unchanged).toBe(true);
+    });
+  }
+
+  it('has no write action in any allow statement, and the workflow no longer uses the promotion role for the final check', () => {
+    for (const st of POLICIES[VERIFY_ROLE].statements.filter((x: any) => x.Effect === 'Allow')) {
+      for (const action of st.Action) expect(action).toMatch(/^(ecr:DescribeImages|ecs:DescribeServices|ecs:ListTasks|ecs:DescribeTasks)$/);
+    }
+    const steps = doc.jobs.deploy.steps;
+    const finalCreds = steps.findIndex((x: any) => x.name === 'Configure read-only verification credentials (OIDC)');
+    expect(steps[finalCreds].with['role-to-assume']).toBe('${{ env.VERIFY_ROLE_ARN }}');
+    expect(steps.slice(finalCreds).filter((x: any) => JSON.stringify(x).includes('PROMOTE_ROLE_ARN'))).toEqual([]);
+  });
+});
+
+describe('the candidate build project\'s own role is a separate boundary', () => {
+  const candidate = () => world().codebuild[E.CANDIDATE_CODEBUILD_PROJECT];
+
+  it('is a different principal from the role that starts the build, trusted by the build service for that one project', () => {
+    expect(CODEBUILD_ROLE).not.toBe(BUILD_ROLE);
+    expect(POLICIES[CODEBUILD_ROLE].trustService).toBe('codebuild.amazonaws.com');
+    expect(POLICIES[CODEBUILD_ROLE].trustSourceArn).toBe(`arn:aws:codebuild:us-east-1:${ACCOUNT}:project/${E.CANDIDATE_CODEBUILD_PROJECT}`);
+    expect(POLICIES[CODEBUILD_ROLE].trustSubjects).toBeUndefined(); // no workflow can assume it
+    expect(candidate().serviceRole).toBe(CODEBUILD_ROLE);
+  });
+
+  it('it can build and publish its candidate: source from the candidates prefix, image to the candidate repository', () => {
+    const r = run({ vars: ENABLED });
+    const build = r.calls.find((c) => c.tool === 'build')!;
+    const tag = `c-${SHA}-4242-1`;
+    expect(build).toMatchObject({ serviceRole: CODEBUILD_ROLE, role: BUILD_ROLE, job: 'build' });
+    expect(build.denied).toBeUndefined();
+    expect(build.needs).toEqual([
+      `s3:GetObject arn:aws:s3:::${E.S3_BUCKET}/candidates/${tag}.zip`,
+      'ecr:GetAuthorizationToken *',
+      `ecr:PutImage arn:aws:ecr:us-east-1:${ACCOUNT}:repository/${CAND}`,
+    ]);
+    expect(r.finalState.ecr[CAND].tags[tag]).toBe(BUILT);
+    expect(r.jobs.build.result).toBe('success');
+  });
+
+  const misuse: Array<[string, (w: World) => void, string[]?]> = [
+    ['a build spec that pushes to the production repository', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].repository = PRODREPO; }],
+    ['a build spec that reads a production secret', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].alsoReadsSecret = 'therapybill/sentry-auth-token'; }],
+    ['a build spec that reads a demo secret', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].alsoReadsSecret = 'therapybill-demo/database-url'; }],
+  ];
+  for (const [name, arrange] of misuse) {
+    it(`${name} fails the build: nothing is published, production is untouched`, () => {
+      const state = world();
+      arrange(state);
+      const r = run({ vars: ENABLED, state });
+      expect(r.calls.find((c) => c.tool === 'build')!.denied).toBeDefined();
+      expect(r.jobs.build.result).toBe('failure');
+      expect(r.jobs.deploy.result).toBe('skipped');
+      expect(r.finalState.ecr[CAND].tags).toEqual({});
+      productionUntouched(r);
+    });
+  }
+
+  it('a build pointed at source outside the candidates prefix fails', () => {
+    const file = stateFile(world());
+    const start = spawnSync('aws', ['codebuild', 'start-build', '--project-name', E.CANDIDATE_CODEBUILD_PROJECT, '--source-location-override', `${E.S3_BUCKET}/${E.S3_KEY}`, '--environment-variables-override', 'name=IMAGE_TAG,value=c-x,type=PLAINTEXT'],
+      { env: { ...process.env, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: '/dev/null', FAKE_ROLE: BUILD_ROLE }, encoding: 'utf8' });
+    expect(start.status).toBe(0); // the caller may start it; the project's role is what stops the build
+    const final = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(Object.values(final.buildResults)).toEqual(['FAILED']);
+    expect(final.ecr).toEqual(world().ecr);
+  });
+
+  const as = (args: string[], tool: 'aws' | 'skopeo' = 'aws') => {
+    const file = stateFile(readyToPromote());
+    const p = spawnSync(tool, args, { env: { ...process.env, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: '/dev/null', FAKE_ROLE: CODEBUILD_ROLE }, encoding: 'utf8', input: '' });
+    return { status: p.status, err: p.stderr, unchanged: JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))) === JSON.stringify(readyToPromote()) };
+  };
+  const forbidden: Array<[string, string[], ('aws' | 'skopeo')?]> = [
+    ['write the tag production pulls', ['ecr', 'put-image', '--repository-name', PRODREPO, '--image-tag', 'latest', '--image-manifest', `manifest-of:${BUILT}`]],
+    ['write any tag in the production repository', ['ecr', 'put-image', '--repository-name', PRODREPO, '--image-tag', 'buildcache', '--image-manifest', `manifest-of:${BUILT}`]],
+    ['copy an image into the production repository', ['copy', '--preserve-digests', `docker://${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}`, `docker://${E.PROD_IMAGE_REPOSITORY_URI}:latest`], 'skopeo'],
+    ['delete an image from the production repository', ['ecr', 'batch-delete-image', '--repository-name', PRODREPO, '--image-ids', 'imageTag=latest']],
+    ['read the error-tracking upload token', ['secretsmanager', 'get-secret-value', '--secret-id', 'therapybill/sentry-auth-token']],
+    ['read the production database secret', ['secretsmanager', 'get-secret-value', '--secret-id', 'therapybill/database-url']],
+    ['read the clearinghouse key', ['secretsmanager', 'get-secret-value', '--secret-id', 'therapybill/stedi-api-key']],
+    ['read a demo secret', ['secretsmanager', 'get-secret-value', '--secret-id', 'therapybill-demo/database-url']],
+    ['roll the production service', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', PROD_SVC, '--force-new-deployment']],
+    ['run a production task', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PROD_TD]],
+    ['register a task definition', ['ecs', 'register-task-definition', '--cli-input-json', JSON.stringify({ family: 'therapybill-app', containerDefinitions: [{ name: 'x', image: 'y' }] })]],
+    ['roll the demo service', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', DEMO_SVC, '--task-definition', PINNED_TD]],
+    ['overwrite the production build source', ['s3', 'cp', '/dev/null', `s3://${E.S3_BUCKET}/${E.S3_KEY}`]],
+    ['start the production build project', ['codebuild', 'start-build', '--project-name', E.CODEBUILD_PROJECT]],
+    ['start itself again', ['codebuild', 'start-build', '--project-name', E.CANDIDATE_CODEBUILD_PROJECT]],
+  ];
+  for (const [what, args, tool] of forbidden) {
+    it(`cannot ${what}`, () => {
+      const a = as(args, tool ?? 'aws');
+      expect(a.status).not.toBe(0);
+      expect(a.err).toMatch(/AccessDenied/);
+      expect(a.unchanged).toBe(true);
+    });
+  }
+
+  it('can write to the candidate repository directly (control)', () => {
+    expect(as(['ecr', 'put-image', '--repository-name', CAND, '--image-tag', 'c-x', '--image-manifest', `manifest-of:${BUILT}`]).status).toBe(0);
+  });
+
+  it('no allow statement names a production repository, secret, service or task definition', () => {
+    for (const st of POLICIES[CODEBUILD_ROLE].statements.filter((x: any) => x.Effect === 'Allow')) {
+      for (const action of st.Action) expect(action).not.toMatch(/^(secretsmanager|ssm|ecs|iam|kms):/);
+      if (st.Action.some((a: string) => a.startsWith('ecr:') && a !== 'ecr:GetAuthorizationToken')) expect(st.Resource).toEqual([`arn:aws:ecr:us-east-1:${ACCOUNT}:repository/${CAND}`]);
+      if (st.Action.some((a: string) => a.startsWith('s3:'))) expect(st.Resource).toEqual([`arn:aws:s3:::${E.S3_BUCKET}/candidates/*`]);
+    }
+  });
+
+  it('the legacy production build project is not modelled or changed', () => {
+    expect(world().codebuild['therapybill-build'].serviceRole).toBeUndefined();
+    expect(run({}).calls.filter((c) => c.tool === 'build')).toEqual([]);
   });
 });
 

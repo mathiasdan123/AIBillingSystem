@@ -19,7 +19,11 @@ With the stage on:
    repository, so nothing production can pull has changed.
 2. **`deploy-demo`**, on the demo environment only:
    - confirms from configuration that production keeps the demo-only
-     switches off (nothing is sent to production);
+     switches off (nothing is sent to production). It reads the task
+     definition the production service is on and refuses unless it can
+     prove both switches are off: a missing or ambiguous answer, a
+     duplicate declaration, a secret-backed value or an environment file
+     all stop the run;
    - checks that the demo service runs the demo task definition, with the
      demo roles, demo-only secrets, its own security group, and an image
      from the candidate repository; if any check fails nothing is started;
@@ -41,7 +45,9 @@ With the stage on:
    under a per-commit tag, confirms the copy has the same digest, and only
    then repoints the tag production pulls, naming the digest so the registry
    rejects anything else. The production migration and rollout then run as
-   before, and the job confirms production's tasks run that digest.
+   before. Last, under a role that can only read, the job confirms that
+   the tag production pulls and production's running tasks are on that
+   digest.
 
 Until promotion, a production task that restarts pulls the image production
 already had. A failed, cancelled or stale demo stage promotes nothing.
@@ -55,12 +61,15 @@ Each job uses its own role. The build role can only write candidates. The
 demo role can only act on the demo environment. Neither can roll, run or
 register anything for production or pass production's task roles. The
 promotion role can only be assumed from the `production` environment and
-can only read the candidate and write the image repository. The existing
-production deploy role is unchanged.
+can only read the candidate and write the image repository. The final
+check uses a fourth role that can only read. The candidate build project
+runs under its own service role, separate from the role that starts it: it
+can read candidate source and push to the candidate repository, and reads
+no secret. The existing production deploy role is unchanged.
 
 ## Turning it on
 
-Prerequisites: the candidate repository and build project, the three roles,
+Prerequisites: the candidate repository and build project, the roles above,
 the demo service, task definition and database exist, and the demo address
 answers. Then set the repository variable `DEMO_DEPLOY_ENABLED` to `true`.
 The next deploy uses the stage. No code change is needed.
@@ -101,6 +110,12 @@ the production job, and a line in the run summary naming who ran it.
 - With the stage on, the image is built by the candidate build. The
   separate migration-tooling image the production build also publishes is
   not refreshed in that mode.
+- The candidate build uploads nothing besides the image; it does not
+  publish source maps. Doing that for promoted releases would be separate,
+  later work.
+- Before the stage is turned on, the behaviour after a promotion must be
+  tested for a failed production migration and for a production task
+  restarting in that window.
 
 ## Monitoring (staged, nothing repointed)
 

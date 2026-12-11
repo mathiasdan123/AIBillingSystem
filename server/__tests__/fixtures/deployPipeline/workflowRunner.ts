@@ -79,7 +79,7 @@ const usesStatusFunction = (cond: string) => /\b(success|failure|cancelled|alway
 
 export interface StepRecord { job: string; name: string; ran: boolean; ok: boolean; output: string; role?: string }
 export interface CallRecord {
-  tool: 'aws' | 'curl' | 'skopeo'; job: string; role?: string | null; denied?: string;
+  tool: 'aws' | 'curl' | 'skopeo' | 'build'; job: string; serviceRole?: string; needs?: string[]; role?: string | null; denied?: string;
   service?: string; op?: string; flags?: Record<string, string[]>; positional?: string[];
   method?: string; url?: string; data?: string | null; src?: string; dest?: string;
   productionWouldPull?: string; productionTaskDefinition?: string;

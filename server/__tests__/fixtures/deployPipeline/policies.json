@@ -1,41 +1,499 @@
 {
-  "_comment": "Test fixture: what each pre-production role may do, written as IAM statements. The fake aws/skopeo commands enforce these, so the tests show both that the workflow fits inside them and that production writes fall outside them. The production deploy role is not listed: it is unchanged and not modelled.",
+  "_comment": "Test fixture: what each pre-production role may do, written as IAM statements. The fake aws/skopeo commands enforce these, so the tests show both that the workflow fits inside them and that production writes fall outside them. The production deploy role is not listed: it is unchanged and not modelled. The candidate build project's own service role is listed too: the fake build runs under it, separately from the role that starts the build.",
   "therapybill-github-candidate-build": {
-    "trustSubjects": ["repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main"],
+    "trustSubjects": [
+      "repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main"
+    ],
     "statements": [
-      { "Sid": "UploadCandidateSource", "Effect": "Allow", "Action": ["s3:PutObject"], "Resource": ["arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"] },
-      { "Sid": "RunCandidateBuild", "Effect": "Allow", "Action": ["codebuild:StartBuild", "codebuild:BatchGetBuilds"], "Resource": ["arn:aws:codebuild:us-east-1:773320320189:project/therapybill-build-candidate"] },
-      { "Sid": "ReadCandidateDigest", "Effect": "Allow", "Action": ["ecr:DescribeImages"], "Resource": ["arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"] },
-      { "Sid": "NeverOutsideCandidates", "Effect": "Deny", "Action": ["s3:*"], "NotResource": ["arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"] },
-      { "Sid": "NeverAnotherBuildProject", "Effect": "Deny", "Action": ["codebuild:*"], "NotResource": ["arn:aws:codebuild:us-east-1:773320320189:project/therapybill-build-candidate"] },
-      { "Sid": "NeverDeployOrPass", "Effect": "Deny", "Action": ["ecs:*", "iam:*", "secretsmanager:*", "ssm:*", "ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:BatchDeleteImage"], "Resource": ["*"] }
+      {
+        "Sid": "UploadCandidateSource",
+        "Effect": "Allow",
+        "Action": [
+          "s3:PutObject"
+        ],
+        "Resource": [
+          "arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"
+        ]
+      },
+      {
+        "Sid": "RunCandidateBuild",
+        "Effect": "Allow",
+        "Action": [
+          "codebuild:StartBuild",
+          "codebuild:BatchGetBuilds"
+        ],
+        "Resource": [
+          "arn:aws:codebuild:us-east-1:773320320189:project/therapybill-build-candidate"
+        ]
+      },
+      {
+        "Sid": "ReadCandidateDigest",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:DescribeImages"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"
+        ]
+      },
+      {
+        "Sid": "NeverOutsideCandidates",
+        "Effect": "Deny",
+        "Action": [
+          "s3:*"
+        ],
+        "NotResource": [
+          "arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"
+        ]
+      },
+      {
+        "Sid": "NeverAnotherBuildProject",
+        "Effect": "Deny",
+        "Action": [
+          "codebuild:*"
+        ],
+        "NotResource": [
+          "arn:aws:codebuild:us-east-1:773320320189:project/therapybill-build-candidate"
+        ]
+      },
+      {
+        "Sid": "NeverDeployOrPass",
+        "Effect": "Deny",
+        "Action": [
+          "ecs:*",
+          "iam:*",
+          "secretsmanager:*",
+          "ssm:*",
+          "ecr:PutImage",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:BatchDeleteImage"
+        ],
+        "Resource": [
+          "*"
+        ]
+      }
     ]
   },
   "therapybill-github-demo-deploy": {
-    "trustSubjects": ["repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main"],
+    "trustSubjects": [
+      "repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main"
+    ],
     "statements": [
-      { "Sid": "ReadCandidateDigest", "Effect": "Allow", "Action": ["ecr:DescribeImages"], "Resource": ["arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"] },
-      { "Sid": "ReadServiceConfiguration", "Effect": "Allow", "Action": ["ecs:DescribeServices"], "Resource": ["arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service", "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-service"] },
-      { "Sid": "ReadAndRegisterTaskDefinitions", "Effect": "Allow", "Action": ["ecs:DescribeTaskDefinition", "ecs:RegisterTaskDefinition"], "Resource": ["*"] },
-      { "Sid": "ReadTasksInCluster", "Effect": "Allow", "Action": ["ecs:ListTasks", "ecs:DescribeTasks"], "Resource": ["*"], "Condition": { "ArnEquals": { "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster" } } },
-      { "Sid": "RunDemoMigrationTask", "Effect": "Allow", "Action": ["ecs:RunTask"], "Resource": ["arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"], "Condition": { "ArnEquals": { "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster" } } },
-      { "Sid": "RollDemoService", "Effect": "Allow", "Action": ["ecs:UpdateService"], "Resource": ["arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"] },
-      { "Sid": "PassOnlyDemoRolesToEcsTasks", "Effect": "Allow", "Action": ["iam:PassRole"], "Resource": ["arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role", "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"], "Condition": { "StringEquals": { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } },
-      { "Sid": "NeverPassAnyOtherRole", "Effect": "Deny", "Action": ["iam:PassRole"], "NotResource": ["arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role", "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"] },
-      { "Sid": "NeverChangeAnotherService", "Effect": "Deny", "Action": ["ecs:UpdateService", "ecs:CreateService", "ecs:DeleteService", "ecs:ExecuteCommand"], "NotResource": ["arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"] },
-      { "Sid": "NeverRunAnotherTaskDefinition", "Effect": "Deny", "Action": ["ecs:RunTask", "ecs:StartTask"], "NotResource": ["arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"] },
-      { "Sid": "NeverWriteImagesBuildsOrSecrets", "Effect": "Deny", "Action": ["ecr:PutImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:BatchDeleteImage", "s3:*", "codebuild:*", "secretsmanager:*", "ssm:*"], "Resource": ["*"] }
+      {
+        "Sid": "ReadCandidateDigest",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:DescribeImages"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"
+        ]
+      },
+      {
+        "Sid": "ReadServiceConfiguration",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeServices"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service",
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-service"
+        ]
+      },
+      {
+        "Sid": "ReadAndRegisterTaskDefinitions",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeTaskDefinition",
+          "ecs:RegisterTaskDefinition"
+        ],
+        "Resource": [
+          "*"
+        ]
+      },
+      {
+        "Sid": "ListTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:ListTasks"
+        ],
+        "Resource": [
+          "*"
+        ],
+        "Condition": {
+          "ArnEquals": {
+            "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster"
+          }
+        }
+      },
+      {
+        "Sid": "DescribeTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeTasks"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:task/therapybill-cluster/*"
+        ]
+      },
+      {
+        "Sid": "RunDemoMigrationTask",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:RunTask"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"
+        ],
+        "Condition": {
+          "ArnEquals": {
+            "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster"
+          }
+        }
+      },
+      {
+        "Sid": "RollDemoService",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:UpdateService"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"
+        ]
+      },
+      {
+        "Sid": "PassOnlyDemoRolesToEcsTasks",
+        "Effect": "Allow",
+        "Action": [
+          "iam:PassRole"
+        ],
+        "Resource": [
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role",
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"
+        ],
+        "Condition": {
+          "StringEquals": {
+            "iam:PassedToService": "ecs-tasks.amazonaws.com"
+          }
+        }
+      },
+      {
+        "Sid": "NeverPassAnyOtherRole",
+        "Effect": "Deny",
+        "Action": [
+          "iam:PassRole"
+        ],
+        "NotResource": [
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role",
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"
+        ]
+      },
+      {
+        "Sid": "NeverChangeAnotherService",
+        "Effect": "Deny",
+        "Action": [
+          "ecs:UpdateService",
+          "ecs:CreateService",
+          "ecs:DeleteService",
+          "ecs:ExecuteCommand"
+        ],
+        "NotResource": [
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"
+        ]
+      },
+      {
+        "Sid": "NeverRunAnotherTaskDefinition",
+        "Effect": "Deny",
+        "Action": [
+          "ecs:RunTask",
+          "ecs:StartTask"
+        ],
+        "NotResource": [
+          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"
+        ]
+      },
+      {
+        "Sid": "NeverWriteImagesBuildsOrSecrets",
+        "Effect": "Deny",
+        "Action": [
+          "ecr:PutImage",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:BatchDeleteImage",
+          "s3:*",
+          "codebuild:*",
+          "secretsmanager:*",
+          "ssm:*"
+        ],
+        "Resource": [
+          "*"
+        ]
+      }
     ]
   },
   "therapybill-github-promote": {
-    "trustSubjects": ["repo:mathiasdan123/AIBillingSystem:environment:production"],
+    "trustSubjects": [
+      "repo:mathiasdan123/AIBillingSystem:environment:production"
+    ],
     "statements": [
-      { "Sid": "RegistryLogin", "Effect": "Allow", "Action": ["ecr:GetAuthorizationToken"], "Resource": ["*"] },
-      { "Sid": "ReadCandidateImage", "Effect": "Allow", "Action": ["ecr:DescribeImages", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"], "Resource": ["arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"] },
-      { "Sid": "WriteTestedImageToProductionRepository", "Effect": "Allow", "Action": ["ecr:DescribeImages", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage"], "Resource": ["arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app"] },
-      { "Sid": "ReadDemoServiceState", "Effect": "Allow", "Action": ["ecs:DescribeServices"], "Resource": ["arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"] },
-      { "Sid": "ReadTasksInCluster", "Effect": "Allow", "Action": ["ecs:ListTasks", "ecs:DescribeTasks"], "Resource": ["*"], "Condition": { "ArnEquals": { "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster" } } },
-      { "Sid": "NoDeployNoPass", "Effect": "Deny", "Action": ["ecs:UpdateService", "ecs:RunTask", "ecs:RegisterTaskDefinition", "ecs:ExecuteCommand", "iam:*", "secretsmanager:*", "codebuild:*", "s3:*"], "Resource": ["*"] }
+      {
+        "Sid": "RegistryLogin",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:GetAuthorizationToken"
+        ],
+        "Resource": [
+          "*"
+        ]
+      },
+      {
+        "Sid": "ReadCandidateImage",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:DescribeImages",
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchCheckLayerAvailability"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"
+        ]
+      },
+      {
+        "Sid": "WriteTestedImageToProductionRepository",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:DescribeImages",
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app"
+        ]
+      },
+      {
+        "Sid": "ReadDemoServiceState",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeServices"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-demo-service"
+        ]
+      },
+      {
+        "Sid": "ListTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:ListTasks"
+        ],
+        "Resource": [
+          "*"
+        ],
+        "Condition": {
+          "ArnEquals": {
+            "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster"
+          }
+        }
+      },
+      {
+        "Sid": "DescribeTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeTasks"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:task/therapybill-cluster/*"
+        ]
+      },
+      {
+        "Sid": "NoDeployNoPass",
+        "Effect": "Deny",
+        "Action": [
+          "ecs:UpdateService",
+          "ecs:RunTask",
+          "ecs:RegisterTaskDefinition",
+          "ecs:ExecuteCommand",
+          "iam:*",
+          "secretsmanager:*",
+          "codebuild:*",
+          "s3:*"
+        ],
+        "Resource": [
+          "*"
+        ]
+      }
+    ]
+  },
+  "therapybill-github-deploy-verify": {
+    "trustSubjects": [
+      "repo:mathiasdan123/AIBillingSystem:environment:production"
+    ],
+    "statements": [
+      {
+        "Sid": "ReadProductionImageTag",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:DescribeImages"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app"
+        ]
+      },
+      {
+        "Sid": "ReadProductionService",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeServices"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:service/therapybill-cluster/therapybill-service"
+        ]
+      },
+      {
+        "Sid": "ListTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:ListTasks"
+        ],
+        "Resource": [
+          "*"
+        ],
+        "Condition": {
+          "ArnEquals": {
+            "ecs:cluster": "arn:aws:ecs:us-east-1:773320320189:cluster/therapybill-cluster"
+          }
+        }
+      },
+      {
+        "Sid": "DescribeTasksInCluster",
+        "Effect": "Allow",
+        "Action": [
+          "ecs:DescribeTasks"
+        ],
+        "Resource": [
+          "arn:aws:ecs:us-east-1:773320320189:task/therapybill-cluster/*"
+        ]
+      },
+      {
+        "Sid": "ReadOnlyNothingElse",
+        "Effect": "Deny",
+        "NotAction": [
+          "ecr:DescribeImages",
+          "ecs:DescribeServices",
+          "ecs:ListTasks",
+          "ecs:DescribeTasks",
+          "sts:GetCallerIdentity"
+        ],
+        "Resource": [
+          "*"
+        ]
+      }
+    ]
+  },
+  "therapybill-codebuild-candidate-role": {
+    "trustService": "codebuild.amazonaws.com",
+    "trustSourceArn": "arn:aws:codebuild:us-east-1:773320320189:project/therapybill-build-candidate",
+    "statements": [
+      {
+        "Sid": "OwnBuildLogs",
+        "Effect": "Allow",
+        "Action": [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ],
+        "Resource": [
+          "arn:aws:logs:us-east-1:773320320189:log-group:/aws/codebuild/therapybill-build-candidate*"
+        ]
+      },
+      {
+        "Sid": "ReadCandidateSource",
+        "Effect": "Allow",
+        "Action": [
+          "s3:GetObject",
+          "s3:GetObjectVersion"
+        ],
+        "Resource": [
+          "arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"
+        ]
+      },
+      {
+        "Sid": "RegistryLogin",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:GetAuthorizationToken"
+        ],
+        "Resource": [
+          "*"
+        ]
+      },
+      {
+        "Sid": "PushAndCacheCandidatesOnly",
+        "Effect": "Allow",
+        "Action": [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:BatchGetImage",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage"
+        ],
+        "Resource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"
+        ]
+      },
+      {
+        "Sid": "NeverAnotherRepository",
+        "Effect": "Deny",
+        "Action": [
+          "ecr:PutImage",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:BatchDeleteImage",
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer"
+        ],
+        "NotResource": [
+          "arn:aws:ecr:us-east-1:773320320189:repository/therapybill-app-candidate"
+        ]
+      },
+      {
+        "Sid": "NeverOtherSource",
+        "Effect": "Deny",
+        "Action": [
+          "s3:*"
+        ],
+        "NotResource": [
+          "arn:aws:s3:::therapybill-build-source-773320320189/candidates/*"
+        ]
+      },
+      {
+        "Sid": "NoSecretsNoDeploy",
+        "Effect": "Deny",
+        "Action": [
+          "secretsmanager:*",
+          "ssm:*",
+          "kms:Decrypt",
+          "ecs:*",
+          "iam:*",
+          "codebuild:StartBuild",
+          "sts:AssumeRole"
+        ],
+        "Resource": [
+          "*"
+        ]
+      }
     ]
   }
 }

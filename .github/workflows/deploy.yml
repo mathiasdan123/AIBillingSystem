@@ -20,6 +20,7 @@ name: Deploy to Production
 #   skip_demo   -> manual runs only. Production deploys without the demo stage and
 #                  the run records that the bypass was used.
 # The build and demo jobs use their own roles; neither can act on production.
+# Promotion and the final read-only check each use their own role as well.
 # See docs/demo-deploy-stage.md.
 
 on:
@@ -58,6 +59,7 @@ env:
   BUILD_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-candidate-build
   DEMO_DEPLOY_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-demo-deploy
   PROMOTE_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-promote
+  VERIFY_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-deploy-verify
   CANDIDATE_CODEBUILD_PROJECT: therapybill-build-candidate
   CANDIDATE_S3_PREFIX: candidates
   CANDIDATE_ECR_REPOSITORY: therapybill-app-candidate
@@ -65,6 +67,7 @@ env:
   ECR_REPOSITORY: therapybill-app
   PROD_IMAGE_REPOSITORY_URI: 773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app
   IMAGE_TAG: latest
+  PROD_CONTAINER_NAME: therapybill-app
   DEMO_ECS_SERVICE: therapybill-demo-service
   DEMO_TASK_FAMILY: therapybill-demo-app
   DEMO_EXECUTION_ROLE: therapybill-demo-ecs-execution-role
@@ -445,19 +448,23 @@ jobs:
             --cluster "${{ env.ECS_CLUSTER }}" \
             --services "${{ env.ECS_SERVICE }}"
 
-      - name: Configure read-only image check credentials (OIDC)
+      # The final check uses a role that can only read: it cannot write or
+      # delete an image, run a task or change a service.
+      - name: Configure read-only verification credentials (OIDC)
         if: needs.plan.outputs.demo == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.PROMOTE_ROLE_ARN }}
+          role-to-assume: ${{ env.VERIFY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: github-promote-check-${{ github.run_id }}
+          role-session-name: github-deploy-verify-${{ github.run_id }}
 
-      - name: Confirm production runs the image the demo stage tested
+      - name: Confirm production pulls and runs the image the demo stage tested
         if: needs.plan.outputs.demo == 'true'
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
-        run: bash scripts/deploy/verify-image.sh service "${{ env.ECS_CLUSTER }}" "${{ env.ECS_SERVICE }}"
+        run: |
+          bash scripts/deploy/verify-image.sh tag "${{ env.ECR_REPOSITORY }}" "${{ env.IMAGE_TAG }}"
+          bash scripts/deploy/verify-image.sh service "${{ env.ECS_CLUSTER }}" "${{ env.ECS_SERVICE }}"
 
       - name: Smoke test + verify deployed SHA
         run: |

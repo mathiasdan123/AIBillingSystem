@@ -12,6 +12,8 @@ const policies = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'policies
 const arn = {
   project: (name) => `arn:aws:codebuild:${REGION}:${ACCOUNT}:project/${name}`,
   repository: (name) => `arn:aws:ecr:${REGION}:${ACCOUNT}:repository/${name}`,
+  task: (cluster, id) => `arn:aws:ecs:${REGION}:${ACCOUNT}:task/${cluster}/${id}`,
+  secret: (id) => (id.startsWith('arn:') ? id : `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${id}`),
   service: (cluster, name) => `arn:aws:ecs:${REGION}:${ACCOUNT}:service/${cluster}/${name}`,
   cluster: (name) => `arn:aws:ecs:${REGION}:${ACCOUNT}:cluster/${name}`,
   taskDefinitionPrefix: `arn:aws:ecs:${REGION}:${ACCOUNT}:task-definition/`,
@@ -53,7 +55,8 @@ const log = (entry, state) => {
 const glob = (pattern, value) =>
   new RegExp('^' + pattern.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(value);
 const matches = (statement, need) => {
-  if (!statement.Action.some((a) => glob(a, need.action))) return false;
+  if (statement.Action && !statement.Action.some((a) => glob(a, need.action))) return false;
+  if (statement.NotAction && statement.NotAction.some((a) => glob(a, need.action))) return false;
   if (statement.Resource && !statement.Resource.some((r) => glob(r, need.resource))) return false;
   if (statement.NotResource && statement.NotResource.some((r) => glob(r, need.resource))) return false;
   const clusterCondition = statement.Condition && statement.Condition.ArnEquals && statement.Condition.ArnEquals['ecs:cluster'];
