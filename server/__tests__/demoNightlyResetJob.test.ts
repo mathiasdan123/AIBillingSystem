@@ -342,7 +342,7 @@ describe('source rules', () => {
     const imports = [...read('services/demoNightlyResetJob.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort();
     expect(imports).toEqual(['./demoEnvironment', './demoReset', './logger']);
     const resetImports = [...new Set([...read('services/demoReset.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]))].sort();
-    expect(resetImports).toEqual(['../db', './demoAccounts', './demoEnvironment', './demoGateContext', './demoPractice', './logger', 'drizzle-orm', 'pg']);
+    expect(resetImports).toEqual(['../db', './demoAccounts', './demoEnvironment', './demoGateContext', './demoPractice', './logger', 'drizzle-orm', 'drizzle-orm/pg-core', 'pg']);
     expect([...read('services/demoGateContext.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort()).toEqual(['async_hooks', 'pg']);
   });
 

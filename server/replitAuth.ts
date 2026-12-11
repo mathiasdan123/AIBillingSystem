@@ -7,7 +7,7 @@ import { isPlatformAdminEmail } from "./services/platformAdmin";
 import { isAllowedWithoutPractice, isPlatformFunctionPath, NO_PRACTICE_RESPONSE } from "./utils/practiceScope";
 import localAuthRoutes from "./routes/localAuth";
 import { isDemoEnvironment } from "./services/demoEnvironment";
-import { guardDemoSessionStore } from "./services/demoSessionStore";
+import { guardDemoSessionStore, withDemoRequestEpoch } from "./services/demoSessionStore";
 
 // Detect environment for logging
 const isLocalDev = process.env.NODE_ENV === 'development';
@@ -66,11 +66,12 @@ export function getSession() {
     ttl: sessionTtl / 1000, // connect-pg-simple expects seconds
     tableName: "sessions",
   });
-  return session({
+  const demo = isDemoEnvironment();
+  const sessionMiddleware = session({
     secret: process.env.SESSION_SECRET!,
     // Demo environment: sessions from before a nightly reset are never
     // honoured or written back. Elsewhere the store is used as it is.
-    store: isDemoEnvironment() ? guardDemoSessionStore(sessionStore) : sessionStore,
+    store: demo ? guardDemoSessionStore(sessionStore) : sessionStore,
     resave: false,
     saveUninitialized: false,
     rolling: true, // HIPAA: Reset timer on activity
@@ -83,6 +84,10 @@ export function getSession() {
       sameSite: 'strict',
     },
   });
+  // Demo environment: each request also carries the reset epoch it arrived
+  // in, which is what any session it stores is stamped with. Elsewhere the
+  // session middleware is returned exactly as built.
+  return demo ? withDemoRequestEpoch(sessionMiddleware) : sessionMiddleware;
 }
 
 export async function setupAuth(app: Express) {

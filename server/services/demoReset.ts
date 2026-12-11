@@ -24,6 +24,7 @@
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 import { sql, type SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { db, getPool } from '../db';
 import logger from './logger';
 import { ensureDemoPractice } from './demoPractice';
@@ -486,24 +487,74 @@ export type DemoGateMode = 'shared' | 'exclusive';
  * connections and never takes one from the application's pool, and nothing
  * holds an application connection while it waits for the gate.
  *
+ * The gate is a lock held by one database connection, so the lock and
+ * anything written on that same connection inside a transaction stand or
+ * fall together: if the connection goes, the lock is freed and the
+ * transaction is undone in the same moment. Destructive work under the gate
+ * is therefore done on the gate's connection, in a transaction.
+ *
  * Bounds, per task:
  *   - at most DEMO_GATE_CONNECTIONS callers are at or inside the gate; the
  *     rest wait in line, in order;
  *   - a caller waits at most `waitMs` in total (line + database lock) and
- *     is then told the gate is busy (`ran: false`), which callers turn into
- *     a retryable answer;
- *   - a holder that has not finished after `maxHoldMs` loses the gate: its
- *     connection is closed, which frees the lock, and the call fails with
- *     DemoGateHoldExceeded.
+ *     is then told the gate is busy (`ran: false`);
+ *   - a holder that has not finished after `maxHoldMs`, or whose connection
+ *     is lost, has the gate taken away (see withDemoResetGate). Taking it
+ *     away opens one short-lived connection to end the holder's database
+ *     session: at most DEMO_GATE_CONNECTIONS of those at a time.
  */
 export const DEMO_GATE_CONNECTIONS = 3;
 export const DEMO_GATE_DEFAULT_WAIT_MS = 10_000;
 export const DEMO_GATE_MAX_HOLD_MS = 60_000;
+/** How long to wait for a holder's database session to be confirmed ended. */
+const DEMO_GATE_STOP_CONFIRM_MS = 5_000;
+/** How long to wait for a holder's own code to notice and return. */
+const DEMO_GATE_SETTLE_MS = 5_000;
 
-export class DemoGateHoldExceeded extends Error {
-  constructor() {
-    super('the demo reset gate was held for too long and has been given up');
+/**
+ * The wait and hold limits, with optional overrides for an operator
+ * (DEMO_GATE_WAIT_MS, DEMO_GATE_HOLD_MS; whole milliseconds, clamped).
+ */
+export function demoGateLimits(env: NodeJS.ProcessEnv = process.env): { waitMs: number; maxHoldMs: number } {
+  const read = (name: string, fallback: number, min: number, max: number) => {
+    const value = Number.parseInt(String(env[name] ?? ''), 10);
+    return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+  };
+  return {
+    waitMs: read('DEMO_GATE_WAIT_MS', DEMO_GATE_DEFAULT_WAIT_MS, 100, 60_000),
+    maxHoldMs: read('DEMO_GATE_HOLD_MS', DEMO_GATE_MAX_HOLD_MS, 100, 300_000),
+  };
+}
+
+/**
+ * The gate was taken away from its holder before the holder finished.
+ *
+ * `stopped` says whether the holder's database session was confirmed ended.
+ * When it was, everything the holder had written on the gate's connection
+ * and not committed has been undone, and nothing more can be written
+ * there. When it was not, that is unknown, and the caller must not tell
+ * anyone it is safe to try again.
+ */
+export class DemoGateRevoked extends Error {
+  constructor(
+    message: string,
+    public readonly reason: 'hold_limit' | 'connection_lost',
+    public readonly stopped: boolean,
+  ) {
+    super(message);
+    this.name = 'DemoGateRevoked';
+  }
+}
+export class DemoGateHoldExceeded extends DemoGateRevoked {
+  constructor(stopped: boolean) {
+    super('the demo reset gate was held for too long and has been taken away', 'hold_limit', stopped);
     this.name = 'DemoGateHoldExceeded';
+  }
+}
+export class DemoGateLost extends DemoGateRevoked {
+  constructor(stopped: boolean) {
+    super('the connection holding the demo reset gate was lost', 'connection_lost', stopped);
+    this.name = 'DemoGateLost';
   }
 }
 
@@ -542,6 +593,16 @@ export function demoGatePoolState(): { total: number; idle: number; waiting: num
 
 interface GateHold {
   client: PoolClient;
+  /** True once the server has dropped this connection. */
+  isLost: () => boolean;
+  /** Resolves if the server drops this connection while it is held. */
+  lost: Promise<void>;
+  /**
+   * End this connection's database session and wait until the database
+   * confirms it is gone. That frees the gate and undoes whatever was
+   * written here and not committed. False = could not be confirmed.
+   */
+  stop: () => Promise<boolean>;
   /** Give the gate up. `broken` closes the connection instead of reusing it. */
   release: (broken?: boolean) => Promise<void>;
 }
@@ -579,14 +640,21 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
   const held = client;
   // A connection the server drops while it is checked out reports that as
   // an 'error' event. With nobody listening that would take the process
-  // down; here it only marks the connection as one to close, not reuse.
+  // down; here it marks the connection as lost and tells the holder.
   let lost = false;
-  const onLost = () => { lost = true; };
+  let signalLost: () => void = () => {};
+  const lostSignal = new Promise<void>((resolve) => { signalLost = resolve; });
+  const onLost = () => {
+    lost = true;
+    signalLost();
+  };
   held.on('error', onLost);
+  held.on('end', onLost);
   const release = async (broken = false): Promise<void> => {
     if (released) return;
     released = true;
     held.removeListener('error', onLost);
+    held.removeListener('end', onLost);
     let close = broken || lost;
     if (!close) {
       try {
@@ -596,18 +664,27 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
         close = true;
       }
     }
+    if (close) held.on('error', () => {}); // a late error from a closing connection is not news
     // A closed connection gives up its locks; that is the fallback.
     held.release(close ? true : undefined);
   };
+  let session: { pid: number; started: string };
   try {
     await held.query(`SET lock_timeout = '${Math.max(1, deadline - Date.now())}ms'`);
     await held.query(`SELECT ${lockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
     // The wait limit was for the gate only; later locks on this connection
     // set their own.
     await held.query('RESET lock_timeout');
+    // Which database session this is, exactly, so that it and no other can
+    // be ended if the gate has to be taken away.
+    const me = await held.query(
+      'SELECT pid, backend_start::text AS started FROM pg_stat_activity WHERE pid = pg_backend_pid()',
+    );
+    session = { pid: Number(me.rows[0].pid), started: String(me.rows[0].started) };
   } catch (error) {
     released = true;
     held.removeListener('error', onLost);
+    held.removeListener('end', onLost);
     if (lost) {
       held.release(true);
       throw error;
@@ -619,7 +696,55 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
     held.release(true);
     throw error;
   }
-  return { client: held, release };
+
+  const stop = async (): Promise<boolean> => {
+    // A connection of its own: the application pool may be the very thing
+    // that is stuck, and the gate's connections may all be in use.
+    const appPool = await getPool();
+    const killer = new pg.Client({ ...(appPool.options ?? {}), connectionTimeoutMillis: DEMO_GATE_STOP_CONFIRM_MS });
+    killer.on('error', () => {});
+    const until = Date.now() + DEMO_GATE_STOP_CONFIRM_MS;
+    try {
+      await killer.connect();
+      const same = 'pid = $1 AND backend_start = $2::timestamptz';
+      await killer.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ${same}`, [session.pid, session.started]);
+      for (;;) {
+        const alive = await killer.query(`SELECT 1 FROM pg_stat_activity WHERE ${same}`, [session.pid, session.started]);
+        if (alive.rows.length === 0) return true;
+        if (Date.now() >= until) return false;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } catch {
+      return false;
+    } finally {
+      await killer.end().catch(() => {});
+    }
+  };
+  return { client: held, isLost: () => lost, lost: lostSignal, stop, release };
+}
+
+/** What the work under the gate is given. */
+export interface DemoGate {
+  /** The gate's connection. Destructive work under the gate runs on it, in a transaction. */
+  readonly client: PoolClient;
+  /** False from the moment the gate is being taken away, or its connection is lost. */
+  readonly held: boolean;
+  /**
+   * Ask the database, on the gate's connection, that the gate is still
+   * held. Throws if it is not.
+   */
+  verify: () => Promise<void>;
+  /**
+   * Run when the gate is taken away, before it is given to anyone else.
+   * For undoing what must not outlive the gate.
+   */
+  onRevoke: (fn: () => void | Promise<void>) => void;
+  /**
+   * The rest of this work removes nothing: stop the hold limit, so the
+   * gate is kept until the work is done instead of being taken away from
+   * work that is still writing.
+   */
+  clearHoldLimit: () => void;
 }
 
 /**
@@ -631,32 +756,100 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
  *
  * The gate is a database lock, so it is shared by every task and is given
  * up if the task dies. `ran: false` means the gate could not be had within
- * the wait; nothing was run. Whatever happens to `fn` (it returns, throws,
- * or runs past `maxHoldMs`), the gate and its connection are given up.
+ * the wait; nothing was run.
+ *
+ * If `fn` runs past `maxHoldMs`, or the gate's connection is lost, the gate
+ * is taken away, in this order:
+ *   1. `gate.held` turns false and the onRevoke handlers run;
+ *   2. the gate connection's database session is ended and that is
+ *      confirmed with the database, which undoes anything uncommitted
+ *      written on it and makes further writes on it impossible;
+ *   3. `fn` is given a short time to notice and return;
+ *   4. only then is the connection let go and DemoGateRevoked thrown.
+ * Nobody else can take the gate before step 2 has happened, because the
+ * lock lives exactly as long as that database session.
  */
 export async function withDemoResetGate<T>(
   mode: DemoGateMode,
-  fn: () => Promise<T>,
+  fn: (gate: DemoGate) => Promise<T>,
   options: { waitMs?: number; maxHoldMs?: number } = {},
 ): Promise<{ ran: true; value: T } | { ran: false }> {
-  const hold = await acquireDemoGate(mode, options.waitMs ?? DEMO_GATE_DEFAULT_WAIT_MS);
+  const limits = demoGateLimits();
+  const hold = await acquireDemoGate(mode, options.waitMs ?? limits.waitMs);
   if (!hold) return { ran: false };
-  let timer: NodeJS.Timeout | undefined;
-  let overran = false;
+
+  let held = true;
+  const revokeHandlers: Array<() => void | Promise<void>> = [];
+  let limitTimer: NodeJS.Timeout | undefined;
+  let limitReached: () => void = () => {};
+  const limit = new Promise<'limit'>((resolve) => { limitReached = () => resolve('limit'); });
+  const gate: DemoGate = {
+    client: hold.client,
+    get held() {
+      return held && !hold.isLost();
+    },
+    verify: async () => {
+      if (!held || hold.isLost()) throw new DemoGateLost(false);
+      try {
+        await hold.client.query('SELECT 1');
+      } catch {
+        throw new DemoGateLost(false);
+      }
+      if (!held || hold.isLost()) throw new DemoGateLost(false);
+    },
+    onRevoke: (handler) => { revokeHandlers.push(handler); },
+    clearHoldLimit: () => {
+      if (limitTimer) clearTimeout(limitTimer);
+      limitTimer = undefined;
+    },
+  };
+  limitTimer = setTimeout(limitReached, Math.max(1, Math.floor(options.maxHoldMs ?? limits.maxHoldMs)));
+
+  type Settled = { ok: true; value: T } | { ok: false; error: unknown };
+  const work: Promise<Settled> = runWithDemoGateConnection(hold.client, () => fn(gate)).then(
+    (value) => ({ ok: true as const, value }),
+    (error) => ({ ok: false as const, error }),
+  );
+
+  /** Take the gate away. Returns whether the database session was confirmed ended. */
+  const revoke = async (): Promise<boolean> => {
+    held = false;
+    for (const handler of revokeHandlers) {
+      try {
+        await handler();
+      } catch {
+        // one handler failing must not stop the others or the stop below
+      }
+    }
+    const stopped = await hold.stop();
+    // The holder's statements on the gate connection now fail; give its own
+    // code a moment to see that and return.
+    await Promise.race([work, new Promise((resolve) => setTimeout(resolve, DEMO_GATE_SETTLE_MS))]);
+    await hold.release(true);
+    return stopped;
+  };
+
+  let first: Settled | 'limit' | 'lost';
   try {
-    const work = runWithDemoGateConnection(hold.client, fn);
-    const limit = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        overran = true;
-        reject(new DemoGateHoldExceeded());
-      }, Math.max(1, Math.floor(options.maxHoldMs ?? DEMO_GATE_MAX_HOLD_MS)));
-    });
-    work.catch(() => {}); // if the limit wins, a later failure of fn is not unhandled
-    return { ran: true, value: await Promise.race([work, limit]) };
+    first = await Promise.race([work, limit, hold.lost.then(() => 'lost' as const)]);
   } finally {
-    if (timer) clearTimeout(timer);
-    await hold.release(overran);
+    gate.clearHoldLimit();
   }
+  if (first === 'limit') throw new DemoGateHoldExceeded(await revoke());
+  if (first === 'lost' || hold.isLost()) throw new DemoGateLost(await revoke());
+  if (!first.ok) {
+    // The work failed. If that is because the gate's connection is no longer
+    // usable, treat it as lost, not as an ordinary failure.
+    held = false;
+    // Whatever it left open on the gate's connection is undone first.
+    const alive = await hold.client.query('ROLLBACK').then(() => hold.client.query('SELECT 1')).then(() => true, () => false);
+    if (!alive) throw new DemoGateLost(await revoke());
+    await hold.release();
+    throw first.error;
+  }
+  held = false;
+  await hold.release();
+  return { ran: true, value: first.value };
 }
 
 /**
@@ -670,6 +863,111 @@ export async function readDemoResetEpoch(): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// The manual reset, in the demo environment
+// ---------------------------------------------------------------------------
+
+export type GatedManualResetResult =
+  /** Removed and seeded again. */
+  | { kind: 'reset'; outcome: ScopedResetResult }
+  /** The practice is gone or is no longer a demo practice: nothing was done. */
+  | { kind: 'replaced' }
+  /** The gate could not be had in time: nothing was done. */
+  | { kind: 'busy' }
+  /**
+   * The gate was taken away during the removal. `undone: true` means the
+   * database confirmed the removal's session ended before it committed, so
+   * nothing was removed and nothing can still be removed. `undone: false`
+   * means that could not be confirmed.
+   */
+  | { kind: 'stopped'; undone: boolean }
+  /** The removal was committed, and seeding again did not finish. */
+  | { kind: 'incomplete' };
+
+const scopedDialect = new PgDialect();
+
+/**
+ * The manual reset as the demo environment runs it: under the gate, with
+ * every removal on the gate's own connection inside one transaction.
+ *
+ * That ties the removal to the gate. If the gate's connection is lost, or
+ * the gate is taken away because the removal ran too long (a statement
+ * waiting on someone else's lock, say), the same database session that held
+ * the gate held the transaction: it ends, the removal is undone, and no
+ * statement of it can run afterwards. Nobody else gets the gate before
+ * that has happened.
+ *
+ * Seeding again comes after the commit and removes nothing, so from there
+ * the hold limit no longer applies: the gate is kept until seeding is done.
+ *
+ * Outside the demo environment the manual reset does not come here; it runs
+ * resetDemoPracticeData() as it always has.
+ */
+export async function runGatedDemoPracticeReset(
+  practiceId: number,
+  options: { waitMs?: number; maxHoldMs?: number } = {},
+): Promise<GatedManualResetResult> {
+  const state: { phase: 'removing' | 'committing' | 'seeding' } = { phase: 'removing' };
+  try {
+    const gated = await withDemoResetGate<GatedManualResetResult>(
+      'exclusive',
+      async (gate) => {
+        const client = gate.client;
+        let deletedRows = 0;
+        const failedSteps: ScopedResetResult['failedSteps'] = [];
+        await client.query('BEGIN');
+        try {
+          // Still there, and still a demo practice, now that the gate is held.
+          const current = await client.query('SELECT is_demo FROM practices WHERE id = $1 FOR UPDATE', [practiceId]);
+          if (current.rows[0]?.is_demo !== true) {
+            await client.query('ROLLBACK');
+            return { kind: 'replaced' };
+          }
+          for (const step of SCOPED_RESET_STEPS) {
+            const statement = scopedDialect.sqlToQuery(step.build(practiceId));
+            await client.query('SAVEPOINT reset_step');
+            try {
+              const outcome = await client.query(statement.sql, statement.params as unknown[]);
+              const count = outcome.rowCount ?? 0;
+              if (count > 0) {
+                logger.warn(`Reset: deleted ${count} from ${step.table}`);
+                deletedRows += count;
+              }
+            } catch (error) {
+              // A step that fails is recorded and the next one runs, as
+              // always. A connection that is gone is not a failed step.
+              if (!gate.held) throw error;
+              await client.query('ROLLBACK TO SAVEPOINT reset_step');
+              logger.warn(`Reset: error on ${step.table}`, { failure: describeFailure(error) });
+              failedSteps.push({ table: step.table, message: describeFailure(error) });
+            }
+            await client.query('RELEASE SAVEPOINT reset_step');
+          }
+          state.phase = 'committing';
+          await client.query('COMMIT');
+        } catch (error) {
+          if (state.phase === 'removing') await client.query('ROLLBACK').catch(() => {});
+          throw error;
+        }
+        state.phase = 'seeding';
+        gate.clearHoldLimit();
+        const reseeded = await ensureDemoPractice();
+        if (reseeded.id !== practiceId) {
+          logger.warn('Demo data reset: re-seed ran for a different demo practice', { practiceId, reseededPracticeId: reseeded.id });
+        }
+        return { kind: 'reset', outcome: { deletedRows, failedSteps, reseededPracticeId: reseeded.id } };
+      },
+      options,
+    );
+    return gated.ran ? gated.value : { kind: 'busy' };
+  } catch (error) {
+    if (!(error instanceof DemoGateRevoked)) throw error;
+    if (state.phase === 'seeding') return { kind: 'incomplete' };
+    // During the commit itself the outcome cannot be known from here.
+    return { kind: 'stopped', undone: state.phase === 'removing' && error.stopped };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The nightly reset
 // ---------------------------------------------------------------------------
 
@@ -680,7 +978,7 @@ export interface NightlyResetOptions {
   /** How long to wait for the gate and for row locks. */
   lockTimeoutMs?: number;
   /** Tests only: the instant to treat as now. Otherwise the database's clock, which every task shares. */
-  now?: Date;
+  now?: Date | (() => Date);
   /** Tests only: ends the removal transaction. Replaceable to exercise a commit whose outcome is not known. */
   commit?: (client: PoolClient) => Promise<void>;
 }
@@ -752,15 +1050,22 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
       return finish('refused', 'the reset ledger table is missing; run the demo schema push');
     }
 
-    // 3. What date and time it is in the Eastern zone, by one clock.
-    const clock = await client.query(
-      `SELECT to_char(l, 'YYYY-MM-DD') AS today,
-              to_char(l - interval '1 day', 'YYYY-MM-DD') AS yesterday,
-              (l::time < make_time($2, 0, 0)) AS before_due,
-              (l::time >= make_time($2, 0, 0) AND l::time < make_time($2, 0, 0) + make_interval(mins => $3)) AS in_window
-         FROM (SELECT COALESCE($1::timestamptz, now()) AT TIME ZONE '${DEMO_RESET_TIMEZONE}' AS l) clock`,
-      [options.now ? options.now.toISOString() : null, DEMO_RESET_HOUR, DEMO_RESET_CATCH_UP_MINUTES],
-    );
+    // 3. What date and time it is in the Eastern zone, by one clock: the
+    //    database's, read afresh each time it is asked (clock_timestamp(),
+    //    not now(), which inside a transaction is the time it began).
+    const readClock = async () => {
+      const instant = typeof options.now === 'function' ? options.now() : options.now;
+      const read = await client.query(
+        `SELECT to_char(l, 'YYYY-MM-DD') AS today,
+                to_char(l - interval '1 day', 'YYYY-MM-DD') AS yesterday,
+                (l::time < make_time($2, 0, 0)) AS before_due,
+                (l::time >= make_time($2, 0, 0) AND l::time < make_time($2, 0, 0) + make_interval(mins => $3)) AS in_window
+           FROM (SELECT COALESCE($1::timestamptz, clock_timestamp()) AT TIME ZONE '${DEMO_RESET_TIMEZONE}' AS l) clock`,
+        [instant ? instant.toISOString() : null, DEMO_RESET_HOUR, DEMO_RESET_CATCH_UP_MINUTES],
+      );
+      return read.rows[0] as { today: string; yesterday: string; before_due: boolean; in_window: boolean };
+    };
+    const clock = { rows: [await readClock()] };
     const { today, yesterday, before_due: beforeDue, in_window: inWindow } = clock.rows[0];
     result.resetDate = today;
 
@@ -866,6 +1171,20 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
       await client.query('SELECT id FROM practices WHERE is_demo IS TRUE ORDER BY id FOR UPDATE');
       await client.query(`SELECT id FROM users WHERE practice_id IS NULL OR practice_id IN (${DEMO_PRACTICE_IDS}) ORDER BY id FOR UPDATE`);
       await assertStillDemoDatabase(client, env);
+
+      // Every lock this removal needs is now held, and getting them may have
+      // meant waiting. Look at the clock again, now, before anything is
+      // claimed or removed: if the window has closed in the meantime (or
+      // the date has changed), this reset was missed.
+      const atClaim = await readClock();
+      if (!atClaim.in_window || atClaim.today !== today) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return finish(
+          'missed_window',
+          `the reset for ${today} was still waiting for other work when its window closed (${DEMO_RESET_CATCH_UP_MINUTES} minutes after 03:00 Eastern); nothing was removed`,
+        );
+      }
 
       const claimed = await client.query(
         `INSERT INTO ${DEMO_RESET_LEDGER_TABLE} (reset_date, status, removed_at) VALUES ($1::date, 'removed', now())

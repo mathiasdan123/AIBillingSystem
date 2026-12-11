@@ -538,6 +538,114 @@ run('nightly demo reset (real Postgres)', () => {
       expect(norm(await counts())).toEqual(norm(baseline));
     }, 120_000);
 
+    describe('the clock is read again at the claim, after every lock wait', () => {
+      /** Holds the demo practice row locked, so the reset has to wait before it can claim anything. */
+      const holdPracticeRow = async () => {
+        const blocker = new Client({ connectionString: dbUrl() });
+        await blocker.connect();
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT id FROM practices WHERE is_demo IS TRUE FOR UPDATE');
+        return {
+          release: async () => {
+            await blocker.query('COMMIT').catch(() => {});
+            await blocker.end().catch(() => {});
+          },
+        };
+      };
+      const resetIsWaiting = async () => {
+        for (let i = 0; i < 400; i++) {
+          const waiting = await q(
+            "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND wait_event_type = 'Lock' AND query LIKE '%FROM practices WHERE is_demo IS TRUE ORDER BY id FOR UPDATE%' AND pid <> pg_backend_pid()",
+          );
+          if (waiting.length > 0) return true;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return false;
+      };
+
+      it('started at 03:14:50, held behind a lock until 03:15:00, then released: missed, no claim, nothing removed', async () => {
+        await addVisitorData();
+        const before = await counts();
+        const ledgerBefore = await q('SELECT id FROM demo_ops.reset_runs ORDER BY id');
+        let instant = new Date('2027-10-05T07:14:50Z'); // 03:14:50 EDT: inside the window
+        const blocker = await holdPracticeRow();
+        let result: Awaited<ReturnType<typeof runReset>>;
+        try {
+          const running = runReset({ now: () => instant });
+          expect(await resetIsWaiting()).toBe(true); // it passed the first clock check and is inside its transaction, waiting
+          instant = new Date('2027-10-05T07:15:00Z'); // the window closes while it waits
+          await blocker.release();
+          result = await running;
+        } finally {
+          await blocker.release();
+        }
+        expect(result).toMatchObject({ outcome: 'missed_window', resetDate: '2027-10-05', removedByThisCall: false, removedTotal: 0 });
+        expect(result.reason).toMatch(/nothing was removed/);
+        expect(await q("SELECT 1 FROM demo_ops.reset_runs WHERE reset_date = '2027-10-05'")).toEqual([]);
+        expect(await q('SELECT id FROM demo_ops.reset_runs ORDER BY id')).toEqual(ledgerBefore);
+        expect(await counts()).toEqual(before);
+
+        // Later that day: still missed, still nothing removed.
+        const later = await runReset({ now: new Date('2027-10-05T15:00:00Z') });
+        expect(later).toMatchObject({ outcome: 'missed_window', removedTotal: 0 });
+        expect(await counts()).toEqual(before);
+        // The next night's reset is unaffected.
+        expect((await runReset({ now: new Date('2027-10-06T07:01:00Z') })).outcome).toBe('completed');
+      }, 120_000);
+
+      it('the date changing while it waits is treated the same way', async () => {
+        await addVisitorData();
+        const before = await counts();
+        let instant = new Date('2027-10-08T07:14:59Z');
+        const blocker = await holdPracticeRow();
+        let result: Awaited<ReturnType<typeof runReset>>;
+        try {
+          const running = runReset({ now: () => instant });
+          expect(await resetIsWaiting()).toBe(true);
+          instant = new Date('2027-10-09T07:05:00Z'); // inside the NEXT date's window
+          await blocker.release();
+          result = await running;
+        } finally {
+          await blocker.release();
+        }
+        expect(result).toMatchObject({ outcome: 'missed_window', resetDate: '2027-10-08', removedByThisCall: false, removedTotal: 0 });
+        expect(await q("SELECT 1 FROM demo_ops.reset_runs WHERE reset_date IN ('2027-10-08', '2027-10-09')")).toEqual([]);
+        expect(await counts()).toEqual(before);
+      }, 120_000);
+
+      it('control: the same wait, released at 03:14:59, does the reset once', async () => {
+        await addVisitorData();
+        let instant = new Date('2027-10-12T07:14:50Z');
+        const blocker = await holdPracticeRow();
+        let result: Awaited<ReturnType<typeof runReset>>;
+        try {
+          const running = runReset({ now: () => instant });
+          expect(await resetIsWaiting()).toBe(true);
+          instant = new Date('2027-10-12T07:14:59Z');
+          await blocker.release();
+          result = await running;
+        } finally {
+          await blocker.release();
+        }
+        expect(result).toMatchObject({ outcome: 'completed', resetDate: '2027-10-12', removedByThisCall: true });
+        expect(await one("SELECT status FROM demo_ops.reset_runs WHERE reset_date = '2027-10-12'")).toEqual({ status: 'completed' });
+      }, 120_000);
+
+      it('without a test clock the claim uses the database\'s current time, not the time its transaction began', () => {
+        const source = readFileSync(path.join(REPO_ROOT, 'server', 'services', 'demoReset.ts'), 'utf8');
+        const body = source.slice(source.indexOf('export async function runNightlyDemoReset'));
+        expect(body).toMatch(/COALESCE\(\$1::timestamptz, clock_timestamp\(\)\)/);
+        expect(body).not.toMatch(/COALESCE\(\$1::timestamptz, now\(\)\)/);
+        // The second reading sits after the locks and before the claim.
+        const locks = body.indexOf('ORDER BY id FOR UPDATE`');
+        const second = body.indexOf('const atClaim = await readClock();');
+        const claim = body.indexOf('INSERT INTO ${DEMO_RESET_LEDGER_TABLE}');
+        expect(locks).toBeGreaterThan(0);
+        expect(second).toBeGreaterThan(locks);
+        expect(claim).toBeGreaterThan(second);
+      });
+    });
+
     it('without the ledger table nothing is removed', async () => {
       await addVisitorData();
       await pool.query('ALTER TABLE demo_ops.reset_runs RENAME TO reset_runs_hidden');

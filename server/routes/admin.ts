@@ -201,34 +201,32 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     });
 
     // The ordered deletes and the re-seed live in the shared reset service.
-    const { resetDemoPracticeData, withDemoResetGate, DemoGateHoldExceeded } = await import('../services/demoReset');
+    const { resetDemoPracticeData, runGatedDemoPracticeReset } = await import('../services/demoReset');
     let outcome: Awaited<ReturnType<typeof resetDemoPracticeData>>;
     if (!isDemoEnvironment()) {
       outcome = await resetDemoPracticeData(practiceId);
     } else {
       // Demo environment: never at the same time as the nightly reset or a
-      // demo sign-in. If the nightly reset replaced the practice while this
-      // request waited, there is nothing left for it to reset.
-      type ScopedOutcome = Awaited<ReturnType<typeof resetDemoPracticeData>>;
-      let gate: { ran: true; value: ScopedOutcome | null } | { ran: false };
-      try {
-        gate = await withDemoResetGate('exclusive', async () => {
-          const current = await storage.getPractice(practiceId);
-          if (!current || (current as any).isDemo !== true) return null;
-          return resetDemoPracticeData(practiceId);
-        });
-      } catch (error) {
-        if (!(error instanceof DemoGateHoldExceeded)) throw error;
-        gate = { ran: false };
-      }
-      if (!gate.ran) {
+      // demo sign-in, and every removal is tied to the gate (it runs on the
+      // gate's connection, in one transaction).
+      const gated = await runGatedDemoPracticeReset(practiceId);
+      if (gated.kind === 'busy' || (gated.kind === 'stopped' && gated.undone)) {
+        // Nothing was removed and nothing is still running.
         res.set('Retry-After', '10');
         return res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
       }
-      if (!gate.value) {
+      if (gated.kind === 'replaced') {
         return res.status(409).json({ message: 'The demo was reset while this request was waiting. Sign in again.' });
       }
-      outcome = gate.value;
+      if (gated.kind === 'stopped') {
+        logger.error('Admin: demo data reset was interrupted and its state could not be confirmed', { practiceId });
+        return res.status(500).json({ message: 'The reset was interrupted and its state could not be confirmed.' });
+      }
+      if (gated.kind === 'incomplete') {
+        logger.error('Admin: demo data was removed but seeding again did not finish', { practiceId });
+        return res.status(500).json({ message: 'Sample data was removed but not all of it was put back. Run the reset again.' });
+      }
+      outcome = gated.outcome;
     }
     const { deletedRows: deleted, failedSteps } = outcome;
     if (failedSteps.length > 0) {

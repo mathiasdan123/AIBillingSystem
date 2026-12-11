@@ -928,26 +928,42 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
     res.set('Retry-After', '10');
     res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
   };
-  const { withDemoResetGate, DemoGateHoldExceeded } = await import('../services/demoReset');
+  const { withDemoResetGate, DemoGateRevoked, DEMO_RESET_LEDGER_TABLE } = await import('../services/demoReset');
+  const { DemoSignInFence } = await import('../services/demoSessionStore');
+  let fence: InstanceType<typeof DemoSignInFence> | undefined;
   try {
-    const gate = await withDemoResetGate('shared', async () => {
-      // The session is written as the response ends; hold the gate until
-      // then. A response that is aborted closes, which also ends the hold.
+    const gate = await withDemoResetGate('shared', async (held) => {
       const over = () => res.closed || res.destroyed || res.writableFinished;
       // The caller went away while this request waited at the gate.
       if (over()) return;
+      // The reset generation this sign-in belongs to, read while it holds
+      // the gate (no reset can be under way). Its session is stamped with
+      // this and with nothing later, and is tied to the gate: see
+      // DemoSignInFence.
+      const read = await held.client.query(`SELECT COALESCE(max(id), 0)::int AS epoch FROM ${DEMO_RESET_LEDGER_TABLE}`);
+      const mine = new DemoSignInFence(Number(read.rows[0].epoch), held);
+      fence = mine;
+      mine.attach(req);
+      held.onRevoke(() => mine.revoke());
+      // Hold the gate until the answer has gone out. A response that is
+      // aborted closes, which also ends the hold.
       const finished = new Promise<void>((resolve) => {
         res.once('finish', () => resolve());
         res.once('close', () => resolve());
       });
-      await demoLogin(req, res);
+      await demoLogin(req, res, mine);
       if (!over()) await finished;
+      // Cut off before the answer was fully sent: the caller never got the
+      // session, so it is not kept.
+      if (!res.writableFinished) await mine.revoke();
     });
     if (!gate.ran) busy();
   } catch (error) {
-    if (error instanceof DemoGateHoldExceeded) {
-      // The gate has been given up, so a reset may now run. This sign-in
-      // must not finish behind it: drop its session and answer "try again".
+    if (error instanceof DemoGateRevoked) {
+      // The gate is gone, so a reset may now run. By now the fence has
+      // removed anything this sign-in stored and will refuse anything it
+      // tries to store later. It must not answer as signed in either.
+      await fence?.revoke();
       req.session = null;
       if (res.headersSent) res.destroy();
       else busy();
@@ -958,7 +974,11 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
   }
 });
 
-async function demoLogin(req: any, res: Response) {
+/**
+ * `fence` is given only in the demo environment (see the route above).
+ * Without it this behaves exactly as it always has.
+ */
+async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; commit: (req: any) => Promise<boolean> }) {
   // Off unless DEMO_LOGIN_ENABLED=true (server/services/demoLoginGate.ts):
   // a public, credential-free login is not something to leave reachable by
   // default. 404, as if the route did not exist.
@@ -1009,7 +1029,13 @@ async function demoLogin(req: any, res: Response) {
     }
     // Log in the demo user directly via session
     const userObj = { claims: { sub: user.id } };
+    // Demo environment: this sign-in lost the reset gate while it was
+    // working (see the route). It goes no further.
+    if (fence?.revoked) return;
     req.login(userObj, (err: any) => {
+      // Demo environment: already answered ("try again") because the gate
+      // was lost. There is nothing left to say, and no session to issue.
+      if (fence && (fence.revoked || res.headersSent)) return;
       if (err) {
         logger.error('Demo req.login error', { error: err instanceof Error ? err.message : String(err) });
         return res.status(500).json({ message: 'Demo login failed', detail: 'session' });
@@ -1018,12 +1044,24 @@ async function demoLogin(req: any, res: Response) {
         (req.session as any).mfaVerifiedAt = Date.now();
         (req.session as any).mfaUserId = user!.id;
       }
-      res.json({
-        message: 'Demo login successful',
-        user: { id: user!.id, email: user!.email, firstName: user!.firstName, lastName: user!.lastName, role: user!.role },
+      const answer = () =>
+        res.json({
+          message: 'Demo login successful',
+          user: { id: user!.id, email: user!.email, firstName: user!.firstName, lastName: user!.lastName, role: user!.role },
+        });
+      if (!fence) return answer();
+      // Demo environment: the session is stored, with the gate confirmed
+      // held, before the answer says "signed in".
+      void fence.commit(req).then((issued) => {
+        if (res.headersSent) return;
+        if (issued) return answer();
+        req.session = null;
+        res.set('Retry-After', '10');
+        res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
       });
     });
   } catch (error) {
+    if (fence && (fence.revoked || res.headersSent)) return;
     logger.error('Demo login error', { error: error instanceof Error ? error.stack : String(error) });
     res.status(500).json({ message: 'Demo login failed', detail: error instanceof Error ? error.message : 'unknown' });
   }
