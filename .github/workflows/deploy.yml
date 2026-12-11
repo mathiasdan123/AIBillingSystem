@@ -11,12 +11,15 @@ name: Deploy to Production
 #   off / unset -> verify, then the production job below, which builds and deploys
 #                  exactly as it did before the demo stage existed. `build` and
 #                  `deploy-demo` are skipped.
-#   on          -> verify, build ONCE, then on the demo environment: guarded schema
-#                  push, rollout, smoke test. Only if all of that passes does the
-#                  production job start, and it deploys the image that was just
-#                  exercised (checked by digest) instead of building again.
+#   on          -> verify, build ONCE into a candidate repository production does
+#                  not pull from, then on the demo environment: pin that image by
+#                  digest, guarded schema push, rollout, smoke test. Nothing
+#                  production can pull changes until, behind the production
+#                  environment gate, that same digest is promoted. A failed,
+#                  cancelled or stale demo stage promotes nothing.
 #   skip_demo   -> manual runs only. Production deploys without the demo stage and
 #                  the run records that the bypass was used.
+# The build and demo jobs use their own roles; neither can act on production.
 # See docs/demo-deploy-stage.md.
 
 on:
@@ -52,9 +55,16 @@ env:
   ECS_SERVICE: therapybill-service
   ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-deploy
   # Demo stage only. Nothing below is read while the stage is off.
+  BUILD_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-candidate-build
+  DEMO_DEPLOY_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-demo-deploy
+  PROMOTE_ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-promote
+  CANDIDATE_CODEBUILD_PROJECT: therapybill-build-candidate
+  CANDIDATE_S3_PREFIX: candidates
+  CANDIDATE_ECR_REPOSITORY: therapybill-app-candidate
+  CANDIDATE_IMAGE_REPOSITORY_URI: 773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app-candidate
   ECR_REPOSITORY: therapybill-app
+  PROD_IMAGE_REPOSITORY_URI: 773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app
   IMAGE_TAG: latest
-  IMAGE_URI: 773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app:latest
   DEMO_ECS_SERVICE: therapybill-demo-service
   DEMO_TASK_FAMILY: therapybill-demo-app
   DEMO_EXECUTION_ROLE: therapybill-demo-ecs-execution-role
@@ -103,7 +113,8 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: bash scripts/deploy/plan.sh
 
-  # Demo stage only: build the image once for the whole run.
+  # Demo stage only: build the image once, into the candidate repository.
+  # This job's role can write candidates and nothing else.
   build:
     needs: [verify, plan]
     if: needs.plan.outputs.demo == 'true'
@@ -123,26 +134,31 @@ jobs:
         id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials (OIDC)
+      - name: Configure candidate-build credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.ROLE_ARN }}
+          role-to-assume: ${{ env.BUILD_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: github-deploy-build-${{ github.run_id }}
+          role-session-name: github-candidate-build-${{ github.run_id }}
 
-      - name: Build the image once and record its digest
+      - name: Build the candidate image once and record its digest
         id: build
         env:
           TARGET_SHA: ${{ steps.sha.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: bash scripts/deploy/build-image.sh
 
-  # Demo stage only: the image just built goes to the demo environment first.
-  # Any failure here leaves production untouched.
+  # Demo stage only: the image just built goes to the demo environment,
+  # pinned by digest. This job's role can act on the demo environment and
+  # nothing else. Any failure here leaves production untouched.
   deploy-demo:
     needs: [plan, build]
     if: needs.plan.outputs.demo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      task_definition: ${{ steps.migrate.outputs.task_definition }}
     steps:
       - name: Checkout target commit
         uses: actions/checkout@v4
@@ -157,34 +173,42 @@ jobs:
             exit 1
           fi
 
-      - name: Configure AWS credentials (OIDC)
+      - name: Configure demo-deploy credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.ROLE_ARN }}
+          role-to-assume: ${{ env.DEMO_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: github-deploy-demo-${{ github.run_id }}
+          role-session-name: github-demo-deploy-${{ github.run_id }}
 
-      - name: Guarded schema push on the demo database
+      - name: Confirm production configuration keeps demo-only switches off
+        env:
+          PROD_ECS_SERVICE: ${{ env.ECS_SERVICE }}
+        run: bash scripts/deploy/verify-prod-demo-off.sh
+
+      - name: Pin the built image and run the guarded schema push on the demo database
+        id: migrate
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
           PROD_ECS_SERVICE: ${{ env.ECS_SERVICE }}
           RUN_ID: ${{ github.run_id }}
         run: bash scripts/deploy/demo-migrate.sh
 
-      - name: Roll the demo service and confirm its image
+      - name: Roll the demo service onto the pinned revision
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          DEMO_TASK_DEFINITION: ${{ steps.migrate.outputs.task_definition }}
           PROD_ECS_SERVICE: ${{ env.ECS_SERVICE }}
         run: bash scripts/deploy/demo-rollout.sh
 
       - name: Demo smoke test
         env:
           EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          SMOKE_SIGNED_IN: ${{ vars.DEMO_SIGNED_IN_SMOKE_ENABLED == 'true' }}
         run: bash scripts/deploy/demo-smoke.sh
 
   # Production. With the demo stage off this is the whole deploy, as before.
   # With it on, this starts only after `build` and `deploy-demo` both
-  # succeeded, skips its own build, and deploys the image they verified.
+  # succeeded, skips its own build, and promotes the digest they tested.
   # A failed, cancelled or missing demo stage never satisfies this condition.
   deploy:
     needs: [verify, plan, build, deploy-demo]
@@ -207,13 +231,6 @@ jobs:
         id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: github-deploy-${{ github.run_id }}
-
       - name: Record manual bypass of the demo stage
         if: needs.plan.outputs.skip_demo_used == 'true'
         run: |
@@ -226,6 +243,32 @@ jobs:
             echo "::error::Production resolved a different commit from the one the demo stage verified."
             exit 1
           fi
+
+      # Demo stage on: nothing was built in this job and nothing production
+      # pulls has changed yet. Promote the digest the demo stage tested.
+      - name: Configure promotion credentials (OIDC)
+        if: needs.plan.outputs.demo == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.PROMOTE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-promote-${{ github.run_id }}
+
+      - name: Promote the image the demo stage tested
+        if: needs.plan.outputs.demo == 'true'
+        id: promote
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          DEMO_TASK_DEFINITION: ${{ needs.deploy-demo.outputs.task_definition }}
+        run: bash scripts/deploy/promote.sh
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-deploy-${{ github.run_id }}
 
       - name: Build source.zip with embedded SHA
         if: needs.plan.outputs.demo != 'true'
@@ -262,15 +305,6 @@ jobs:
               *) echo "Unexpected status: $STATUS"; exit 1 ;;
             esac
           done
-
-      # Demo stage on: nothing was built in this job. Before anything touches
-      # production, confirm the tag production pulls still points at the image
-      # the demo stage built and exercised.
-      - name: Confirm the verified image is still the one production will pull
-        if: needs.plan.outputs.demo == 'true'
-        env:
-          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
-        run: bash scripts/deploy/verify-image.sh registry
 
       # Run pending schema migrations BEFORE rolling the app forward.
       #
@@ -411,7 +445,15 @@ jobs:
             --cluster "${{ env.ECS_CLUSTER }}" \
             --services "${{ env.ECS_SERVICE }}"
 
-      - name: Confirm production runs the image the demo stage verified
+      - name: Configure read-only image check credentials (OIDC)
+        if: needs.plan.outputs.demo == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.PROMOTE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-promote-check-${{ github.run_id }}
+
+      - name: Confirm production runs the image the demo stage tested
         if: needs.plan.outputs.demo == 'true'
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}

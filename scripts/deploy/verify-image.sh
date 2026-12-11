@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
-# Confirms that an image in use is the one this run built and verified.
+# Image checks against the digest this run built.
 #
-#   verify-image.sh registry
-#       the tag services pull still points at EXPECTED_DIGEST
+#   verify-image.sh exists <repository>
+#       the digest is present in the repository
+#   verify-image.sh tag <repository> <tag>
+#       the tag points at the digest
 #   verify-image.sh service <cluster> <service>
-#       every running task of the service runs EXPECTED_DIGEST
+#       every running task of the service runs the digest
 #
-# Inputs (environment): EXPECTED_DIGEST, and for "registry": ECR_REPOSITORY, IMAGE_TAG
+# Input (environment): EXPECTED_DIGEST
 set -euo pipefail
 
 : "${EXPECTED_DIGEST:?}"
@@ -18,17 +20,28 @@ esac
 
 mode="${1:-}"
 case "$mode" in
-  registry)
-    : "${ECR_REPOSITORY:?}" "${IMAGE_TAG:?}"
-    current=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$IMAGE_TAG" --output json \
-      | jq -r '.imageDetails[0].imageDigest // empty')
+  exists)
+    repository="${2:?repository}"
+    found=$(aws ecr describe-images --repository-name "$repository" --image-ids "imageDigest=$EXPECTED_DIGEST" --output json 2>/dev/null \
+      | jq -r '.imageDetails[0].imageDigest // empty' || true)
+    if [ "$found" != "$EXPECTED_DIGEST" ]; then
+      echo "::error::The image this run built is not in the expected repository. Stopping."
+      exit 1
+    fi
+    echo "Image $EXPECTED_DIGEST is present."
+    ;;
+  tag)
+    repository="${2:?repository}"
+    tag="${3:?tag}"
+    current=$(aws ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" --output json 2>/dev/null \
+      | jq -r '.imageDetails[0].imageDigest // empty' || true)
     if [ "$current" != "$EXPECTED_DIGEST" ]; then
-      echo "::error::The image tag no longer points at the image this run verified. Something else was built in between. Stopping."
+      echo "::error::The tag does not point at the image this run verified. Stopping."
       echo "expected $EXPECTED_DIGEST"
       echo "current  ${current:-<none>}"
       exit 1
     fi
-    echo "Registry tag points at the verified image ($EXPECTED_DIGEST)."
+    echo "Tag points at the verified image ($EXPECTED_DIGEST)."
     ;;
   service)
     cluster="${2:?cluster}"
@@ -51,7 +64,7 @@ case "$mode" in
     echo "$service runs the verified image ($EXPECTED_DIGEST)."
     ;;
   *)
-    echo "usage: verify-image.sh registry | service <cluster> <service>"
+    echo "usage: verify-image.sh exists <repository> | tag <repository> <tag> | service <cluster> <service>"
     exit 2
     ;;
 esac

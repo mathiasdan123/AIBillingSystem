@@ -77,10 +77,16 @@ const interpolate = (text: string, ctx: Ctx) =>
 const bare = (cond: string) => cond.trim().replace(/^\$\{\{([\s\S]*)\}\}$/, '$1');
 const usesStatusFunction = (cond: string) => /\b(success|failure|cancelled|always)\(\)/.test(cond);
 
-export interface StepRecord { job: string; name: string; ran: boolean; ok: boolean; output: string }
-export interface CallRecord { tool: 'aws' | 'curl'; job: string; service?: string; op?: string; flags?: Record<string, string[]>; method?: string; url?: string; data?: string | null }
+export interface StepRecord { job: string; name: string; ran: boolean; ok: boolean; output: string; role?: string }
+export interface CallRecord {
+  tool: 'aws' | 'curl' | 'skopeo'; job: string; role?: string | null; denied?: string;
+  service?: string; op?: string; flags?: Record<string, string[]>; positional?: string[];
+  method?: string; url?: string; data?: string | null; src?: string; dest?: string;
+  productionWouldPull?: string; productionTaskDefinition?: string;
+}
 export interface RunResult {
-  jobs: Record<string, { result: 'success' | 'failure' | 'skipped'; outputs: Record<string, string>; environment?: string }>;
+  jobs: Record<string, { result: 'success' | 'failure' | 'skipped'; outputs: Record<string, string>; environment?: string; roles: string[] }>;
+  finalState: any;
   steps: StepRecord[];
   calls: CallRecord[];
   summary: string;
@@ -98,6 +104,8 @@ export interface RunOptions {
   /** The commit a job's checkout lands on, when it should differ from `sha`. */
   shaByJob?: Record<string, string>;
   env?: Record<string, string>;
+  /** The run is cancelled once this job has finished. */
+  cancelAfter?: string;
 }
 
 export function runWorkflow(opts: RunOptions): RunResult {
@@ -117,9 +125,11 @@ export function runWorkflow(opts: RunOptions): RunResult {
     sha,
     actor: 'test-operator',
     run_id: '4242',
+    run_attempt: '1',
     event: { inputs: event === 'workflow_dispatch' ? { sha: '', skip_demo: 'false', ...(opts.inputs ?? {}) } : {} },
   };
-  const result: RunResult = { jobs: {}, steps: [], calls: [], summary: '', output: '' };
+  const result: RunResult = { jobs: {}, steps: [], calls: [], summary: '', output: '', finalState: null };
+  let cancelled = false;
   const needsCtx: Ctx = {};
 
   try {
@@ -131,29 +141,32 @@ export function runWorkflow(opts: RunOptions): RunResult {
       const status = {
         success: needed.every((r) => r === 'success'),
         failure: needed.some((r) => r === 'failure'),
-        cancelled: false,
+        cancelled,
         always: true,
       };
       let runs: boolean;
-      if (job.if === undefined) runs = status.success;
+      if (job.if === undefined) runs = status.success && !cancelled;
       else {
         const cond = bare(String(job.if));
         const value = evaluate(cond, { ...base, __status: status });
-        runs = Boolean(value) && value !== '' && (usesStatusFunction(cond) || status.success);
+        runs = Boolean(value) && value !== '' && (usesStatusFunction(cond) || (status.success && !cancelled));
       }
       if (!runs) {
-        result.jobs[jobName] = { result: 'skipped', outputs: {}, environment: job.environment };
+        result.jobs[jobName] = { result: 'skipped', outputs: {}, environment: job.environment, roles: [] };
         needsCtx[jobName] = { result: 'skipped', outputs: {} };
         continue;
       }
       if (opts.stub && jobName in opts.stub) {
-        result.jobs[jobName] = { result: opts.stub[jobName], outputs: {}, environment: job.environment };
+        result.jobs[jobName] = { result: opts.stub[jobName], outputs: {}, environment: job.environment, roles: [] };
         needsCtx[jobName] = { result: opts.stub[jobName], outputs: {} };
+        if (opts.cancelAfter === jobName) cancelled = true;
         continue;
       }
 
       const stepsCtx: Ctx = {};
       let failed = false;
+      let role = '';
+      const roles: string[] = [];
       for (const step of job.steps as any[]) {
         const name = step.name ?? step.uses ?? 'step';
         const stepStatus = { success: !failed, failure: failed, cancelled: false, always: true };
@@ -164,8 +177,13 @@ export function runWorkflow(opts: RunOptions): RunResult {
           const cond = bare(String(step.if));
           stepRuns = Boolean(evaluate(cond, ctx)) && (usesStatusFunction(cond) || !failed);
         }
+        if (stepRuns && String(step.uses ?? '').startsWith('aws-actions/configure-aws-credentials')) {
+          // The job now holds this role's credentials, replacing any earlier ones.
+          role = interpolate(String(step.with['role-to-assume']), ctx).split('/').pop() ?? '';
+          roles.push(role);
+        }
         if (!stepRuns || step.uses) {
-          result.steps.push({ job: jobName, name, ran: false, ok: true, output: '' });
+          result.steps.push({ job: jobName, name, ran: false, ok: true, output: '', role });
           continue;
         }
         const outputPath = path.join(work, `out-${jobName}-${result.steps.length}`);
@@ -179,6 +197,7 @@ export function runWorkflow(opts: RunOptions): RunResult {
           FAKE_STATE: statePath,
           FAKE_LOG: logPath,
           FAKE_JOB: jobName,
+          FAKE_ROLE: role,
           FAKE_GIT_SHA: opts.shaByJob?.[jobName] ?? sha,
           ...(opts.env ?? {}),
         };
@@ -188,7 +207,7 @@ export function runWorkflow(opts: RunOptions): RunResult {
         const proc = spawnSync('bash', ['-e', '-c', interpolate(String(step.run), ctx)], { cwd: work, env, encoding: 'utf8' });
         const output = `${proc.stdout ?? ''}${proc.stderr ?? ''}`;
         const ok = proc.status === 0;
-        result.steps.push({ job: jobName, name, ran: true, ok, output });
+        result.steps.push({ job: jobName, name, ran: true, ok, output, role });
         result.output += output;
         if (!ok) failed = true;
         if (step.id) {
@@ -204,11 +223,13 @@ export function runWorkflow(opts: RunOptions): RunResult {
       const outCtx: Ctx = { ...base, steps: stepsCtx, __status: { success: !failed, failure: failed, cancelled: false, always: true } };
       for (const [k, v] of Object.entries<any>(job.outputs ?? {})) outputs[k] = interpolate(String(v), outCtx);
       const jobResult = failed ? 'failure' : 'success';
-      result.jobs[jobName] = { result: jobResult, outputs, environment: job.environment };
+      result.jobs[jobName] = { result: jobResult, outputs, environment: job.environment, roles };
       needsCtx[jobName] = { result: jobResult, outputs };
+      if (opts.cancelAfter === jobName) cancelled = true;
     }
     result.calls = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     result.summary = fs.readFileSync(summaryPath, 'utf8');
+    result.finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

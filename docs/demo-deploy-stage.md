@@ -14,38 +14,62 @@ workflow deploys production exactly as it did before the stage existed.
 
 With the stage on:
 
-1. `build` builds the image once and records its digest.
-2. `deploy-demo`, on the demo environment only:
+1. **`build`** builds the image once into a *candidate* repository and
+   records its digest. Production's task definition does not reference that
+   repository, so nothing production can pull has changed.
+2. **`deploy-demo`**, on the demo environment only:
+   - confirms from configuration that production keeps the demo-only
+     switches off (nothing is sent to production);
    - checks that the demo service runs the demo task definition, with the
-     demo roles, demo-only secrets, its own security group, and the image
-     just built; if any check fails nothing is started;
-   - runs the guarded schema push (`npm run db:push:demo`), whose first
-     command is the application's own check that the database is the demo's;
-   - rolls the demo service and confirms its tasks run the built digest;
-   - smoke-tests the demo address: healthy, reports the commit being
-     deployed, reports itself as the demo environment, sample sign-in works,
-     sample patients present, no payer connection configured, and production
-     still answers 404 to the sample sign-in. It makes no AI request.
-3. `deploy` (production, still behind the `production` environment) starts
-   only if both jobs above succeeded. It does not build again. It confirms
-   the image tag still points at the verified digest before it touches
-   anything, runs the production migration and rollout as before, and
-   confirms production's tasks run that digest.
+     demo roles, demo-only secrets, its own security group, and an image
+     from the candidate repository; if any check fails nothing is started;
+   - registers a new revision of the **demo** task definition that names the
+     image by digest, so the tasks that follow cannot pull anything else;
+   - runs the guarded schema push (`npm run db:push:demo`) on that revision;
+     its first command is the application's own check that the database is
+     the demo's;
+   - points the demo service at that revision and confirms what it runs;
+   - smoke-tests the demo address with read-only requests: healthy, reports
+     the commit being deployed, reports itself as the demo environment, no
+     payer connection configured. It makes no AI request and does not sign
+     in. (A signed-in part exists behind `DEMO_SIGNED_IN_SMOKE_ENABLED` and
+     stays off for now.)
+3. **`deploy`** (production, behind the `production` environment) starts
+   only if both jobs above succeeded. Its first act is **promotion**: it
+   confirms the run is not stale (demo is still on the revision and digest
+   this run tested), copies that digest into the production repository
+   under a per-commit tag, confirms the copy has the same digest, and only
+   then repoints the tag production pulls, naming the digest so the registry
+   rejects anything else. The production migration and rollout then run as
+   before, and the job confirms production's tasks run that digest.
 
-A failed, cancelled or skipped demo stage never lets production start.
+Until promotion, a production task that restarts pulls the image production
+already had. A failed, cancelled or stale demo stage promotes nothing.
+
+The production task definition is not registered, replaced or selected by
+revision at any point.
+
+## Roles
+
+Each job uses its own role. The build role can only write candidates. The
+demo role can only act on the demo environment. Neither can roll, run or
+register anything for production or pass production's task roles. The
+promotion role can only be assumed from the `production` environment and
+can only read the candidate and write the image repository. The existing
+production deploy role is unchanged.
 
 ## Turning it on
 
-Prerequisites: the demo service, task definition, database and deploy
-permissions exist, and the demo address answers. Then set the repository
-variable `DEMO_DEPLOY_ENABLED` to `true`. The next deploy uses the stage.
-No code change is needed.
+Prerequisites: the candidate repository and build project, the three roles,
+the demo service, task definition and database exist, and the demo address
+answers. Then set the repository variable `DEMO_DEPLOY_ENABLED` to `true`.
+The next deploy uses the stage. No code change is needed.
 
 ## Turning it off
 
 Delete the variable or set it to anything other than `true`. The next deploy
-is production-only. Nothing else needs to change; the demo service keeps
-running whatever it last ran.
+is production-only, built and deployed the way it was before. Nothing else
+needs to change; the demo service keeps running whatever it last ran.
 
 ## Break-glass: `skip_demo`
 
@@ -58,29 +82,34 @@ the production job, and a line in the run summary naming who ran it.
 ## Rollback
 
 - **Of this stage:** turn the variable off (above). To remove it entirely,
-  revert the commit that added it; the production job's steps are unchanged
-  by it.
+  revert the commits that added it; the production job's own steps are
+  unchanged by it.
 - **Of a release:** as before. Re-run the workflow with the `sha` input set
   to the last good commit. With the stage on, that commit goes through demo
   first; tick `skip_demo` if demo is the thing that is broken.
-- **If the demo stage fails:** production has not been touched. Fix forward
-  or re-run. The demo service's deployment circuit breaker returns it to its
-  previous tasks when a rollout does not become healthy.
+- **Of a promotion:** each promotion prints the digest production pulled
+  before it and leaves a `release-<commit>` tag behind, so the previous
+  image can be identified exactly.
+- **If the demo stage fails:** production has not been touched.
 
-## Known limit
+## Known limits
 
-The build publishes the image under the tag production already uses, before
-the demo stage runs. A production task that is replaced on its own during
-that window (for example after a crash) starts on the new image ahead of its
-migration. That window existed before this stage; the stage makes it longer
-by the time the demo steps take.
+- After promotion and before the production migration finishes, a
+  production task that restarts on its own starts on the new image. That
+  window exists today between build and migration; it is now shorter,
+  because the build no longer happens inside it.
+- With the stage on, the image is built by the candidate build. The
+  separate migration-tooling image the production build also publishes is
+  not refreshed in that mode.
 
-## Monitoring cutover (staged, nothing repointed)
+## Monitoring (staged, nothing repointed)
 
 - `health-check.yml` has a second job, `demo-health-check`, that runs the
-  same smoke test against the demo address on the existing schedule. It is
-  off until the repository variable `DEMO_HEALTH_CHECK_ENABLED` is `true`.
-  The existing production job is unchanged.
+  same read-only check against the demo address on the existing schedule.
+  It is off until the repository variable `DEMO_HEALTH_CHECK_ENABLED` is
+  `true`. A failure shows as a failed run with a generic annotation; it
+  opens no issue and prints no address or response. The existing production
+  job is unchanged.
 - The hourly canary reads its target host from the `CANARY_TARGET_HOST`
   environment variable and accepts only the production and demo hosts.
   Unset, it checks what it always has. See `infra/canaries/README.md`.
@@ -88,5 +117,7 @@ by the time the demo steps take.
 ## Tests
 
 `server/__tests__/deployPipeline.test.ts` runs the workflow's own steps
-locally against fake `aws`, `curl` and `git` commands. Nothing in it reaches
-a network or a cloud account.
+locally against fake `aws`, `curl`, `git` and image-copy commands. The fakes
+enforce the role statements in
+`server/__tests__/fixtures/deployPipeline/policies.json`. Nothing in it
+reaches a network or a cloud account.

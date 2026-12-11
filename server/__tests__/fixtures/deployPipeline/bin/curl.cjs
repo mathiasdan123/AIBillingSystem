@@ -15,7 +15,7 @@ for (let i = 0; i < argv.length; i++) {
   else url = a;
 }
 method = method || (data !== null ? 'POST' : 'GET');
-fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'curl', job: process.env.FAKE_JOB, method, url, data }) + '\n');
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'curl', job: process.env.FAKE_JOB, role: process.env.FAKE_ROLE || null, method, url, data }) + '\n');
 const answer = state.http[`${method} ${url}`];
 if (answer && answer.transportError) process.exit(28);
 const status = answer ? answer.status : 404;

@@ -1,18 +1,23 @@
 /**
- * The deploy workflow, run locally against fake `aws`/`curl`/`git` commands
- * (fixtures/deployPipeline). Nothing here reaches a network, a cloud account
- * or a real database: every call lands in a log this file then reads.
+ * The deploy workflow, run locally against fake `aws`/`curl`/`git`/`skopeo`
+ * commands (fixtures/deployPipeline). Nothing here reaches a network, a
+ * cloud account or a real database: every call lands in a log this file
+ * then reads, together with a snapshot of what a production task starting
+ * at that moment would pull.
  *
  * What it pins:
  *  - demo stage off or unset: production deploys exactly as it did before
- *    the stage existed (same commands, same order, same environment gate)
- *  - demo stage on: one build; demo schema push, rollout and smoke test come
- *    first; production then deploys that same image
- *  - any demo failure leaves production untouched
+ *    the stage existed (same commands, same order, same role, same gate)
+ *  - demo stage on: one build into a candidate repository; the demo
+ *    migration and rollout run on a revision pinned to that digest; nothing
+ *    production can pull changes until, behind the production gate, that
+ *    exact digest is promoted
+ *  - failure, cancellation, mismatch or a stale run promotes nothing, also
+ *    when a production task restarts meanwhile
+ *  - the build and demo roles cannot write to production; the fakes enforce
+ *    the role statements in fixtures/deployPipeline/policies.json
  *  - the manual bypass works only on a manual run and is recorded
- *  - commit and image-digest checks
- *  - the demo schema push is refused, before anything starts, unless it is
- *    aimed at the demo's own task definition and database secret
+ *  - the demo check never posts a sign-in to production and opens no issue
  */
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
@@ -20,67 +25,99 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
-import { runWorkflow, REPO_ROOT, type CallRecord, type RunOptions } from './fixtures/deployPipeline/workflowRunner';
+import { runWorkflow, REPO_ROOT, type CallRecord, type RunOptions, type RunResult } from './fixtures/deployPipeline/workflowRunner';
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'deployPipeline');
+const BIN = path.join(FIXTURES, 'bin');
+const SCRIPTS = path.join(REPO_ROOT, 'scripts', 'deploy');
 const WORKFLOW = path.join(REPO_ROOT, '.github', 'workflows', 'deploy.yml');
 const BEFORE = path.join(FIXTURES, 'deploy.before.yml');
 const HEALTH = path.join(REPO_ROOT, '.github', 'workflows', 'health-check.yml');
 const HEALTH_BEFORE = path.join(FIXTURES, 'health-check.before.yml');
+const POLICIES = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'policies.json'), 'utf8'));
 
 const SHA = 'c'.repeat(40);
-const BUILT = `sha256:${'a'.repeat(64)}`;
-const OLD = `sha256:${'0'.repeat(64)}`;
+const BUILT = `sha256:${'a'.repeat(64)}`; // what this run builds
+const OLD = `sha256:${'0'.repeat(64)}`; // what production pulls before the run
+const PREV = `sha256:${'9'.repeat(64)}`; // what demo ran before the run
 const OTHER = `sha256:${'e'.repeat(64)}`;
-const workflowEnv = (yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any).env as Record<string, string>;
-const PROD = workflowEnv.PROD_URL;
-const DEMO = workflowEnv.DEMO_URL;
-const ACCOUNT = '000000000000';
-const PROD_TD = `arn:aws:ecs:us-east-1:${ACCOUNT}:task-definition/therapybill-app:7`;
-const DEMO_TD = `arn:aws:ecs:us-east-1:${ACCOUNT}:task-definition/${workflowEnv.DEMO_TASK_FAMILY}:3`;
-const demoSecret = (name: string) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${workflowEnv.DEMO_SECRET_PREFIX}${name}-AbCdEf`;
+const doc = yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any;
+const E = doc.env as Record<string, string>;
+const PROD = E.PROD_URL;
+const DEMO = E.DEMO_URL;
+const ACCOUNT = '773320320189';
+const TD = `arn:aws:ecs:us-east-1:${ACCOUNT}:task-definition/`;
+const PROD_TD = `${TD}therapybill-app:7`;
+const DEMO_TD = `${TD}${E.DEMO_TASK_FAMILY}:3`;
+const PINNED_TD = `${TD}${E.DEMO_TASK_FAMILY}:4`;
+const PROD_SVC = 'therapybill-service';
+const DEMO_SVC = E.DEMO_ECS_SERVICE;
+const CAND = E.CANDIDATE_ECR_REPOSITORY;
+const PRODREPO = E.ECR_REPOSITORY;
+const BUILD_ROLE = E.BUILD_ROLE_ARN.split('/').pop()!;
+const DEMO_ROLE = E.DEMO_DEPLOY_ROLE_ARN.split('/').pop()!;
+const PROMOTE_ROLE = E.PROMOTE_ROLE_ARN.split('/').pop()!;
+const PROD_ROLE = E.ROLE_ARN.split('/').pop()!;
+const role = (name: string) => `arn:aws:iam::${ACCOUNT}:role/${name}`;
+const demoSecret = (name: string) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${E.DEMO_SECRET_PREFIX}${name}-AbCdEf`;
 const prodSecret = (name: string) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:therapybill/${name}-AbCdEf`;
 
 const patients = (n: number) => Array.from({ length: n }, (_v, i) => ({ id: i + 1 }));
 const INDEX = '<html><body><div id="root"></div><script src="/assets/index-abc.js"></script></body></html>';
 
-/** A healthy fake world: production live on an old image, demo environment present. */
+/** A healthy fake world: production on an old image, demo on an earlier candidate. */
 function world() {
   return {
-    codebuild: { status: 'SUCCEEDED', digest: BUILT },
-    ecr: { latest: OLD },
+    codebuild: {
+      'therapybill-build': { status: 'SUCCEEDED', digest: BUILT, repository: PRODREPO, defaultTag: 'latest' },
+      [E.CANDIDATE_CODEBUILD_PROJECT]: { status: 'SUCCEEDED', digest: BUILT, repository: CAND },
+    } as Record<string, any>,
+    ecr: {
+      [PRODREPO]: { tags: { latest: OLD } as Record<string, string>, digests: [OLD] },
+      [CAND]: { tags: {} as Record<string, string>, digests: [PREV] },
+    } as Record<string, any>,
     builds: 0,
     services: {
-      'therapybill-service': {
+      [PROD_SVC]: {
         taskDefinition: PROD_TD,
         networkConfiguration: { awsvpcConfiguration: { subnets: ['subnet-a', 'subnet-b'], securityGroups: ['sg-prod-app'], assignPublicIp: 'DISABLED' } },
         runningDigests: [OLD, OLD],
       },
-      [workflowEnv.DEMO_ECS_SERVICE]: {
+      [DEMO_SVC]: {
         taskDefinition: DEMO_TD,
         networkConfiguration: { awsvpcConfiguration: { subnets: ['subnet-a', 'subnet-b'], securityGroups: ['sg-demo-app'], assignPublicIp: 'DISABLED' } },
-        runningDigests: [OLD],
+        runningDigests: [PREV],
       },
     } as Record<string, any>,
     taskDefs: {
       [PROD_TD]: {
-        executionRoleArn: `arn:aws:iam::${ACCOUNT}:role/therapybill-ecs-execution-role`,
-        taskRoleArn: `arn:aws:iam::${ACCOUNT}:role/therapybill-ecs-task-role`,
-        containerDefinitions: [{ name: 'therapybill-app', image: workflowEnv.IMAGE_URI, environment: [{ name: 'NODE_ENV', value: 'production' }], secrets: [{ name: 'DATABASE_URL', valueFrom: prodSecret('database-url') }] }],
+        family: 'therapybill-app',
+        executionRoleArn: role('therapybill-ecs-execution-role'),
+        taskRoleArn: role('therapybill-ecs-task-role'),
+        containerDefinitions: [{
+          name: 'therapybill-app', image: `${E.PROD_IMAGE_REPOSITORY_URI}:latest`,
+          environment: [{ name: 'NODE_ENV', value: 'production' }, { name: 'DEMO_LOGIN_ENABLED', value: 'false' }],
+          secrets: [{ name: 'DATABASE_URL', valueFrom: prodSecret('database-url') }],
+        }],
       },
       [DEMO_TD]: {
-        executionRoleArn: `arn:aws:iam::${ACCOUNT}:role/${workflowEnv.DEMO_EXECUTION_ROLE}`,
-        taskRoleArn: `arn:aws:iam::${ACCOUNT}:role/${workflowEnv.DEMO_TASK_ROLE}`,
+        family: E.DEMO_TASK_FAMILY,
+        revision: 3,
+        status: 'ACTIVE',
+        executionRoleArn: role(E.DEMO_EXECUTION_ROLE),
+        taskRoleArn: role(E.DEMO_TASK_ROLE),
         containerDefinitions: [{
           name: 'therapybill-demo-app',
-          image: workflowEnv.IMAGE_URI,
+          image: `${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${PREV}`,
           environment: [{ name: 'DEMO_ENVIRONMENT', value: 'true' }, { name: 'DEMO_DATABASE_HOST', value: 'demo-db.invalid' }],
           secrets: [{ name: 'DATABASE_URL', valueFrom: demoSecret('database-url') }, { name: 'SESSION_SECRET', valueFrom: demoSecret('session-secret') }],
         }],
       },
     } as Record<string, any>,
     runTask: {} as Record<string, any>,
-    afterRollout: {} as Record<string, any>,
+    register: {} as Record<string, any>,
+    copy: {} as Record<string, any>,
+    meanwhile: {} as Record<string, any>,
     http: {
       [`GET ${PROD}/api/health`]: { status: 200, body: { status: 'healthy', release: SHA, environment: 'production', demo: false } },
       [`GET ${PROD}/`]: { status: 200, body: INDEX },
@@ -104,28 +141,35 @@ const run = (o: Partial<RunOptions> & { state?: World } = {}) =>
   runWorkflow({ workflow: WORKFLOW, stub: { verify: 'success' }, state: world(), sha: SHA, ...o });
 const ENABLED = { DEMO_DEPLOY_ENABLED: 'true' };
 
-const sig = (c: CallRecord) =>
-  c.tool === 'aws'
-    ? `aws ${c.service} ${c.op} ${JSON.stringify(c.flags)}`
-    : `curl ${c.method} ${c.url}`;
-const touchesDemo = (c: CallRecord) => JSON.stringify(c).includes('demo');
-const mutations = (calls: CallRecord[]) =>
-  calls.filter((c) => c.tool === 'aws' && ['run-task', 'update-service', 'start-build', 'cp'].includes(c.op!));
-const target = (c: CallRecord) => c.flags?.service?.[0] ?? c.flags?.['task-definition']?.[0] ?? c.op;
-const productionUntouched = (calls: CallRecord[]) => {
-  expect(calls.filter((c) => c.job === 'deploy')).toEqual([]);
-  expect(mutations(calls).filter((c) => c.flags?.service?.[0] === 'therapybill-service' || c.flags?.['task-definition']?.[0] === PROD_TD)).toEqual([]);
-};
+const sig = (c: CallRecord) => (c.tool === 'aws' ? `aws ${c.service} ${c.op} ${JSON.stringify(c.flags)}` : `${c.tool} ${c.method} ${c.url}`);
+const touchesDemoOrCandidate = (c: CallRecord) => /demo|candidate/.test(JSON.stringify({ ...c, role: null }));
+const WRITES = ['cp', 'start-build', 'register-task-definition', 'run-task', 'update-service', 'put-image'];
+const writes = (calls: CallRecord[]) => calls.filter((c) => c.tool === 'skopeo' || (c.tool === 'aws' && WRITES.includes(c.op!)));
+const label = (c: CallRecord) =>
+  c.tool === 'skopeo' ? `${c.job}:copy` : `${c.job}:${c.op}:${c.flags?.service?.[0] ?? c.flags?.['task-definition']?.[0] ?? c.flags?.['repository-name']?.[0] ?? c.flags?.['project-name']?.[0] ?? ''}`;
+
+/** Nothing production runs, pulls or is configured with has changed. */
+function productionUntouched(r: RunResult) {
+  expect(r.calls.filter((c) => c.job === 'deploy')).toEqual([]);
+  expect(r.calls.filter((c) => c.role === PROMOTE_ROLE || c.role === PROD_ROLE)).toEqual([]);
+  const s = r.finalState;
+  expect(s.ecr[PRODREPO]).toEqual({ tags: { latest: OLD }, digests: [OLD] });
+  expect(s.services[PROD_SVC].taskDefinition).toBe(PROD_TD);
+  expect(s.services[PROD_SVC].runningDigests).toEqual([OLD, OLD]);
+  expect(s.taskDefs[PROD_TD]).toEqual(world().taskDefs[PROD_TD]);
+  expect(Object.keys(s.taskDefs).filter((a) => a.includes('/therapybill-app:'))).toEqual([PROD_TD]);
+  for (const c of r.calls) if (c.tool !== 'curl') expect(c.productionWouldPull).toBe(OLD);
+}
 
 describe('demo stage off or unset: production-only, unchanged', () => {
   const before = runWorkflow({ workflow: BEFORE, stub: { verify: 'success' }, state: world(), sha: SHA });
 
   it('the fixture of the previous workflow deploys production (sanity)', () => {
     expect(before.jobs.deploy.result).toBe('success');
-    expect(mutations(before.calls).map((c) => c.op)).toEqual(['cp', 'start-build', 'run-task', 'update-service']);
+    expect(writes(before.calls).map((c) => c.op)).toEqual(['cp', 'start-build', 'run-task', 'update-service']);
   });
 
-  for (const [label, vars] of [
+  for (const [name, vars] of [
     ['unset', {}],
     ['empty', { DEMO_DEPLOY_ENABLED: '' }],
     ['false', { DEMO_DEPLOY_ENABLED: 'false' }],
@@ -134,45 +178,62 @@ describe('demo stage off or unset: production-only, unchanged', () => {
     ['yes', { DEMO_DEPLOY_ENABLED: 'yes' }],
     ['" true" (padded)', { DEMO_DEPLOY_ENABLED: ' true' }],
   ] as const) {
-    it(`DEMO_DEPLOY_ENABLED ${label}: same commands in the same order as before, nothing aimed at demo`, () => {
+    it(`DEMO_DEPLOY_ENABLED ${name}: same commands in the same order as before, with the same single role`, () => {
       const r = run({ vars: { ...vars } });
       expect(r.jobs.plan.outputs).toEqual({ demo: 'false', demo_enabled: 'false', skip_demo_used: 'false' });
       expect(r.jobs.build.result).toBe('skipped');
       expect(r.jobs['deploy-demo'].result).toBe('skipped');
       expect(r.jobs.deploy.result).toBe('success');
       expect(r.jobs.deploy.environment).toBe('production');
+      expect(r.jobs.deploy.roles).toEqual([PROD_ROLE]);
       expect(r.calls.map(sig)).toEqual(before.calls.map(sig));
-      expect(r.calls.filter(touchesDemo)).toEqual([]);
+      expect(r.calls.filter(touchesDemoOrCandidate)).toEqual([]);
       expect(r.calls.every((c) => c.job === 'deploy')).toBe(true);
+      expect(r.finalState).toEqual(before.finalState);
     });
   }
 
   it('every production step of the previous workflow is still there, byte for byte, in the same order', () => {
     const was = (yaml.load(fs.readFileSync(BEFORE, 'utf8')) as any).jobs.deploy;
-    const now = (yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any).jobs.deploy;
-    const strip = (s: any) => ({ name: s.name, id: s.id, uses: s.uses, with: s.with, run: s.run });
+    const now = doc.jobs.deploy;
+    const strip = (s: any) => ({ name: s.name, id: s.id, uses: s.uses, with: s.with, run: s.run, env: s.env });
     const kept = now.steps.filter((s: any) => was.steps.some((w: any) => w.name === s.name));
     expect(kept.map(strip)).toEqual(was.steps.map(strip));
     expect(now.environment).toBe(was.environment);
     expect(now['timeout-minutes']).toBe(was['timeout-minutes']);
     // Steps added for the demo stage run only when it is on (or record the bypass).
     const added = now.steps.filter((s: any) => !was.steps.some((w: any) => w.name === s.name));
-    for (const s of added) expect(String(s.if)).toMatch(/needs\.plan\.outputs\.(demo == 'true'|skip_demo_used == 'true')/);
+    for (const s of added) expect(String(s.if)).toMatch(/^needs\.plan\.outputs\.(demo == 'true'|skip_demo_used == 'true')$/);
     // The only condition added to an existing step switches off the in-job build when the stage is on.
-    for (const s of kept.filter((k: any) => k.if !== undefined)) expect(s.if).toBe("needs.plan.outputs.demo != 'true'");
+    const conditioned = kept.filter((k: any) => k.if !== undefined);
+    expect(conditioned.map((s: any) => s.name)).toEqual(['Build source.zip with embedded SHA', 'Upload to S3', 'Trigger CodeBuild and wait']);
+    for (const s of conditioned) expect(s.if).toBe("needs.plan.outputs.demo != 'true'");
+  });
+
+  it('production\'s build spec is untouched and the candidate build spec cannot write to the production repository', () => {
+    const candidate = fs.readFileSync(path.join(REPO_ROOT, 'buildspec.candidate.yml'), 'utf8');
+    const pushes = candidate.split('\n').filter((l) => /docker push|docker tag .*\$ECR_REPO/.test(l));
+    expect(pushes.length).toBeGreaterThan(0);
+    for (const l of pushes) expect(l).toContain('$ECR_REPO:$IMAGE_TAG');
+    expect((yaml.load(candidate) as any).env.variables.ECR_REPO).toBe(E.CANDIDATE_IMAGE_REPOSITORY_URI);
+    // every registry path names the candidate repository; the production tag is never written
+    const registryPaths = candidate.match(/amazonaws\.com\/[A-Za-z0-9_-]+/g) ?? [];
+    expect(registryPaths.length).toBeGreaterThan(0);
+    for (const p of registryPaths) expect(p.endsWith('/therapybill-app-candidate')).toBe(true);
+    expect(candidate).not.toContain(':latest');
+    expect(candidate).not.toContain(':migrate');
   });
 
   it('triggers, concurrency and permissions are unchanged; the only new input is skip_demo, off by default', () => {
     const was = yaml.load(fs.readFileSync(BEFORE, 'utf8')) as any;
-    const now = yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any;
     const on = (d: any) => d.on ?? d.true;
-    expect(on(now).push).toEqual(on(was).push);
-    expect(now.concurrency).toEqual(was.concurrency);
-    expect(now.permissions).toEqual(was.permissions);
-    const { skip_demo, ...rest } = on(now).workflow_dispatch.inputs;
+    expect(on(doc).push).toEqual(on(was).push);
+    expect(doc.concurrency).toEqual(was.concurrency);
+    expect(doc.permissions).toEqual(was.permissions);
+    const { skip_demo, ...rest } = on(doc).workflow_dispatch.inputs;
     expect(rest).toEqual(on(was).workflow_dispatch.inputs);
     expect(skip_demo).toMatchObject({ type: 'boolean', default: false, required: false });
-    for (const [k, v] of Object.entries(was.env)) expect(now.env[k]).toBe(v);
+    for (const [k, v] of Object.entries(was.env)) expect(doc.env[k]).toBe(v);
   });
 
   it('a failed verify job stops everything, as before', () => {
@@ -182,114 +243,218 @@ describe('demo stage off or unset: production-only, unchanged', () => {
   });
 });
 
-describe('demo stage on: build once, demo first, then production on the same image', () => {
+describe('demo stage on: one candidate build, pinned on demo, then exactly that digest promoted', () => {
   const r = run({ vars: ENABLED });
 
-  it('all jobs succeed and production still goes through its environment gate', () => {
+  it('all jobs succeed; each uses its own role; production still goes through its environment gate', () => {
     expect(Object.fromEntries(Object.entries(r.jobs).map(([k, v]) => [k, v.result]))).toEqual({
       verify: 'success', plan: 'success', build: 'success', 'deploy-demo': 'success', deploy: 'success',
     });
+    expect(r.jobs.build.roles).toEqual([BUILD_ROLE]);
+    expect(r.jobs['deploy-demo'].roles).toEqual([DEMO_ROLE]);
+    expect(r.jobs.deploy.roles).toEqual([PROMOTE_ROLE, PROD_ROLE, PROMOTE_ROLE]);
     expect(r.jobs.deploy.environment).toBe('production');
     expect(r.jobs.build.environment).toBeUndefined();
-    expect(r.jobs.build.outputs).toMatchObject({ sha: SHA, digest: BUILT });
+    expect(r.jobs['deploy-demo'].environment).toBeUndefined();
+    expect(r.jobs.build.outputs).toEqual({ sha: SHA, digest: BUILT });
+    expect(r.jobs['deploy-demo'].outputs).toEqual({ task_definition: PINNED_TD });
+    expect(r.calls.filter((c) => c.denied)).toEqual([]); // the proposed role statements are sufficient
   });
 
-  it('the image is built exactly once, and not by the production job', () => {
+  it('the image is built once, by the candidate project, into the candidate repository under a per-run tag', () => {
     const builds = r.calls.filter((c) => c.op === 'start-build');
-    expect(builds.map((c) => c.job)).toEqual(['build']);
+    expect(builds.length).toBe(1);
+    expect(builds[0].job).toBe('build');
+    expect(builds[0].flags!['project-name']).toEqual([E.CANDIDATE_CODEBUILD_PROJECT]);
+    const tag = `c-${SHA}-4242-1`;
+    expect(builds[0].flags!['environment-variables-override']).toEqual([`name=IMAGE_TAG,value=${tag},type=PLAINTEXT`]);
+    expect(builds[0].flags!['source-location-override']).toEqual([`${E.S3_BUCKET}/candidates/${tag}.zip`]);
+    const uploads = r.calls.filter((c) => c.op === 'cp');
+    expect(uploads.map((c) => c.positional![1])).toEqual([`s3://${E.S3_BUCKET}/candidates/${tag}.zip`]);
+    expect(r.finalState.ecr[CAND].tags[tag]).toBe(BUILT);
     expect(r.calls.filter((c) => c.job === 'deploy' && ['cp', 'start-build', 'batch-get-builds'].includes(c.op!))).toEqual([]);
   });
 
-  it('order: build, demo schema push, demo rollout, demo smoke, and only then anything on production', () => {
-    expect(mutations(r.calls).map((c) => `${c.job}:${c.op}:${target(c)}`)).toEqual([
-      'build:cp:cp',
-      'build:start-build:start-build',
-      `deploy-demo:run-task:${DEMO_TD}`,
-      `deploy-demo:update-service:${workflowEnv.DEMO_ECS_SERVICE}`,
+  it('order of every write: candidate build, pin, demo push, demo rollout; then, in the production job, copy, repoint, production push, production rollout', () => {
+    expect(writes(r.calls).map(label)).toEqual([
+      'build:cp:',
+      `build:start-build:${E.CANDIDATE_CODEBUILD_PROJECT}`,
+      'deploy-demo:register-task-definition:',
+      `deploy-demo:run-task:${PINNED_TD}`,
+      `deploy-demo:update-service:${DEMO_SVC}`,
+      'deploy:copy',
+      `deploy:put-image:${PRODREPO}`,
       `deploy:run-task:${PROD_TD}`,
-      'deploy:update-service:therapybill-service',
+      `deploy:update-service:${PROD_SVC}`,
     ]);
-    const firstProd = r.calls.findIndex((c) => c.job === 'deploy');
-    const lastDemoSmoke = r.calls.map((c) => c.job === 'deploy-demo' && c.tool === 'curl').lastIndexOf(true);
-    expect(lastDemoSmoke).toBeGreaterThan(0);
-    expect(firstProd).toBeGreaterThan(lastDemoSmoke);
   });
 
-  it('the demo schema push runs the guarded command on the demo task definition with the demo network settings', () => {
+  it('the image is pinned by digest BEFORE the demo migration task and the demo rollout start', () => {
+    const register = r.calls.find((c) => c.op === 'register-task-definition')!;
+    const input = JSON.parse(register.flags!['cli-input-json'][0]);
+    expect(input.family).toBe(E.DEMO_TASK_FAMILY);
+    expect(input.containerDefinitions[0].image).toBe(`${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}`);
+    expect(input.executionRoleArn).toBe(role(E.DEMO_EXECUTION_ROLE));
+    expect(input.taskRoleArn).toBe(role(E.DEMO_TASK_ROLE));
+    // everything else is carried over from the revision demo was on
+    const { image: _i, ...restNow } = input.containerDefinitions[0];
+    const { image: _j, ...restWas } = world().taskDefs[DEMO_TD].containerDefinitions[0];
+    expect(restNow).toEqual(restWas);
+    for (const k of ['taskDefinitionArn', 'revision', 'status']) expect(input[k]).toBeUndefined();
+
+    const order = r.calls.map((c) => c.op);
+    expect(order.indexOf('register-task-definition')).toBeLessThan(order.indexOf('run-task'));
+    const migrate = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'run-task')!;
+    expect(migrate.flags!['task-definition']).toEqual([PINNED_TD]);
+    const rollout = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'update-service')!;
+    expect(rollout.flags!['task-definition']).toEqual([PINNED_TD]);
+    expect(rollout.flags!['force-new-deployment']).toBeUndefined();
+    expect(r.finalState.migrations[PINNED_TD]).toBe(BUILT);
+    expect(r.finalState.services[DEMO_SVC].taskDefinition).toBe(PINNED_TD);
+  });
+
+  it('the demo schema push runs the guarded command with the demo network settings; production\'s is unchanged', () => {
     const demo = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'run-task')!;
     const overrides = JSON.parse(demo.flags!.overrides[0]);
     expect(overrides.containerOverrides[0].command).toEqual(['sh', '-c', 'npm run db:push:demo -- --force']);
-    expect(overrides.containerOverrides[0].name).toBe('therapybill-demo-app');
     expect(JSON.parse(demo.flags!['network-configuration'][0]).awsvpcConfiguration.securityGroups).toEqual(['sg-demo-app']);
-    expect(demo.flags!['started-by'][0]).toBe('github-deploy-demo-migrate-4242');
-    // Production's migration command is the one it has always been.
     const prod = r.calls.find((c) => c.job === 'deploy' && c.op === 'run-task')!;
-    const prodCommand = JSON.parse(prod.flags!.overrides[0]).containerOverrides[0].command[2];
-    expect(prodCommand).toBe('node -e "$SOAP_DRAFT_DEDUPE_JS" && npm run db:push -- --force');
+    expect(JSON.parse(prod.flags!.overrides[0]).containerOverrides[0].command[2]).toBe('node -e "$SOAP_DRAFT_DEDUPE_JS" && npm run db:push -- --force');
     expect(JSON.parse(prod.flags!['network-configuration'][0]).awsvpcConfiguration.securityGroups).toEqual(['sg-prod-app']);
   });
 
-  it('production checks the registry tag before it starts and its running tasks after rollout', () => {
-    const prod = r.calls.filter((c) => c.job === 'deploy' && c.tool === 'aws').map((c) => c.op);
-    expect(prod.indexOf('describe-images')).toBeGreaterThanOrEqual(0);
-    expect(prod.indexOf('describe-images')).toBeLessThan(prod.indexOf('run-task'));
-    expect(prod.indexOf('list-tasks')).toBeGreaterThan(prod.indexOf('update-service'));
-    expect(r.output).toContain(`therapybill-service runs the verified image (${BUILT})`);
-    expect(r.output).toContain(`${workflowEnv.DEMO_ECS_SERVICE} runs the verified image (${BUILT})`);
+  it('nothing production can pull or run changes before the promotion step, which runs under the gated role', () => {
+    const repoint = r.calls.findIndex((c) => c.op === 'put-image');
+    expect(repoint).toBeGreaterThan(0);
+    r.calls.forEach((c, i) => {
+      if (c.tool === 'curl') return;
+      // each entry records what production would pull just BEFORE that call
+      expect(c.productionWouldPull).toBe(i <= repoint ? OLD : BUILT);
+      expect(c.productionTaskDefinition).toBe(PROD_TD);
+    });
+    for (const c of r.calls.filter((x) => x.job === 'build' || x.job === 'deploy-demo')) expect([BUILD_ROLE, DEMO_ROLE]).toContain(c.role);
+    expect(r.calls[repoint]).toMatchObject({ job: 'deploy', role: PROMOTE_ROLE });
   });
 
-  it('no task definition is registered or chosen by revision: both services roll in place', () => {
-    expect(r.calls.filter((c) => /register|deregister/.test(c.op ?? ''))).toEqual([]);
-    for (const c of r.calls.filter((x) => x.op === 'update-service')) {
-      expect(Object.keys(c.flags!).sort()).toEqual(['cluster', 'force-new-deployment', 'output', 'query', 'service'].filter((k) => k in c.flags!).sort());
-      expect(c.flags!['task-definition']).toBeUndefined();
-    }
+  it('what is promoted is exactly the digest that was built, migrated with, rolled to demo and smoke-tested', () => {
+    const copy = r.calls.find((c) => c.tool === 'skopeo')!;
+    expect(copy).toMatchObject({ src: `${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}`, dest: `${E.PROD_IMAGE_REPOSITORY_URI}:release-${SHA}`, preserve: true, role: PROMOTE_ROLE });
+    const put = r.calls.find((c) => c.op === 'put-image')!;
+    expect(put.flags).toMatchObject({ 'repository-name': [PRODREPO], 'image-tag': ['latest'], 'image-digest': [BUILT], 'image-manifest': [`manifest-of:${BUILT}`] });
+    const s = r.finalState;
+    expect(s.ecr[PRODREPO].tags).toEqual({ latest: BUILT, [`release-${SHA}`]: BUILT });
+    expect(s.migrations[PINNED_TD]).toBe(BUILT);
+    expect(s.services[DEMO_SVC].runningDigests).toEqual([BUILT]);
+    expect(s.services[PROD_SVC].runningDigests).toEqual([BUILT, BUILT]);
+    expect(r.summary).toContain(`| Tested and promoted image | ${BUILT} |`);
+    expect(r.summary).toContain(`| Previous production image | ${OLD} |`); // the rollback target is on record
+    expect(r.jobs.deploy.result).toBe('success');
   });
 
-  it('the demo smoke test signs in to demo only, reads only, and never touches an AI route', () => {
+  it('production\'s task definition is never registered, replaced or selected by revision', () => {
+    const registered = r.calls.filter((c) => c.op === 'register-task-definition').map((c) => JSON.parse(c.flags!['cli-input-json'][0]).family);
+    expect(registered).toEqual([E.DEMO_TASK_FAMILY]);
+    const prodRoll = r.calls.find((c) => c.op === 'update-service' && c.flags!.service[0] === PROD_SVC)!;
+    expect(prodRoll.flags!['task-definition']).toBeUndefined();
+    expect(prodRoll.flags!['force-new-deployment']).toBeDefined();
+    expect(r.finalState.services[PROD_SVC].taskDefinition).toBe(PROD_TD);
+    expect(r.finalState.taskDefs[PROD_TD]).toEqual(world().taskDefs[PROD_TD]);
+  });
+
+  it('the demo smoke test only reads: no sign-in anywhere, one GET of production health, no AI route', () => {
     const smoke = r.calls.filter((c) => c.job === 'deploy-demo' && c.tool === 'curl').map((c) => `${c.method} ${c.url}`);
     expect(smoke).toEqual([
-      `GET ${DEMO}/api/health`, `GET ${DEMO}/`, `GET ${DEMO}/api/auth/user`, `GET ${DEMO}/api/health/data`,
-      `POST ${DEMO}/api/demo-login`, `GET ${DEMO}/api/patients`, `POST ${PROD}/api/demo-login`,
+      `GET ${DEMO}/api/health`, `GET ${DEMO}/`, `GET ${DEMO}/api/auth/user`, `GET ${DEMO}/api/health/data`, `GET ${PROD}/api/health`,
     ]);
-    expect(r.calls.filter((c) => c.tool === 'curl' && /assistant|ai\/|soap|generate/i.test(c.url!))).toEqual([]);
+    expect(r.calls.filter((c) => c.tool === 'curl' && c.method !== 'GET')).toEqual([]);
+    expect(r.calls.filter((c) => c.tool === 'curl' && /assistant|ai\/|soap|generate|demo-login/i.test(c.url!))).toEqual([]);
+    expect(r.output).toContain('· signed-in checks: off');
+  });
+
+  it('a re-run after promotion copies nothing and still ends on the tested digest', () => {
+    const state = world();
+    state.ecr[PRODREPO] = { tags: { latest: BUILT }, digests: [OLD, BUILT] };
+    const again = run({ vars: ENABLED, state });
+    expect(again.jobs.deploy.result).toBe('success');
+    expect(again.calls.filter((c) => c.tool === 'skopeo' || c.op === 'put-image')).toEqual([]);
+    expect(again.output).toContain('Production already pulls the tested image');
   });
 });
 
-describe('a failed demo stage never lets production start', () => {
-  const cases: Array<[string, (w: World) => void, RegExp]> = [
-    ['the image build fails', (w) => { w.codebuild.status = 'FAILED'; }, /image build did not succeed/],
-    ['the demo schema push exits non-zero (its own check refused the database)', (w) => { w.runTask[workflowEnv.DEMO_TASK_FAMILY] = { exitCode: 1 }; }, /demo migration failed or was refused/],
-    ['the demo schema push ran on a different image', (w) => { w.runTask[workflowEnv.DEMO_TASK_FAMILY] = { imageDigest: OTHER }; }, /image other than the one this run verified/],
-    ['the demo schema push task does not start', (w) => { w.runTask[workflowEnv.DEMO_TASK_FAMILY] = { startFails: true }; }, /did not start/],
-    ['the demo rollout fails', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].updateFails = true; }, /update failed/],
-    ['the demo service ends up on another image', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].rolloutKeepsOldImage = true; }, /not running only the image this run verified/],
-    ['demo reports a different commit', (w) => { w.http[`GET ${DEMO}/api/health`].body.release = 'd'.repeat(40); }, /expected c{40}/],
-    ['demo reports an unknown commit', (w) => { w.http[`GET ${DEMO}/api/health`].body.release = 'unknown'; }, /expected c{40}/],
-    ['demo does not report itself as the demo environment', (w) => { Object.assign(w.http[`GET ${DEMO}/api/health`].body, { environment: 'production', demo: false }); }, /does not report itself as the demo environment/],
+describe('a failed or cancelled demo stage promotes nothing', () => {
+  const healthBody = (w: World) => w.http[`GET ${DEMO}/api/health`].body;
+  const prodEnv = (w: World) => w.taskDefs[PROD_TD].containerDefinitions[0].environment;
+  const cases: Array<[string, (w: World) => void, RegExp, Record<string, string>?]> = [
+    ['the image build fails', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].status = 'FAILED'; }, /image build did not succeed/],
+    ['the pinned revision cannot be registered', (w) => { w.register.fails = true; }, /could not be registered/],
+    ['the registered revision is not pinned to the built digest', (w) => { w.register.dropsPin = true; }, /not pinned to the built image/],
+    ['the demo schema push exits non-zero (its own check refused the database)', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { exitCode: 1 }; }, /demo migration failed or was refused/],
+    ['the demo schema push ran on a different image', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { imageDigest: OTHER }; }, /image other than the one this run built/],
+    ['the demo schema push task does not start', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { startFails: true }; }, /did not start/],
+    ['the demo rollout fails', (w) => { w.services[DEMO_SVC].updateFails = true; }, /update failed/],
+    ['the demo rollout is rolled back by the service', (w) => { w.services[DEMO_SVC].circuitBreakerRollsBack = true; }, /did not stay on the pinned revision/],
+    ['the demo service ends up on another image', (w) => { w.services[DEMO_SVC].rolloutKeepsOldImage = true; }, /not running only the image this run verified/],
+    ['demo reports a different commit', (w) => { healthBody(w).release = 'd'.repeat(40); }, /✗ does not run the commit this run built/],
+    ['demo reports an unknown commit', (w) => { healthBody(w).release = 'unknown'; }, /✗ does not run the commit this run built/],
+    ['demo does not report itself as the demo environment', (w) => { Object.assign(healthBody(w), { environment: 'production', demo: false }); }, /✗ does not report itself as the demo environment/],
     ['demo is unhealthy', (w) => { w.http[`GET ${DEMO}/api/health`] = { status: 503, body: { status: 'degraded', release: SHA, environment: 'demo', demo: true } }; }, /✗ health/],
-    ['demo is unreachable', (w) => { for (const k of Object.keys(w.http)) if (k.includes(DEMO)) w.http[k] = { transportError: true }; }, /✗ health \(HTTP 000\)/],
-    ['demo sample sign-in fails', (w) => { w.http[`POST ${DEMO}/api/demo-login`] = { status: 500, body: {} }; }, /✗ sample account sign-in/],
-    ['demo has too few sample patients', (w) => { w.http[`GET ${DEMO}/api/patients`].body = patients(5); }, /expected at least 6/],
+    ['demo is unreachable', (w) => { for (const k of Object.keys(w.http)) if (k.includes(DEMO)) w.http[k] = { transportError: true }; }, /✗ health/],
     ['demo has a payer connection configured', (w) => { w.http[`GET ${DEMO}/api/health/data`].body.checks.stediConfigured.ok = true; }, /payer connection appears to be configured/],
-    ['production offers the sample sign-in', (w) => { w.http[`POST ${PROD}/api/demo-login`] = { status: 200, body: { user: { id: 'x' } } }; }, /expected 404/],
+    ['demo is missing its reference catalogs', (w) => { w.http[`GET ${DEMO}/api/health/data`].body.checks.cptCatalog.ok = false; }, /reference catalogs missing/],
+    ['production reports itself as the demo environment', (w) => { w.http[`GET ${PROD}/api/health`].body.demo = true; }, /production does not report that it is not the demo environment/],
+    ['production configuration enables the sample sign-in', (w) => { prodEnv(w)[1].value = 'true'; }, /Production configuration enables a demo-only switch/],
+    ['production configuration enables it with odd spacing or case', (w) => { prodEnv(w)[1].value = ' TRUE '; }, /Production configuration enables a demo-only switch/],
+    ['production configuration has the demo switch on', (w) => { prodEnv(w).push({ name: 'DEMO_ENVIRONMENT', value: 'true' }); }, /Production configuration enables a demo-only switch/],
+    ['(signed-in checks on) the sample sign-in fails', (w) => { w.http[`POST ${DEMO}/api/demo-login`] = { status: 500, body: {} }; }, /✗ sample account sign-in/, { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }],
+    ['(signed-in checks on) too little sample data', (w) => { w.http[`GET ${DEMO}/api/patients`].body = patients(5); }, /✗ sample data missing/, { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }],
   ];
-  for (const [label, breakIt, message] of cases) {
-    it(label, () => {
+  for (const [name, breakIt, message, extraVars] of cases) {
+    it(name, () => {
       const state = world();
       breakIt(state);
-      const r = run({ vars: ENABLED, state, env: { SMOKE_RETRIES: '2' } });
+      const r = run({ vars: { ...ENABLED, ...(extraVars ?? {}) }, state, env: { SMOKE_RETRIES: '2' } });
       expect(r.output).toMatch(message);
       expect([r.jobs.build.result, r.jobs['deploy-demo'].result]).toContain('failure');
       expect(r.jobs.deploy.result).toBe('skipped');
-      productionUntouched(r.calls);
+      // production config changes in the fixture aside, nothing production pulls, runs or is configured with moved
+      if (!name.startsWith('production configuration')) productionUntouched(r);
+      else {
+        expect(r.calls.filter((c) => c.job === 'deploy' || (c.job === 'deploy-demo' && writes([c]).length > 0))).toEqual([]);
+        expect(r.finalState.ecr[PRODREPO].tags).toEqual({ latest: OLD });
+      }
     });
   }
 
+  for (const job of ['build', 'deploy-demo']) {
+    it(`the run is cancelled after ${job}: production does not start and nothing is promoted`, () => {
+      const r = run({ vars: ENABLED, cancelAfter: job });
+      expect(r.jobs[job].result).toBe('success');
+      expect(r.jobs.deploy.result).toBe('skipped');
+      productionUntouched(r);
+    });
+  }
+
+  it('a production task that restarts while the demo stage is pending starts on the image production already had', () => {
+    const state = world();
+    state.meanwhile[DEMO_SVC] = { productionTaskRestarts: true }; // while demo is rolling
+    const cancelled = run({ vars: ENABLED, state, cancelAfter: 'deploy-demo' });
+    expect(cancelled.jobs['deploy-demo'].result).toBe('success'); // the candidate exists, is pinned and running on demo
+    expect(cancelled.finalState.ecr[CAND].digests).toContain(BUILT);
+    expect(cancelled.finalState.productionRestarts).toBe(1);
+    productionUntouched(cancelled); // includes: both production tasks still on the old digest
+
+    const failing = world();
+    failing.meanwhile[DEMO_SVC] = { productionTaskRestarts: true };
+    failing.http[`GET ${DEMO}/api/health`].body.release = 'unknown';
+    const failed = run({ vars: ENABLED, state: failing, env: { SMOKE_RETRIES: '1' } });
+    expect(failed.finalState.productionRestarts).toBe(1);
+    productionUntouched(failed);
+  });
+
   it('a skipped (rather than failed) demo job does not count as a pass when the stage is on', () => {
-    const doc = yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any;
     const cond = String(doc.jobs.deploy.if);
     expect(cond).toContain('!cancelled()');
+    expect(cond).toContain("needs.plan.result == 'success'");
     expect(cond).toContain("needs.plan.outputs.demo == 'true' && needs.build.result == 'success' && needs.deploy-demo.result == 'success'");
     expect(cond).toContain("needs.plan.outputs.demo == 'false' && needs.build.result == 'skipped' && needs.deploy-demo.result == 'skipped'");
     expect(doc.jobs.deploy.needs).toEqual(['verify', 'plan', 'build', 'deploy-demo']);
@@ -300,91 +465,144 @@ describe('a failed demo stage never lets production start', () => {
   });
 });
 
-describe('the demo schema push is refused before anything starts unless it is aimed at the demo', () => {
+describe('the demo schema push is refused before anything is registered or started unless it is aimed at the demo', () => {
   const demoTd = (w: World) => w.taskDefs[DEMO_TD];
   const container = (w: World) => demoTd(w).containerDefinitions[0];
   const cases: Array<[string, (w: World) => void, RegExp]> = [
-    ['the demo service runs the production task definition', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].taskDefinition = PROD_TD; }, /does not run the demo task definition/],
+    ['the demo service runs the production task definition', (w) => { w.services[DEMO_SVC].taskDefinition = PROD_TD; }, /does not run the demo task definition/],
     ['DATABASE_URL comes from the production secret', (w) => { container(w).secrets[0].valueFrom = prodSecret('database-url'); }, /secrets from outside the demo prefix: DATABASE_URL/],
     ['another secret comes from outside the demo prefix', (w) => { container(w).secrets.push({ name: 'STEDI_API_KEY', valueFrom: prodSecret('stedi-api-key') }); }, /outside the demo prefix: STEDI_API_KEY/],
-    ['a secret name merely contains the demo prefix later in its path', (w) => { container(w).secrets[0].valueFrom = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:therapybill/x-${workflowEnv.DEMO_SECRET_PREFIX}database-url`; }, /outside the demo prefix/],
+    ['a secret name merely contains the demo prefix later in its path', (w) => { container(w).secrets[0].valueFrom = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:therapybill/x-${E.DEMO_SECRET_PREFIX}database-url`; }, /outside the demo prefix/],
     ['there is no DATABASE_URL secret', (w) => { container(w).secrets.shift(); }, /no DATABASE_URL secret/],
     ['DATABASE_URL is a plain variable', (w) => { container(w).environment.push({ name: 'DATABASE_URL', value: 'postgres://elsewhere.invalid/db' }); }, /DATABASE_URL as a plain variable/],
     ['the demo switch is not set', (w) => { container(w).environment[0].value = 'false'; }, /does not set DEMO_ENVIRONMENT=true/],
     ['the demo database host is not named', (w) => { container(w).environment.pop(); }, /does not name its database host/],
     ['the task definition uses the production execution role', (w) => { demoTd(w).executionRoleArn = w.taskDefs[PROD_TD].executionRoleArn; }, /demo execution role/],
     ['the task definition uses the production task role', (w) => { demoTd(w).taskRoleArn = w.taskDefs[PROD_TD].taskRoleArn; }, /demo task role/],
-    ['the task definition uses another image', (w) => { container(w).image = 'example.invalid/other:latest'; }, /image this run built/],
+    ['the task definition takes its image from the production repository', (w) => { container(w).image = `${E.PROD_IMAGE_REPOSITORY_URI}:latest`; }, /candidate repository/],
+    ['the task definition takes its image from a look-alike repository', (w) => { container(w).image = `${E.CANDIDATE_IMAGE_REPOSITORY_URI}-x:latest`; }, /candidate repository/],
     ['the task definition has a second container', (w) => { demoTd(w).containerDefinitions.push({ name: 'sidecar', image: 'x' }); }, /exactly one container/],
-    ['the demo service shares a security group with production', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].networkConfiguration.awsvpcConfiguration.securityGroups.push('sg-prod-app'); }, /shares a security group/],
-    ['the demo service assigns public addresses', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].networkConfiguration.awsvpcConfiguration.assignPublicIp = 'ENABLED'; }, /public addresses/],
-    ['the demo service does not exist', (w) => { delete w.services[workflowEnv.DEMO_ECS_SERVICE]; }, /demo service was not found/],
-    ['the demo service is not active', (w) => { w.services[workflowEnv.DEMO_ECS_SERVICE].status = 'INACTIVE'; }, /demo service was not found/],
+    ['the demo service shares a security group with production', (w) => { w.services[DEMO_SVC].networkConfiguration.awsvpcConfiguration.securityGroups.push('sg-prod-app'); }, /shares a security group/],
+    ['the demo service assigns public addresses', (w) => { w.services[DEMO_SVC].networkConfiguration.awsvpcConfiguration.assignPublicIp = 'ENABLED'; }, /public addresses/],
+    ['the demo service does not exist', (w) => { delete w.services[DEMO_SVC]; }, /demo service was not found/],
+    ['the demo service is not active', (w) => { w.services[DEMO_SVC].status = 'INACTIVE'; }, /demo service was not found/],
+    ['the built digest is not in the candidate repository', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].repository = PRODREPO; w.ecr[PRODREPO].tags[`c-${SHA}-4242-1`] = BUILT; }, /Could not read the digest|not in the candidate repository/],
   ];
-  for (const [label, breakIt, message] of cases) {
-    it(label, () => {
+  for (const [name, breakIt, message] of cases) {
+    it(name, () => {
       const state = world();
       breakIt(state);
       const r = run({ vars: ENABLED, state });
-      expect(r.output).toMatch(/Demo migration refused/);
       expect(r.output).toMatch(message);
-      expect(r.output).toContain('Nothing was started.');
-      // No task of any kind was started and no service was rolled, demo or production.
-      expect(r.calls.filter((c) => ['run-task', 'update-service'].includes(c.op!))).toEqual([]);
+      expect(r.calls.filter((c) => ['register-task-definition', 'run-task', 'update-service', 'put-image'].includes(c.op!) || c.tool === 'skopeo')).toEqual([]);
       expect(r.calls.filter((c) => c.tool === 'curl')).toEqual([]);
-      expect(r.jobs['deploy-demo'].result).toBe('failure');
       expect(r.jobs.deploy.result).toBe('skipped');
-      productionUntouched(r.calls);
+      expect(r.calls.filter((c) => c.job === 'deploy')).toEqual([]);
+      expect(r.finalState.services[PROD_SVC]).toEqual(world().services[PROD_SVC]);
     });
   }
 
-  it('the scripts refuse a demo service name equal to the production service name', () => {
+  it('the scripts refuse a demo service name equal to the production service name, and a revision outside the demo family', () => {
+    const base = { ...process.env, ...E, PROD_ECS_SERVICE: PROD_SVC, EXPECTED_DIGEST: BUILT, RUN_ID: '1', PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: '/nonexistent', FAKE_LOG: '/dev/null' };
     for (const script of ['demo-migrate.sh', 'demo-rollout.sh']) {
-      const env = { ...process.env, ...workflowEnv, DEMO_ECS_SERVICE: 'therapybill-service', PROD_ECS_SERVICE: 'therapybill-service', EXPECTED_DIGEST: BUILT, RUN_ID: '1', PATH: `${path.join(FIXTURES, 'bin')}:${process.env.PATH}`, FAKE_STATE: '/nonexistent', FAKE_LOG: '/nonexistent' };
-      const p = spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', script)], { env, encoding: 'utf8' });
+      const p = spawnSync('bash', [path.join(SCRIPTS, script)], { env: { ...base, DEMO_ECS_SERVICE: PROD_SVC, DEMO_TASK_DEFINITION: PINNED_TD }, encoding: 'utf8' });
       expect(p.status).toBe(1);
       expect(p.stdout).toMatch(/is the production service name/);
+    }
+    // never roll the demo service to a production revision, whatever its number
+    for (const arn of [PROD_TD, `${TD}therapybill-app:18`]) {
+      const p = spawnSync('bash', [path.join(SCRIPTS, 'demo-rollout.sh')], { env: { ...base, DEMO_TASK_DEFINITION: arn }, encoding: 'utf8' });
+      expect(p.status).toBe(1);
+      expect(p.stdout).toMatch(/not in the demo family/);
     }
   });
 });
 
-describe('commit and image checks', () => {
-  it('production refuses when the registry tag moved after the demo stage verified it', () => {
+function stateFile(state: unknown): string {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-state-')), 'state.json');
+  fs.writeFileSync(file, JSON.stringify(state));
+  return file;
+}
+/** A world in which the demo stage has passed and promotion is about to run. */
+function readyToPromote() {
+  const w = world();
+  w.ecr[CAND].digests.push(BUILT);
+  w.taskDefs[PINNED_TD] = { ...w.taskDefs[DEMO_TD], containerDefinitions: [{ ...w.taskDefs[DEMO_TD].containerDefinitions[0], image: `${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}` }] };
+  w.services[DEMO_SVC].taskDefinition = PINNED_TD;
+  w.services[DEMO_SVC].runningDigests = [BUILT];
+  return w;
+}
+function promote(state: World, env: Record<string, string> = {}) {
+  const file = stateFile(state);
+  const log = `${file}.log`;
+  fs.writeFileSync(log, '');
+  const p = spawnSync('bash', [path.join(SCRIPTS, 'promote.sh')], {
+    env: { ...process.env, ...E, EXPECTED_DIGEST: BUILT, EXPECTED_SHA: SHA, DEMO_TASK_DEFINITION: PINNED_TD, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: log, FAKE_ROLE: PROMOTE_ROLE, FAKE_JOB: 'deploy', ...env },
+    encoding: 'utf8',
+  });
+  const calls: CallRecord[] = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return { status: p.status, out: `${p.stdout}${p.stderr}`, calls, final: JSON.parse(fs.readFileSync(file, 'utf8')) as World };
+}
+
+describe('promotion: stale runs and mismatches leave what production pulls unchanged', () => {
+  it('control: a ready world promotes exactly the tested digest', () => {
+    const p = promote(readyToPromote());
+    expect(p.status).toBe(0);
+    expect(p.final.ecr[PRODREPO].tags.latest).toBe(BUILT);
+    expect(p.calls.filter((c) => c.denied)).toEqual([]);
+  });
+
+  const cases: Array<[string, (w: World) => void, RegExp, Record<string, string>?]> = [
+    ['stale run: a later run has moved demo to another revision', (w) => { w.services[DEMO_SVC].taskDefinition = `${TD}${E.DEMO_TASK_FAMILY}:5`; }, /This run is stale/],
+    ['stale run: demo is back on its earlier revision', (w) => { w.services[DEMO_SVC].taskDefinition = DEMO_TD; }, /This run is stale/],
+    ['demo is no longer running the tested digest', (w) => { w.services[DEMO_SVC].runningDigests = [OTHER]; }, /no longer running the image this run tested/],
+    ['demo has no running task', (w) => { w.services[DEMO_SVC].runningDigests = []; }, /no longer running the image this run tested/],
+    ['the tested digest is gone from the candidate repository', (w) => { w.ecr[CAND].digests = [PREV]; }, /no longer in the candidate repository/],
+    ['the copy fails', (w) => { w.copy.fails = true; }, /could not be copied/],
+    ['the copy arrives with a different digest', (w) => { w.copy.changesDigest = OTHER; }, /copy does not have the tested digest/],
+    ['no digest was handed over', () => {}, /No tested image digest/, { EXPECTED_DIGEST: 'latest' }],
+    ['the candidate repository is configured as the production repository', () => {}, /candidate repository is the production repository/, { CANDIDATE_ECR_REPOSITORY: PRODREPO }],
+  ];
+  for (const [name, breakIt, message, env] of cases) {
+    it(name, () => {
+      const state = readyToPromote();
+      breakIt(state);
+      const p = promote(state, env);
+      expect(p.status).toBe(1);
+      expect(p.out).toMatch(message);
+      expect(p.out).toContain('The image production pulls was not changed.');
+      expect(p.final.ecr[PRODREPO].tags.latest).toBe(OLD);
+      expect(p.calls.filter((c) => c.op === 'put-image')).toEqual([]);
+    });
+  }
+
+  it('in a full run, a copy with the wrong digest stops production before its migration and rollout', () => {
     const state = world();
-    state.afterRollout[workflowEnv.DEMO_ECS_SERVICE] = { ecr: { latest: OTHER } };
-    // demo itself still runs the built image; only the tag moved afterwards
-    state.services[workflowEnv.DEMO_ECS_SERVICE].rolloutKeepsOldImage = true;
-    state.services[workflowEnv.DEMO_ECS_SERVICE].runningDigests = [BUILT];
+    state.copy.changesDigest = OTHER;
     const r = run({ vars: ENABLED, state });
     expect(r.jobs['deploy-demo'].result).toBe('success');
     expect(r.jobs.deploy.result).toBe('failure');
-    expect(r.output).toMatch(/no longer points at the image this run verified/);
-    expect(mutations(r.calls).filter((c) => c.job === 'deploy')).toEqual([]);
+    expect(r.finalState.ecr[PRODREPO].tags.latest).toBe(OLD);
+    expect(r.calls.filter((c) => c.job === 'deploy' && ['run-task', 'update-service', 'put-image'].includes(c.op!))).toEqual([]);
+    expect(r.calls.filter((c) => c.role === PROD_ROLE)).toEqual([]); // the production role was never assumed
+    expect(r.finalState.services[PROD_SVC].runningDigests).toEqual([OLD, OLD]);
   });
 
-  it('the registry check fails when the tag points at any other image', () => {
-    const script = spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', 'verify-image.sh'), 'registry'], {
-      env: { ...process.env, EXPECTED_DIGEST: BUILT, ECR_REPOSITORY: 'r', IMAGE_TAG: 'latest', PATH: `${path.join(FIXTURES, 'bin')}:${process.env.PATH}`, FAKE_STATE: writeState(world()), FAKE_LOG: '/dev/null' },
-      encoding: 'utf8',
-    });
-    expect(script.status).toBe(1); // world() starts with the tag on the OLD image
-    expect(script.stdout).toMatch(/no longer points at the image this run verified/);
-  });
-
-  it('production fails if its tasks end up on an image other than the verified one', () => {
+  it('production fails if its tasks end up on an image other than the tested one', () => {
     const state = world();
-    state.services['therapybill-service'].rolloutKeepsOldImage = true;
+    state.services[PROD_SVC].rolloutKeepsOldImage = true;
     const r = run({ vars: ENABLED, state });
     expect(r.jobs.deploy.result).toBe('failure');
     expect(r.output).toMatch(/therapybill-service is not running only the image this run verified/);
   });
 
-  it('production refuses a commit other than the one the demo stage built', () => {
+  it('production refuses a commit other than the one the demo stage built, before assuming any role', () => {
     const r = run({ vars: ENABLED, shaByJob: { deploy: 'f'.repeat(40) } });
     expect(r.jobs['deploy-demo'].result).toBe('success');
     expect(r.jobs.deploy.result).toBe('failure');
     expect(r.output).toMatch(/different commit from the one the demo stage verified/);
     expect(r.calls.filter((c) => c.job === 'deploy')).toEqual([]);
+    expect(r.finalState.ecr[PRODREPO].tags.latest).toBe(OLD);
   });
 
   it('the demo job refuses a commit other than the one that was built', () => {
@@ -392,34 +610,113 @@ describe('commit and image checks', () => {
     expect(r.jobs['deploy-demo'].result).toBe('failure');
     expect(r.jobs.deploy.result).toBe('skipped');
     expect(r.calls.filter((c) => c.job === 'deploy-demo')).toEqual([]);
-    productionUntouched(r.calls);
+    productionUntouched(r);
   });
 
-  it('verify-image refuses a missing or malformed digest instead of comparing against nothing', () => {
+  it('image checks refuse a missing or malformed digest instead of comparing against nothing', () => {
     for (const digest of ['', 'latest', 'sha256:abc']) {
-      const p = spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', 'verify-image.sh'), 'registry'], {
-        env: { ...process.env, EXPECTED_DIGEST: digest, ECR_REPOSITORY: 'r', IMAGE_TAG: 'latest' }, encoding: 'utf8',
-      });
-      expect(p.status).not.toBe(0);
+      for (const args of [['exists', CAND], ['tag', PRODREPO, 'latest'], ['service', 'c', 's']]) {
+        const p = spawnSync('bash', [path.join(SCRIPTS, 'verify-image.sh'), ...args], { env: { ...process.env, EXPECTED_DIGEST: digest }, encoding: 'utf8' });
+        expect(p.status).not.toBe(0);
+      }
     }
   });
 
   it('every job checks out the same ref expression', () => {
-    const doc = yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any;
     const refs = Object.values<any>(doc.jobs).flatMap((j) => j.steps.filter((s: any) => String(s.uses).startsWith('actions/checkout')).map((s: any) => s.with?.ref));
     expect(refs.length).toBe(5);
     expect(new Set(refs)).toEqual(new Set(['${{ github.event.inputs.sha || github.sha }}']));
   });
 });
 
+describe('the build and demo roles cannot write to production', () => {
+  const attempt = (roleName: string, tool: 'aws' | 'skopeo', args: string[]) => {
+    const file = stateFile(readyToPromote());
+    const p = spawnSync(tool, args, { env: { ...process.env, PATH: `${BIN}:${process.env.PATH}`, FAKE_STATE: file, FAKE_LOG: '/dev/null', FAKE_ROLE: roleName }, encoding: 'utf8', input: '' });
+    return { status: p.status, err: p.stderr, final: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  };
+  const prodRegister = JSON.stringify({ family: 'therapybill-app', executionRoleArn: role('therapybill-ecs-execution-role'), taskRoleArn: role('therapybill-ecs-task-role'), containerDefinitions: [{ name: 'x', image: 'y:latest' }] });
+  const productionWrites: Array<[string, 'aws' | 'skopeo', string[]]> = [
+    ['roll the production service', 'aws', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', PROD_SVC, '--force-new-deployment']],
+    ['point the production service at another revision', 'aws', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', PROD_SVC, '--task-definition', PINNED_TD]],
+    ['run a task from the production task definition', 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PROD_TD]],
+    ['register a revision carrying the production roles', 'aws', ['ecs', 'register-task-definition', '--cli-input-json', prodRegister]],
+    ['repoint the tag production pulls', 'aws', ['ecr', 'put-image', '--repository-name', PRODREPO, '--image-tag', 'latest', '--image-manifest', `manifest-of:${BUILT}`]],
+    ['copy an image into the production repository', 'skopeo', ['copy', '--preserve-digests', `docker://${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}`, `docker://${E.PROD_IMAGE_REPOSITORY_URI}:latest`]],
+    ['start the production build project', 'aws', ['codebuild', 'start-build', '--project-name', E.CODEBUILD_PROJECT]],
+    ['overwrite the production build source', 'aws', ['s3', 'cp', '/dev/null', `s3://${E.S3_BUCKET}/${E.S3_KEY}`]],
+  ];
+  for (const roleName of [BUILD_ROLE, DEMO_ROLE]) {
+    for (const [what, tool, args] of productionWrites) {
+      it(`${roleName} cannot ${what}`, () => {
+        const a = attempt(roleName, tool, args);
+        expect(a.status).not.toBe(0);
+        expect(a.err).toMatch(/AccessDenied/);
+        expect(a.final).toEqual(readyToPromote());
+      });
+    }
+  }
+
+  it('control: the same attempts succeed for a role the fixture does not restrict, so the refusals above come from the statements', () => {
+    for (const [, tool, args] of productionWrites) expect(attempt('', tool, args).status).toBe(0);
+  });
+
+  it('the build role cannot act on the demo environment either, and the demo role cannot build or run a demo revision in another cluster', () => {
+    expect(attempt(BUILD_ROLE, 'aws', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', DEMO_SVC, '--task-definition', PINNED_TD]).status).not.toBe(0);
+    expect(attempt(BUILD_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PINNED_TD]).status).not.toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['codebuild', 'start-build', '--project-name', E.CANDIDATE_CODEBUILD_PROJECT]).status).not.toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', 'another-cluster', '--task-definition', PINNED_TD]).status).not.toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PINNED_TD]).status).toBe(0);
+  });
+
+  it('the promotion role can repoint the image but cannot roll, run, register or pass anything', () => {
+    for (const [what, tool, args] of productionWrites.filter(([w]) => /roll|point the production service|run a task|register|build/.test(w))) {
+      expect(attempt(PROMOTE_ROLE, tool, args).status, what).not.toBe(0);
+    }
+  });
+
+  it('no statement of the build or demo role allows passing a production role or any write on a production resource', () => {
+    for (const roleName of [BUILD_ROLE, DEMO_ROLE]) {
+      for (const s of POLICIES[roleName].statements.filter((x: any) => x.Effect === 'Allow')) {
+        const resources: string[] = s.Resource ?? [];
+        const readOnly = s.Action.every((a: string) => /:(Describe|List|Get|BatchGet)/.test(a));
+        if (s.Action.includes('iam:PassRole')) expect(resources.every((x) => /role\/therapybill-demo-ecs-(execution|task)-role$/.test(x))).toBe(true);
+        if (s.Action.includes('ecs:RegisterTaskDefinition')) continue; // cannot be resource-scoped; bounded by PassRole (tested above)
+        if (!readOnly) for (const x of resources) expect(x).toMatch(/candidate|demo/);
+      }
+    }
+  });
+
+  it('trust: the build and demo roles are for main-branch jobs; only the gated production environment can assume the promotion role', () => {
+    expect(POLICIES[BUILD_ROLE].trustSubjects).toEqual(['repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main']);
+    expect(POLICIES[DEMO_ROLE].trustSubjects).toEqual(['repo:mathiasdan123/AIBillingSystem:ref:refs/heads/main']);
+    expect(POLICIES[PROMOTE_ROLE].trustSubjects).toEqual(['repo:mathiasdan123/AIBillingSystem:environment:production']);
+    const assumed = (job: string) => doc.jobs[job].steps.filter((s: any) => String(s.uses).startsWith('aws-actions/configure-aws-credentials')).map((s: any) => s.with['role-to-assume']);
+    expect(assumed('plan')).toEqual([]);
+    expect(assumed('build')).toEqual(['${{ env.BUILD_ROLE_ARN }}']);
+    expect(assumed('deploy-demo')).toEqual(['${{ env.DEMO_DEPLOY_ROLE_ARN }}']);
+    expect(assumed('deploy')).toEqual(['${{ env.PROMOTE_ROLE_ARN }}', '${{ env.ROLE_ARN }}', '${{ env.PROMOTE_ROLE_ARN }}']);
+    expect(doc.jobs.deploy.environment).toBe('production');
+    expect(new Set([E.BUILD_ROLE_ARN, E.DEMO_DEPLOY_ROLE_ARN, E.PROMOTE_ROLE_ARN, E.ROLE_ARN]).size).toBe(4);
+  });
+
+  it('in a full enabled run the build and demo roles make no write outside the candidate and demo resources', () => {
+    const r = run({ vars: ENABLED });
+    const pre = writes(r.calls).filter((c) => c.role === BUILD_ROLE || c.role === DEMO_ROLE);
+    expect(pre.length).toBe(5);
+    for (const c of pre) expect(JSON.stringify([c.flags, c.positional])).toMatch(/candidate|demo/);
+  });
+});
+
 describe('manual bypass (skip_demo)', () => {
-  it('on a manual run with the stage on: demo is skipped, production deploys, and the bypass is recorded in three places', () => {
+  it('on a manual run with the stage on: demo is skipped, production deploys the old way, and the bypass is recorded in three places', () => {
     const r = run({ vars: ENABLED, event: 'workflow_dispatch', inputs: { skip_demo: 'true' } });
     expect(r.jobs.plan.outputs).toEqual({ demo: 'false', demo_enabled: 'true', skip_demo_used: 'true' });
     expect(r.jobs.build.result).toBe('skipped');
     expect(r.jobs['deploy-demo'].result).toBe('skipped');
     expect(r.jobs.deploy.result).toBe('success');
-    expect(r.calls.filter(touchesDemo)).toEqual([]);
+    expect(r.jobs.deploy.roles).toEqual([PROD_ROLE]);
+    expect(r.calls.filter(touchesDemoOrCandidate)).toEqual([]);
     const line = 'MANUAL BYPASS: skip_demo was used by test-operator in run 4242.';
     expect(r.summary).toContain(line); // run summary page
     const planStep = r.steps.find((s) => s.job === 'plan' && s.ran)!;
@@ -445,18 +742,13 @@ describe('manual bypass (skip_demo)', () => {
   });
 
   const plan = (env: Record<string, string>) =>
-    spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', 'plan.sh')], { env: { PATH: process.env.PATH!, ...env }, encoding: 'utf8' });
+    spawnSync('bash', [path.join(SCRIPTS, 'plan.sh')], { env: { PATH: process.env.PATH!, ...env }, encoding: 'utf8' });
 
-  it('the plan refuses skip_demo outside a manual run, and any value other than true/false', () => {
+  it('the plan refuses skip_demo outside a manual run, and any value other than true/false; a failed plan stops production', () => {
     const push = plan({ DEMO_DEPLOY_ENABLED: 'true', EVENT_NAME: 'push', SKIP_DEMO: 'true' });
     expect(push.status).toBe(1);
     expect(push.stdout).toMatch(/only be given on a manual run/);
-    const odd = plan({ DEMO_DEPLOY_ENABLED: 'true', EVENT_NAME: 'workflow_dispatch', SKIP_DEMO: 'yes' });
-    expect(odd.status).toBe(1);
-  });
-
-  it('a failed plan stops production', () => {
-    const doc = yaml.load(fs.readFileSync(WORKFLOW, 'utf8')) as any;
+    expect(plan({ DEMO_DEPLOY_ENABLED: 'true', EVENT_NAME: 'workflow_dispatch', SKIP_DEMO: 'yes' }).status).toBe(1);
     expect(String(doc.jobs.deploy.if)).toContain("needs.plan.result == 'success'");
   });
 
@@ -475,17 +767,13 @@ describe('manual bypass (skip_demo)', () => {
   });
 });
 
-function writeState(state: unknown): string {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-state-')), 'state.json');
-  fs.writeFileSync(file, JSON.stringify(state));
-  return file;
-}
-
-describe('staged monitoring cutover: current checks unchanged while demo is dark', () => {
+describe('demo checks: read-only toward production, quiet, and no public issue', () => {
   const was = yaml.load(fs.readFileSync(HEALTH_BEFORE, 'utf8')) as any;
   const now = yaml.load(fs.readFileSync(HEALTH, 'utf8')) as any;
+  const monitor = (state: World, vars: Record<string, string> = {}) =>
+    runWorkflow({ workflow: HEALTH, event: 'schedule', state, stub: { 'health-check': 'success' }, vars: { DEMO_HEALTH_CHECK_ENABLED: 'true', ...vars }, env: { SMOKE_RETRIES: '1' } });
 
-  it('the existing health-check job, schedule, target and permissions are untouched', () => {
+  it('the existing production health-check job, schedule, target and permissions are untouched', () => {
     expect(now.jobs['health-check']).toEqual(was.jobs['health-check']);
     expect(now.on ?? now.true).toEqual(was.on ?? was.true);
     expect(now.permissions).toEqual(was.permissions);
@@ -500,25 +788,57 @@ describe('staged monitoring cutover: current checks unchanged while demo is dark
     expect(r.calls).toEqual([]);
   });
 
-  it('switched on, it checks the demo host without a commit comparison and makes no AI request', () => {
-    const state = world();
-    state.http[`GET ${DEMO}/api/health`].body.release = 'whatever-is-live';
-    const r = runWorkflow({ workflow: HEALTH, event: 'schedule', state, stub: { 'health-check': 'success' }, vars: { DEMO_HEALTH_CHECK_ENABLED: 'true' } });
-    expect(r.jobs['demo-health-check'].result).toBe('success');
-    expect(r.calls.every((c) => c.tool === 'curl')).toBe(true);
-    expect(r.calls.filter((c) => /assistant|soap|generate/i.test(c.url!))).toEqual([]);
-    const broken = world();
-    broken.http[`GET ${DEMO}/api/patients`].body = [];
-    const bad = runWorkflow({ workflow: HEALTH, event: 'schedule', state: broken, stub: { 'health-check': 'success' }, vars: { DEMO_HEALTH_CHECK_ENABLED: 'true' }, env: { SMOKE_RETRIES: '1' } });
-    expect(bad.jobs['demo-health-check'].result).toBe('failure');
+  it('the demo health job cannot open or comment on an issue: no issue permission, no script step, no token use', () => {
+    const job = now.jobs['demo-health-check'];
+    expect(job.permissions).toEqual({ contents: 'read' });
+    expect(job.steps.map((s: any) => s.uses).filter(Boolean)).toEqual(['actions/checkout@v4']);
+    const text = JSON.stringify(job);
+    for (const word of ['issues', 'github-script', 'gh issue', 'GITHUB_TOKEN', 'createComment', 'labels']) expect(text).not.toContain(word);
+    expect(JSON.stringify(doc.jobs['deploy-demo'])).not.toMatch(/issues|github-script|gh issue/);
   });
 
-  it('the smoke script requires a commit to compare outside monitor mode', () => {
-    const p = spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', 'demo-smoke.sh')], { env: { PATH: process.env.PATH!, DEMO_URL: DEMO, PROD_URL: PROD }, encoding: 'utf8' });
+  it('switched on, it only reads: GET requests, no sign-in, nothing posted to production, no AI request', () => {
+    const state = world();
+    state.http[`GET ${DEMO}/api/health`].body.release = 'whatever-is-live';
+    const r = monitor(state);
+    expect(r.jobs['demo-health-check'].result).toBe('success');
+    expect(r.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET ${DEMO}/api/health`, `GET ${DEMO}/`, `GET ${DEMO}/api/auth/user`, `GET ${DEMO}/api/health/data`, `GET ${PROD}/api/health`,
+    ]);
+  });
+
+  it('with the signed-in variable on (later), sign-in goes to demo only; production is still never posted to', () => {
+    for (const r of [monitor(world(), { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }), run({ vars: { ...ENABLED, DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' } })]) {
+      const posts = r.calls.filter((c) => c.tool === 'curl' && c.method !== 'GET');
+      expect(posts.map((c) => c.url)).toEqual([`${DEMO}/api/demo-login`]);
+      expect(r.calls.filter((c) => c.tool === 'curl' && c.url!.startsWith(PROD) && (c.method !== 'GET' || /demo-login/.test(c.url!)))).toEqual([]);
+    }
+  });
+
+  it('the smoke script contains no request to production other than a GET of its health endpoint', () => {
+    const source = fs.readFileSync(path.join(SCRIPTS, 'demo-smoke.sh'), 'utf8');
+    const prodLines = source.split('\n').filter((l) => l.includes('$PROD_URL') && l.includes('fetch'));
+    expect(prodLines).toEqual(['status=$(fetch GET "$PROD_URL/api/health")']);
+    expect(fs.readFileSync(path.join(SCRIPTS, 'verify-prod-demo-off.sh'), 'utf8')).not.toMatch(/curl|fetch|http/);
+  });
+
+  it('a failure is a generic annotation: no address, response, count or credential in the output', () => {
+    const broken = world();
+    broken.http[`GET ${DEMO}/api/health`] = { status: 500, body: { status: 'degraded', secretish: 'RESPONSE-BODY-MARKER', environment: 'demo', demo: true } };
+    broken.http[`GET ${DEMO}/api/patients`].body = patients(3);
+    for (const r of [monitor(broken, { DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }), run({ vars: { ...ENABLED, DEMO_SIGNED_IN_SMOKE_ENABLED: 'true' }, state: broken, env: { SMOKE_RETRIES: '1' } })]) {
+      const smoke = r.steps.filter((s) => /Demo (environment check|smoke test)/.test(s.name)).map((s) => s.output).join('\n');
+      expect(smoke).toMatch(/::error::Demo environment check failed/);
+      for (const leak of ['therapybillai.com', 'http', 'RESPONSE-BODY-MARKER', 'degraded', 'cookie', 'demo-user']) expect(smoke).not.toContain(leak);
+      expect(smoke).not.toMatch(/\b3\b.*(patient|record|sample)|(patient|record|sample).*\b3\b/);
+    }
+  });
+
+  it('the smoke script requires a commit to compare outside monitor mode, and refuses identical addresses', () => {
+    const p = spawnSync('bash', [path.join(SCRIPTS, 'demo-smoke.sh')], { env: { PATH: process.env.PATH!, DEMO_URL: DEMO, PROD_URL: PROD }, encoding: 'utf8' });
     expect(p.status).not.toBe(0);
-    const same = spawnSync('bash', [path.join(REPO_ROOT, 'scripts', 'deploy', 'demo-smoke.sh')], { env: { PATH: process.env.PATH!, DEMO_URL: PROD, PROD_URL: PROD, EXPECTED_SHA: SHA }, encoding: 'utf8' });
+    const same = spawnSync('bash', [path.join(SCRIPTS, 'demo-smoke.sh')], { env: { PATH: process.env.PATH!, DEMO_URL: PROD, PROD_URL: PROD, EXPECTED_SHA: SHA }, encoding: 'utf8' });
     expect(same.status).toBe(1);
-    expect(same.stdout).toMatch(/demo address is the production address/);
   });
 
   it('the canary keeps its current target unless told otherwise, and accepts only the two known hosts', () => {
@@ -526,7 +846,6 @@ describe('staged monitoring cutover: current checks unchanged while demo is dark
     const probe = `
       const Module = require('module'); const load = Module._load;
       Module._load = function (r) { if (r === 'Synthetics') return { executeStep: async () => {} }; if (r === 'SyntheticsLogger') return { info() {} };
-        if (r === 'https') return { request: (o) => { console.log('HOST=' + o.hostname); process.exit(0); } };
         return load.apply(this, arguments); };
       require(${JSON.stringify(canary)});
     `;

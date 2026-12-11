@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 #
 # Demo stage, step 3: is the demo environment up, on the commit this run
-# built, behaving as the demo, with its sample data present? Production
-# does not start unless this passes.
+# built, and behaving as the demo? Production does not start unless this
+# passes.
 #
-# It signs in with the demo's own sample account and reads the patient
-# list. It makes no AI request and sends nothing outward.
+# Every request is a GET unless the signed-in part is switched on. Nothing
+# is sent to production except one GET of its health endpoint. No AI
+# request is made.
 #
-# Inputs (environment): DEMO_URL, PROD_URL, and EXPECTED_SHA.
-#   SMOKE_MODE=monitor (the periodic health check) is the same test without
-#   the commit comparison; in every other case EXPECTED_SHA is required.
+# Output is deliberately bare: check names and pass/fail only. No address,
+# response body or record count is printed.
+#
+# Inputs (environment): DEMO_URL, PROD_URL, EXPECTED_SHA
+#   SMOKE_MODE=monitor   (periodic check) skips the commit comparison;
+#                        otherwise EXPECTED_SHA is required.
+#   SMOKE_SIGNED_IN=true adds the sample sign-in and the sample-data check.
+#                        Off by default; it stays off until restricted
+#                        access and shared-account sign-in are verified.
 set -uo pipefail
 
 : "${DEMO_URL:?}" "${PROD_URL:?}"
@@ -53,14 +60,14 @@ fetch() {
   echo "$status"
 }
 
-echo "=== Demo smoke test: $DEMO_URL ==="
+echo "=== Demo environment check ==="
 
 status=$(fetch GET "$DEMO_URL/api/health")
-if [ "$status" = "200" ] && [ "$(jq -r '.status // ""' "$body" 2>/dev/null)" = "healthy" ]; then ok "health is healthy"; else bad "health (HTTP $status)"; fi
+if [ "$status" = "200" ] && [ "$(jq -r '.status // ""' "$body" 2>/dev/null)" = "healthy" ]; then ok "health"; else bad "health"; fi
 release=$(jq -r '.release // ""' "$body" 2>/dev/null)
-if [ "$mode" = "monitor" ]; then
-  echo "· running release: ${release:-unknown}"
-elif [ "$release" = "$EXPECTED_SHA" ]; then ok "runs the commit this run built"; else bad "runs \"$release\", expected $EXPECTED_SHA"; fi
+if [ "$mode" = "deploy" ]; then
+  if [ "$release" = "$EXPECTED_SHA" ]; then ok "runs the commit this run built"; else bad "does not run the commit this run built"; fi
+fi
 if [ "$(jq -r '.environment // ""' "$body" 2>/dev/null)" = "demo" ] && [ "$(jq -r '.demo // false' "$body" 2>/dev/null)" = "true" ]; then
   ok "reports itself as the demo environment"
 else
@@ -68,10 +75,10 @@ else
 fi
 
 status=$(fetch GET "$DEMO_URL/")
-if [ "$status" = "200" ] && grep -q "<div" "$body"; then ok "index page"; else bad "index page (HTTP $status)"; fi
+if [ "$status" = "200" ] && grep -q "<div" "$body"; then ok "index page"; else bad "index page"; fi
 
 status=$(fetch GET "$DEMO_URL/api/auth/user")
-if [ "$status" = "401" ]; then ok "signed-out request is refused (401)"; else bad "signed-out request returned HTTP $status, expected 401"; fi
+if [ "$status" = "401" ]; then ok "signed-out request is refused"; else bad "signed-out request is not refused"; fi
 
 # Reference catalogs present; no payer connection configured. This endpoint
 # answers 503 by design when no payer connection exists, so one attempt.
@@ -83,20 +90,29 @@ else
 fi
 if [ "$(jq -r '.checks.stediConfigured.ok' "$body" 2>/dev/null)" = "false" ]; then ok "no payer connection configured"; else bad "a payer connection appears to be configured"; fi
 
-status=$(fetch POST "$DEMO_URL/api/demo-login" "{}")
-if [ "$status" = "200" ] && [ -n "$(jq -r '.user.id // empty' "$body" 2>/dev/null)" ]; then ok "sample account sign-in"; else bad "sample account sign-in (HTTP $status)"; fi
+if [ "${SMOKE_SIGNED_IN:-false}" = "true" ]; then
+  status=$(fetch POST "$DEMO_URL/api/demo-login" "{}")
+  if [ "$status" = "200" ] && [ -n "$(jq -r '.user.id // empty' "$body" 2>/dev/null)" ]; then ok "sample account sign-in"; else bad "sample account sign-in"; fi
+  status=$(fetch GET "$DEMO_URL/api/patients")
+  count=$(jq -r 'if type == "array" then length else (.patients // []) | length end' "$body" 2>/dev/null || echo 0)
+  if [ "$status" = "200" ] && [ "${count:-0}" -ge 6 ] 2>/dev/null; then ok "sample data present"; else bad "sample data missing"; fi
+else
+  echo "· signed-in checks: off"
+fi
 
-status=$(fetch GET "$DEMO_URL/api/patients")
-count=$(jq -r 'if type == "array" then length else (.patients // []) | length end' "$body" 2>/dev/null || echo 0)
-if [ "$status" = "200" ] && [ "${count:-0}" -ge 6 ] 2>/dev/null; then ok "sample patients present ($count)"; else bad "sample patients: HTTP $status, count ${count:-0}, expected at least 6"; fi
-
-# The other side of the separation: production does not offer the sample sign-in.
+# The other side of the separation, read-only: production's own health
+# report says it is not the demo environment. (During a deploy, the
+# production configuration is also checked, without any request to it.)
 : > "$jar"
-status=$(fetch POST "$PROD_URL/api/demo-login" "{}")
-if [ "$status" = "404" ]; then ok "production does not offer the sample sign-in (404)"; else bad "production sample sign-in returned HTTP $status, expected 404"; fi
+status=$(fetch GET "$PROD_URL/api/health")
+if [ "$status" = "200" ] && [ "$(jq -r '.demo' "$body" 2>/dev/null)" = "false" ] && [ "$(jq -r '.environment // ""' "$body" 2>/dev/null)" != "demo" ]; then
+  ok "production reports it is not the demo environment"
+else
+  bad "production does not report that it is not the demo environment"
+fi
 
 echo "=== Result: $pass passed, $fail failed ==="
 if [ "$fail" -gt 0 ]; then
-  if [ "$mode" = "monitor" ]; then echo "::error::Demo health check failed."; else echo "::error::Demo smoke test failed. Production will not start."; fi
+  if [ "$mode" = "monitor" ]; then echo "::error::Demo environment check failed."; else echo "::error::Demo environment check failed. Production will not start."; fi
   exit 1
 fi
