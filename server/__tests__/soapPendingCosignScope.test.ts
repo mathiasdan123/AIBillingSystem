@@ -138,7 +138,7 @@ describe('registration: this path is answered by the handler under test', () => 
     // Mounted by prefix but not a router file: the global /api middleware
     // (not exercised in this file) and the financial-role gate.
     expect([...new Set(used.filter((u) => !fileOf[u.name]).map((u) => u.name))].sort()).toEqual(
-      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'mfaSetupRequired', 'requireFinancialRole'],
+      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'demoKeptAccountBoundary', 'mfaSetupRequired', 'requireFinancialRole'],
     );
     const financialPrefixes = used.filter((u) => u.name === 'requireFinancialRole').map((u) => u.prefix);
     for (const prefix of financialPrefixes) {

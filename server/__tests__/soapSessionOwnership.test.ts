@@ -180,7 +180,7 @@ describe('registration: these paths are answered by the handlers under test', ()
     // middleware (not exercised in this file) and the financial-role gate,
     // which is not placed on any prefix these three requests fall under.
     expect([...new Set(used.filter((u) => !fileOf[u.name]).map((u) => u.name))].sort()).toEqual(
-      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'mfaSetupRequired', 'requireFinancialRole'],
+      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'demoKeptAccountBoundary', 'mfaSetupRequired', 'requireFinancialRole'],
     );
     const financialPrefixes = used.filter((u) => u.name === 'requireFinancialRole').map((u) => u.prefix);
     for (const target of ['/api/soap-notes', '/api/sessions', '/api/sessions/51/generate-claim']) {

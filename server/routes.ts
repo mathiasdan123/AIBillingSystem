@@ -52,6 +52,7 @@ import {
 import { auditMiddleware } from "./middleware/auditMiddleware";
 import { conditionalMfaRequired, conditionalRequireMfaSetup } from "./middleware/mfa-required";
 import { mfaSetupRequired } from "./middleware/mfa-setup-required";
+import { demoKeptAccountBoundary } from "./services/demoKeptSession";
 import { requireFinancialRole } from "./middleware/financial-access";
 import { authLimiter } from "./middleware/rate-limiter";
 import { mcpOAuthCallbackLimiter } from "./middleware/mcpRateLimits";
@@ -182,6 +183,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // HIPAA audit middleware
   app.use('/api', auditMiddleware);
+
+  // Dedicated demo environment only (a pass-through everywhere else): a demo
+  // sign-in account goes no further unless its session came from the gated
+  // demo sign-in and is still usable. Ahead of the second-factor gates, so
+  // their demo-practice exemption is never the only thing standing there.
+  app.use('/api', demoKeptAccountBoundary);
 
   // HIPAA MFA enforcement: setup check (production only) -> existing setup check -> session verification
   app.use('/api', mfaSetupRequired);

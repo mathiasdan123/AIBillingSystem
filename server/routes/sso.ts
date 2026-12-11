@@ -18,6 +18,7 @@ import { assertSafeOutboundUrl } from '../utils/ssrf';
 import { isAuthenticated } from '../replitAuth';
 import { encryptField, decryptField } from '../services/phiEncryptionService';
 import logger from '../services/logger';
+import { isKeptAccountInDemo } from '../services/demoKeptSession';
 
 const router = Router();
 
@@ -434,7 +435,7 @@ router.get('/callback/oidc', async (req: Request, res: Response) => {
 /**
  * Complete the OIDC login: find or create user, create session, redirect.
  */
-async function completeOidcLogin(
+export async function completeOidcLogin(
   req: Request,
   res: Response,
   params: {
@@ -467,6 +468,14 @@ async function completeOidcLogin(
 
   // Find or create user
   let user = await storage.getUserBySsoExternalId(provider, externalId);
+
+  // Demo environment only: a demo sign-in account is never entered, linked
+  // or created through single sign-on.
+  if (isKeptAccountInDemo(email) || isKeptAccountInDemo(user?.email)) {
+    logger.warn('SSO: refused for a demo sign-in account', { provider, practiceId });
+    res.redirect('/?sso_error=not_available');
+    return;
+  }
 
   if (!user) {
     // Check if a user with this email already exists

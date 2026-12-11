@@ -627,7 +627,7 @@ describe('route registration', () => {
     const mounts = used.filter((u) => fileOf[u.name]);
     expect(mounts.length).toBeGreaterThan(80);
     expect([...new Set(used.filter((u) => !fileOf[u.name]).map((u) => u.name))].sort()).toEqual(
-      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'mfaSetupRequired', 'requireFinancialRole'],
+      ['auditMiddleware', 'conditionalMfaRequired', 'conditionalRequireMfaSetup', 'demoKeptAccountBoundary', 'mfaSetupRequired', 'requireFinancialRole'],
     );
     for (const prefix of used.filter((u) => u.name === 'requireFinancialRole').map((u) => u.prefix)) {
       expect('/api/soap-notes/save'.startsWith(prefix), `${prefix} gates the save`).toBe(false);

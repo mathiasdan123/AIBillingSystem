@@ -24,6 +24,8 @@ import logger from '../services/logger';
 import { isDemoLoginEnabled } from '../services/demoLoginGate';
 import { DEMO_ACCOUNTS } from '../services/demoAccounts';
 import { isDemoEnvironment } from '../services/demoEnvironment';
+import { demoAccountBaselineRole } from '../services/demoAccounts';
+import { demoKeptAccountTargetGuard, isKeptAccountInDemo, mintDemoSessionMark, verifyDemoKeptSession } from '../services/demoKeptSession';
 import { isPlatformAdminEmail } from '../services/platformAdmin';
 
 const router = Router();
@@ -58,14 +60,22 @@ router.get('/auth/user', isAuthenticated, async (req: any, res) => {
       return res.status(404).json({ message: "User not found" });
     }
     // Include mfaRequired flag: true if MFA is not yet set up (all roles must set up MFA)
-    const mfaRequired = !user.mfaEnabled;
+    let mfaRequired = !user.mfaEnabled;
     // Distinct from mfaRequired: MFA is enabled on the account, but THIS session
     // hasn't passed a challenge (fresh login, or the 15-min window lapsed).
     // The server-side mfaRequired middleware already enforces this on every PHI
     // route (403 MFA_VERIFICATION_REQUIRED) — without this flag the client had
     // no way to know to route the user to /mfa-challenge, so every PHI query
     // just 403'd repeatedly and got misreported as "session expired" in a loop.
-    const mfaChallengeRequired = user.mfaEnabled && !isMfaSessionValid(req.session, userId);
+    let mfaChallengeRequired = user.mfaEnabled && !isMfaSessionValid(req.session, userId);
+    // Dedicated demo environment only: a demo sign-in account whose session
+    // was issued by the gated demo sign-in and is still usable (see
+    // services/demoKeptSession.ts) has no second factor to set up or pass.
+    // Any other session, and every other account, gets the answer above.
+    if (isKeptAccountInDemo(user.email) && (await verifyDemoKeptSession(req, user)).ok) {
+      mfaRequired = false;
+      mfaChallengeRequired = false;
+    }
     // SECURITY: never spread the raw user row into the response. It carries
     // passwordHash, mfaSecret (a TOTP seed - see the mfaSecret-is-plaintext
     // finding logged separately), mfaBackupCodes, and password/email
@@ -115,6 +125,10 @@ router.get('/users', isAuthenticated, isAdmin, async (req: any, res) => {
 });
 
 // Update user role
+// Demo environment only: a demo sign-in account's role and second factor
+// are fixed (a pass-through everywhere else).
+router.use('/users/:id', demoKeptAccountTargetGuard);
+
 router.patch('/users/:id/role', isAuthenticated, isAdmin, async (req: any, res) => {
   try {
     const { id } = req.params;
@@ -574,6 +588,11 @@ router.post('/invites', isAuthenticated, isAdmin, async (req: any, res) => {
       return res.status(400).json({ message: "Please enter a valid email address" });
     }
 
+    // Demo environment only: a demo sign-in account cannot be invited.
+    if (isKeptAccountInDemo(email)) {
+      return res.status(400).json({ message: "Please enter a valid email address" });
+    }
+
     if (role && !['therapist', 'admin', 'billing'].includes(role)) {
       return res.status(400).json({ message: "Invalid role" });
     }
@@ -978,7 +997,7 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
  * `fence` is given only in the demo environment (see the route above).
  * Without it this behaves exactly as it always has.
  */
-async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; commit: (req: any) => Promise<boolean> }) {
+async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; epoch: number; commit: (req: any) => Promise<boolean> }) {
   // Off unless DEMO_LOGIN_ENABLED=true (server/services/demoLoginGate.ts):
   // a public, credential-free login is not something to leave reachable by
   // default. 404, as if the route did not exist.
@@ -1004,10 +1023,13 @@ async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; co
       return res.status(500).json({ message: 'Demo unavailable' });
     }
 
+    // Inside the dedicated demo environment the account has the tour's role;
+    // everywhere else, the role it has always had.
+    const baselineRole = demoAccountBaselineRole(requestedEmail, isDemoEnvironment());
     let user = await storage.getUserByEmail(requestedEmail);
     // Ensure role matches expected demo role
-    if (user && user.role !== demoAccount.role) {
-      await storage.updateUserRole(user.id, demoAccount.role);
+    if (user && user.role !== baselineRole) {
+      await storage.updateUserRole(user.id, baselineRole);
       user = await storage.getUserByEmail(requestedEmail);
     }
     // Keep the demo account pinned to the demo practice (repairs any user that
@@ -1023,7 +1045,7 @@ async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; co
         firstName: demoAccount.firstName,
         lastName: demoAccount.lastName,
         practiceId: demoPractice.id,
-        role: demoAccount.role,
+        role: baselineRole,
       });
       logger.info('Demo user created', { email: requestedEmail, practiceId: demoPractice.id });
     }
@@ -1043,6 +1065,19 @@ async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; co
       if (req.session) {
         (req.session as any).mfaVerifiedAt = Date.now();
         (req.session as any).mfaUserId = user!.id;
+      }
+      // Demo environment: mark the session as issued here, under the gate,
+      // for this account on this practice in this reset epoch. Without a
+      // mark the session cannot be used for anything protected, so if it
+      // cannot be written there is no sign-in.
+      if (fence) {
+        try {
+          mintDemoSessionMark(req, { userId: user!.id, practiceId: demoPractice.id, epoch: fence.epoch });
+        } catch (error) {
+          logger.error('Demo login: session could not be marked', { error: error instanceof Error ? error.message : String(error) });
+          req.session = null;
+          return res.status(500).json({ message: 'Demo login failed', detail: 'session' });
+        }
       }
       const answer = () =>
         res.json({
