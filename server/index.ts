@@ -96,6 +96,7 @@ import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
 import { startDemoNightlyResetJob, stopDemoNightlyResetJob } from "./services/demoNightlyResetJob";
 import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
+import { installDemoAiBudgetGuard } from "./services/demoAiBudget";
 import { baseUrlStartupWarnings, demoBaseUrlProblems, getAppBaseUrl, isAllowedDemoOrigin } from "./services/appBaseUrl";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
 import { RedisStore } from "rate-limit-redis";
@@ -148,6 +149,15 @@ if (isDemoEnv) {
     process.exit(1);
   }
   console.log('✓ Demo environment configuration checks passed');
+  // Every model call in this process now takes one unit of the shared daily
+  // budget first. If that cannot be put in place, do not start.
+  try {
+    installDemoAiBudgetGuard();
+    console.log('✓ Demo AI daily budget guard installed');
+  } catch (error) {
+    console.error(`FATAL: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
 } else if (isProduction) {
   // Outside the demo environment the address settings never stop a start.
   // Until APP_URL is configured, each link keeps its previous fallback.

@@ -40,6 +40,7 @@ import {
   databaseHostOf,
   demoEnvironmentConfigProblems,
   isDemoEnvironment,
+  provisionDemoAiUsage,
   provisionDemoResetLedger,
 } from './services/demoEnvironment';
 
@@ -67,6 +68,12 @@ export async function runDemoMigrationGuard(env: NodeJS.ProcessEnv = process.env
       await provisionDemoResetLedger((text) => client.query(text));
     } catch {
       return ['Demo environment: the reset ledger could not be created, so the schema push must not run'];
+    }
+    // Same for the table the demo AI budget is counted in.
+    try {
+      await provisionDemoAiUsage((text) => client.query(text));
+    } catch {
+      return ['Demo environment: the AI budget table could not be created, so the schema push must not run'];
     }
   } catch (error) {
     const message = error instanceof Error && error.message.startsWith('Demo environment:')

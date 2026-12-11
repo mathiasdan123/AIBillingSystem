@@ -89,6 +89,11 @@ export const DEMO_FORBIDDEN_ENV_VARS = [
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'ELEVENLABS_API_KEY',
+  // Speech on AWS services runs through the task role, outside the model
+  // path the demo AI budget counts. Off in the demo environment.
+  'TTS_PROVIDER',
+  'VOICE_PROVIDER',
+  'TRANSCRIBE_SCRATCH_BUCKET',
   'REDIS_URL',
   'RENDER',
 ] as const;
@@ -186,6 +191,9 @@ export function demoEnvironmentConfigProblems(env: NodeJS.ProcessEnv = process.e
   // AI: the configured provider only.
   if (env.AI_PROVIDER !== 'bedrock') {
     problems.push('AI_PROVIDER must be "bedrock" in the demo environment');
+  }
+  if (demoAiDailyLimit(env) === null) {
+    problems.push(`${DEMO_AI_DAILY_LIMIT_ENV_VAR} must be a whole number from 0 to ${DEMO_AI_DAILY_LIMIT_MAX} in the demo environment`);
   }
 
   // Links and browser origins: this environment's own address, never production's.
@@ -304,4 +312,53 @@ const DEMO_RESET_LEDGER_DDL: ReadonlyArray<string> = [
  */
 export async function provisionDemoResetLedger(query: (text: string) => Promise<unknown>): Promise<void> {
   for (const statement of DEMO_RESET_LEDGER_DDL) await query(statement);
+}
+
+/**
+ * The demo AI budget: model-provider calls admitted per day, for the whole
+ * demo environment. The ceiling is fixed here; the variable may only lower
+ * it, so raising it is a code change.
+ */
+export const DEMO_AI_DAILY_LIMIT_ENV_VAR = 'DEMO_AI_DAILY_LIMIT';
+export const DEMO_AI_DAILY_LIMIT_MAX = 50;
+/** The day the budget is counted in. */
+export const DEMO_AI_BUDGET_TIME_ZONE = 'America/New_York';
+
+/** The configured limit, or null when the variable is set to something unusable. */
+export function demoAiDailyLimit(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = String(env[DEMO_AI_DAILY_LIMIT_ENV_VAR] ?? '').trim();
+  if (raw === '') return DEMO_AI_DAILY_LIMIT_MAX;
+  if (!/^\d{1,4}$/.test(raw)) return null;
+  const value = Number(raw);
+  return value <= DEMO_AI_DAILY_LIMIT_MAX ? value : null;
+}
+
+/**
+ * Where the budget is counted: one row per day. Like the reset ledger it
+ * lives in the demo-only schema, outside shared/schema.ts and outside
+ * `public`, so no schema push creates, alters or drops it and no other
+ * environment has it. It names no practice, user or session, so replacing
+ * the demo practice, signing everyone out or restarting a task changes
+ * nothing in it. The nightly reset does not touch this schema.
+ */
+export const DEMO_AI_USAGE_TABLE = `${DEMO_RESET_LEDGER_SCHEMA}.ai_daily_usage`;
+
+const DEMO_AI_USAGE_DDL: ReadonlyArray<string> = [
+  `CREATE SCHEMA IF NOT EXISTS ${DEMO_RESET_LEDGER_SCHEMA}`,
+  `CREATE TABLE IF NOT EXISTS ${DEMO_AI_USAGE_TABLE} (
+     usage_date date PRIMARY KEY,
+     admitted integer NOT NULL CHECK (admitted >= 0),
+     first_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+     last_at timestamptz NOT NULL DEFAULT clock_timestamp()
+   )`,
+];
+
+/**
+ * Create the budget table if it is not there. For the demo pre-migration
+ * check only, after its checks have passed. Safe to repeat; never touches
+ * rows. The application never creates it: if it is missing, every demo AI
+ * call is refused.
+ */
+export async function provisionDemoAiUsage(query: (text: string) => Promise<unknown>): Promise<void> {
+  for (const statement of DEMO_AI_USAGE_DDL) await query(statement);
 }

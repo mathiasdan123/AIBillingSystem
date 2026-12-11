@@ -101,6 +101,7 @@ run('demo sign-in and sessions across the nightly reset (real Postgres, real ses
     }
     // The ledger, created the way the demo pre-migration check creates it.
     await (await import('../services/demoEnvironment')).provisionDemoResetLedger((text) => setup.query(text));
+    await (await import('../services/demoEnvironment')).provisionDemoAiUsage((text) => setup.query(text));
     await setup.end();
 
     const env: Record<string, string> = {
@@ -267,6 +268,36 @@ run('demo sign-in and sessions across the nightly reset (real Postgres, real ses
     const s = await pending;
     expect(s.res.status).toBe(200);
     expect((await whoAmI(s.cookie)).status).toBe(200);
+  }, 120_000);
+
+  it('the AI budget is not per sign-in: once spent, new sign-ins, other accounts and a reset do not reopen it', async () => {
+    const { admitDemoAiCall } = await import('../services/demoAiBudget');
+    const query = (text: string, values: unknown[]) => pool.query(text, values);
+    const now = new Date('2027-09-14T07:02:00Z'); // 03:02 EDT
+    await pool.query('TRUNCATE demo_ops.ai_daily_usage');
+
+    const first = await signIn();
+    expect(first.res.status).toBe(200);
+    for (let n = 0; n < 50; n++) await admitDemoAiCall({ query, now });
+    const refused = () => expect(admitDemoAiCall({ query, now })).rejects.toMatchObject({ code: 'demo_ai_daily_limit' });
+    await refused();
+
+    // A second visitor, a brand-new session.
+    const second = await signIn();
+    expect(second.res.status).toBe(200);
+    expect(second.cookie).not.toBe(first.cookie);
+    await refused();
+
+    // The nightly reset: new practice, everyone signed out.
+    expect((await reset.runNightlyDemoReset({ now })).outcome).toBe('completed');
+    expect((await whoAmI(first.cookie)).status).toBe(401);
+    const third = await signIn();
+    expect(third.res.status).toBe(200);
+    expect((await whoAmI(third.cookie)).status).toBe(200);
+    await refused();
+
+    expect((await pool.query("SELECT usage_date::text AS day, admitted FROM demo_ops.ai_daily_usage")).rows).toEqual([{ day: '2027-09-14', admitted: 50 }]);
+    await pool.query('TRUNCATE demo_ops.ai_daily_usage');
   }, 120_000);
 
   it('if the reset epoch cannot be read, a request with a session fails closed instead of being let through', async () => {
