@@ -67,6 +67,9 @@ async function createDatabase(label: string, options: { schema: boolean }): Prom
 const scalar = (url: string, sql: string) =>
   withClient(url, async (client) => Number((await client.query(sql)).rows[0].n));
 
+/** 1 when the nightly reset's ledger exists in this database, else 0. */
+const ledgerPresent = (url: string) =>
+  scalar(url, "SELECT (to_regclass('demo_ops.reset_runs') IS NOT NULL)::int AS n");
 const publicTableCount = (url: string) =>
   scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'");
 
@@ -285,6 +288,10 @@ run('demo environment startup (real entry point, real Postgres)', () => {
 
   it('a migrated, empty demo database starts, restarts, and never gains a practice that is not a demo practice', async () => {
     const url = await createDatabase('empty', { schema: true });
+    // As the demo schema push leaves it: the schema, and the reset's ledger
+    // created by the pre-migration check.
+    const { provisionDemoResetLedger } = await import('../services/demoEnvironment');
+    await withClient(url, (client) => provisionDemoResetLedger((text) => client.query(text)));
     const sentBefore = ingest.requests();
     const nonDemo = () => scalar(url, 'SELECT count(*)::int AS n FROM practices WHERE is_demo IS NOT TRUE');
     const total = () => scalar(url, 'SELECT count(*)::int AS n FROM practices');
@@ -438,6 +445,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
 
     it('demo: no job is registered, the leader lock is never taken, and the contact form sends nothing and does not claim to', async () => {
       const url = await createDatabase('nojobs', { schema: true });
+      // The ledger, as the demo pre-migration check leaves it before the app starts.
+      const { provisionDemoResetLedger } = await import('../services/demoEnvironment');
+      await withClient(url, (client) => provisionDemoResetLedger((text) => client.query(text)));
       // The suite's other starts opt out of the scheduler; these two leave it on.
       const server = await boot({ ...demoEnv(url), DISABLE_SCHEDULER: '', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(mailPort) });
       expect(await server.waitForHealth(), server.output()).not.toBeNull();
@@ -460,15 +470,21 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const local = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(new Date(nextRun!));
       expect(local).toBe('03:00');
       expect(new Date(nextRun!).getTime() - Date.now()).toBeLessThanOrEqual(25 * 3_600_000);
-      // The one call after start: on a database where no reset has ever run
-      // it removes nothing (unless this test happens to run between 03:00 and
-      // 04:30 Eastern, when it is due) and never reports a failure.
+      // The one call after start, on a database where no reset has ever run.
+      // What it says depends on the hour this test runs at: before 03:00
+      // Eastern nothing is due; from 03:00:00 to 03:14:59 the reset runs;
+      // after that the morning's reset is reported as missed. In no case
+      // is it reported as failed, and outside the window nothing is removed.
       const reconcile = Date.now() + 20_000;
-      while (Date.now() < reconcile && !/Demo nightly reset(:| completed)/.test(server.output().replace(/Demo nightly reset scheduled/g, ''))) {
+      while (Date.now() < reconcile && !/Demo nightly reset(:| completed| MISSED)/.test(server.output().replace(/Demo nightly reset scheduled/g, ''))) {
         await new Promise((r) => setTimeout(r, 250));
       }
-      expect(server.output()).toMatch(/Demo nightly reset: nothing done \(not_due\)|Demo nightly reset completed/);
-      expect(server.output()).not.toMatch(/Demo nightly reset (FAILED|MISSED)/);
+      const said = server.output();
+      expect(said).toMatch(/Demo nightly reset: nothing done \(not_due\)|Demo nightly reset completed|Demo nightly reset MISSED: nothing was removed/);
+      expect(said).not.toMatch(/Demo nightly reset FAILED/);
+      if (/Demo nightly reset MISSED/.test(said) || /nothing done \(not_due\)/.test(said)) {
+        expect(await scalar(url, 'SELECT count(*)::int AS n FROM demo_ops.reset_runs')).toBe(0);
+      }
 
       // The run-time flag the banner reads.
       const release = JSON.parse((await fetchText(server.port, '/api/release')).text);
@@ -669,6 +685,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const result = await guard(demoEnv(url));
       expect(result.code, result.output).toBe(0);
       expect(result.output).toMatch(/Demo pre-migration check passed/);
+      // Its last step: the nightly reset's ledger, outside the public schema.
+      expect(await ledgerPresent(url)).toBe(1);
+      expect(await publicTableCount(url)).toBe(0);
     }, 120_000);
 
     it('the pre-migration check refuses a database holding a practice that is not a demo practice', async () => {
@@ -677,6 +696,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const result = await guard(demoEnv(url));
       expect(result.code, result.output).toBe(1);
       expect(result.output).toMatch(/not a demo practice/);
+      expect(await ledgerPresent(url)).toBe(0); // a refused check creates nothing
     }, 120_000);
 
     it('the pre-migration check refuses a host other than the one named for the demo, and refuses to run outside demo', async () => {
@@ -688,6 +708,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const outsideDemo = await guard(productionEnv(url));
       expect(outsideDemo.code, outsideDemo.output).toBe(1);
       expect(outsideDemo.output).toMatch(/demo environment only/);
+      expect(await ledgerPresent(url)).toBe(0);
     }, 120_000);
 
     describe('the packaged command: npm run db:push:demo -- --force', () => {
@@ -698,10 +719,11 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       // No server/ source and no TypeScript runner are involved.
       let layout = '';
       const command = ['npm', 'run', 'db:push:demo', '--', '--force'];
-      const runPackaged = (env: Record<string, string>) =>
+      const runPackaged = (env: Record<string, string>) => runNodeIn(layout, command, env);
+      const runNodeIn = (cwd: string, args: string[], env: Record<string, string>) =>
         new Promise<{ code: number | null; output: string }>((resolve) => {
-          const child = spawn(command[0], command.slice(1), {
-            cwd: layout,
+          const child = spawn(args[0], args.slice(1), {
+            cwd,
             env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
             stdio: ['ignore', 'pipe', 'pipe'],
           });
@@ -744,10 +766,23 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         ).toBe(1);
         expect(await scalar(url, 'SELECT count(*)::int AS n FROM practices')).toBe(0);
 
+        // The ledger was created by the check, before the push, on a clean
+        // database; the push neither created it in public nor removed it.
+        expect(await ledgerPresent(url)).toBe(1);
+        expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%reset_runs%'")).toBe(0);
+        expect(
+          await withClient(url, async (client) => (await client.query(
+            "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) AS cols FROM information_schema.columns WHERE table_schema = 'demo_ops' AND table_name = 'reset_runs'",
+          )).rows[0].cols),
+        ).toBe('id,reset_date,status,removed_at,removed_rows,completed_at,seeded_practice_ref,recovery_attempts,last_failure');
+        await withClient(url, (client) => client.query("INSERT INTO demo_ops.reset_runs (reset_date, status, removed_at) VALUES ('2027-01-05', 'completed', now())"));
+
         // The same command against the now-initialized database (every later deploy).
         const second = await runPackaged(demoEnv(url));
         expect(second.code, second.output).toBe(0);
         expect(await publicTableCount(url)).toBe(expectedTables);
+        // The ledger and what it records survive a later push.
+        expect(await scalar(url, 'SELECT count(*)::int AS n FROM demo_ops.reset_runs')).toBe(1);
       }, 300_000);
 
       it('a DIRECT_URL that is not the demo host is rejected and neither database is changed', async () => {
@@ -766,6 +801,8 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         expect(result.output).not.toMatch(/Demo pre-migration check passed/);
         expect(await publicTableCount(named)).toBe(0);
         expect(await publicTableCount(other)).toBe(0);
+        expect(await ledgerPresent(named)).toBe(0);
+        expect(await ledgerPresent(other)).toBe(0);
       }, 180_000);
 
       it('a non-demo fixture stops the packaged command before the push', async () => {
@@ -774,7 +811,19 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         const result = await runPackaged(demoEnv(url));
         expect(result.code, result.output).not.toBe(0);
         expect(result.output).toMatch(/not a demo practice/);
+        expect(await ledgerPresent(url)).toBe(0);
       }, 180_000);
+
+      it('the plain push outside the demo environment (production\'s command) creates no ledger and no extra table', async () => {
+        const url = await createDatabase('packaged_prod', { schema: false });
+        const result = await runNodeIn(layout, ['npx', 'drizzle-kit', 'push', '--force'], productionEnv(url));
+        expect(result.code, result.output).toBe(0);
+        const expectedTables = schemaStatements.filter((statement) => /^CREATE TABLE /i.test(statement)).length;
+        expect(await publicTableCount(url)).toBe(expectedTables);
+        expect(await ledgerPresent(url)).toBe(0);
+        expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.schemata WHERE schema_name = 'demo_ops'")).toBe(0);
+        expect(await scalar(url, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name LIKE '%reset_runs%'")).toBe(0);
+      }, 300_000);
     });
 
     it('a schema push in the demo environment that skipped the check is refused and creates nothing', async () => {

@@ -341,8 +341,9 @@ describe('source rules', () => {
   it('the job pulls in none of the production scheduler, mail, text or payer code', () => {
     const imports = [...read('services/demoNightlyResetJob.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort();
     expect(imports).toEqual(['./demoEnvironment', './demoReset', './logger']);
-    const resetImports = [...read('services/demoReset.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort();
-    expect(resetImports).toEqual(['../db', './demoAccounts', './demoEnvironment', './demoPractice', './logger', 'drizzle-orm', 'pg']);
+    const resetImports = [...new Set([...read('services/demoReset.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]))].sort();
+    expect(resetImports).toEqual(['../db', './demoAccounts', './demoEnvironment', './demoGateContext', './demoPractice', './logger', 'drizzle-orm', 'pg']);
+    expect([...read('services/demoGateContext.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort()).toEqual(['async_hooks', 'pg']);
   });
 
   it('the production scheduler still registers nothing in the demo environment and knows nothing of this job', () => {

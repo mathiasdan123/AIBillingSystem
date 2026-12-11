@@ -21,14 +21,17 @@
  * answer the start-up check gives, so that evidence is still there for the
  * next start.
  */
-import type { PoolClient } from 'pg';
+import pg from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { sql, type SQL } from 'drizzle-orm';
 import { db, getPool } from '../db';
 import logger from './logger';
 import { ensureDemoPractice } from './demoPractice';
 import { DEMO_ACCOUNTS } from './demoAccounts';
+import { runWithDemoGateConnection } from './demoGateContext';
 import {
   DEMO_DATABASE_HOST_ENV_VAR,
+  DEMO_RESET_LEDGER_TABLE,
   assertDemoDatabase,
   canonicalHost,
   demoEnvironmentConfigProblems,
@@ -190,8 +193,6 @@ export const NIGHTLY_RESET_KEPT_TABLES: ReadonlyArray<string> = [
   'payer_integrations',
   'reimbursement_benchmarks',
   'audit_log',
-  // The reset's own record. Emptying it would forget that today's reset ran.
-  'demo_reset_runs',
 ];
 
 /**
@@ -343,8 +344,8 @@ export const DEMO_RESET_HOUR = 3;
  * the reset as missed and removes nothing: a restart in the daytime never
  * wipes the demo under visitors.
  */
-export const DEMO_RESET_CATCH_UP_MINUTES = 90;
-export const DEMO_RESET_LEDGER_TABLE = 'demo_reset_runs';
+export const DEMO_RESET_CATCH_UP_MINUTES = 15;
+export { DEMO_RESET_LEDGER_TABLE };
 
 export type NightlyResetOutcome =
   /** This call removed the data, seeded the practice again and checked it. */
@@ -475,49 +476,174 @@ const KEPT_EMAILS = DEMO_SIGN_IN_ACCOUNTS.map((account) => account.email.toLower
 export type DemoGateMode = 'shared' | 'exclusive';
 
 /**
+ * Connections for the gate, apart from the application's pool.
+ *
+ * A gate holder keeps its connection for as long as it holds the gate, and
+ * the work it does meanwhile (sign-in, storing a session, seeding) needs
+ * connections of its own. If both came from one pool, enough callers
+ * waiting at the gate could take every connection and leave none for the
+ * work that would let any of them finish. So the gate has its own few
+ * connections and never takes one from the application's pool, and nothing
+ * holds an application connection while it waits for the gate.
+ *
+ * Bounds, per task:
+ *   - at most DEMO_GATE_CONNECTIONS callers are at or inside the gate; the
+ *     rest wait in line, in order;
+ *   - a caller waits at most `waitMs` in total (line + database lock) and
+ *     is then told the gate is busy (`ran: false`), which callers turn into
+ *     a retryable answer;
+ *   - a holder that has not finished after `maxHoldMs` loses the gate: its
+ *     connection is closed, which frees the lock, and the call fails with
+ *     DemoGateHoldExceeded.
+ */
+export const DEMO_GATE_CONNECTIONS = 3;
+export const DEMO_GATE_DEFAULT_WAIT_MS = 10_000;
+export const DEMO_GATE_MAX_HOLD_MS = 60_000;
+
+export class DemoGateHoldExceeded extends Error {
+  constructor() {
+    super('the demo reset gate was held for too long and has been given up');
+    this.name = 'DemoGateHoldExceeded';
+  }
+}
+
+let gatePool: Pool | null = null;
+
+async function getGatePool(): Promise<Pool> {
+  if (gatePool) return gatePool;
+  const appPool = await getPool();
+  // Same database, same connection settings; only the size differs.
+  const created: Pool = new pg.Pool({
+    ...(appPool.options ?? {}),
+    max: DEMO_GATE_CONNECTIONS,
+    connectionTimeoutMillis: 0, // the wait is bounded by each caller's own deadline
+    idleTimeoutMillis: 30_000,
+    keepAlive: true,
+  });
+  // An idle connection dropped by the server must not take the process down.
+  created.on('error', () => {});
+  gatePool = created;
+  return created;
+}
+
+/** For shutdown and tests: close the gate's connections. */
+export async function closeDemoGatePool(): Promise<void> {
+  const closing = gatePool;
+  gatePool = null;
+  if (closing) await closing.end().catch(() => {});
+}
+
+/** How many gate connections exist, are idle, and how many callers wait in line. */
+export function demoGatePoolState(): { total: number; idle: number; waiting: number } {
+  return gatePool
+    ? { total: gatePool.totalCount, idle: gatePool.idleCount, waiting: gatePool.waitingCount }
+    : { total: 0, idle: 0, waiting: 0 };
+}
+
+interface GateHold {
+  client: PoolClient;
+  /** Give the gate up. `broken` closes the connection instead of reusing it. */
+  release: (broken?: boolean) => Promise<void>;
+}
+
+/**
+ * Take the gate, waiting at most `waitMs` altogether. null = busy. Throws
+ * only when the database cannot be reached or answers with an error.
+ */
+async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<GateHold | null> {
+  const deadline = Date.now() + Math.max(1, Math.floor(waitMs));
+  const pool = await getGatePool();
+
+  // 1. A place in line for one of the gate's connections.
+  let timer: NodeJS.Timeout | undefined;
+  const pending = pool.connect();
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(1, deadline - Date.now()));
+  });
+  let client: PoolClient | null;
+  try {
+    client = await Promise.race([pending, timedOut]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!client) {
+    // Gave up waiting: hand the connection straight back when it arrives.
+    pending.then((late) => late.release(), () => {});
+    return null;
+  }
+
+  // 2. The database lock, for whatever is left of the wait.
+  const lockFn = mode === 'shared' ? 'pg_advisory_lock_shared' : 'pg_advisory_lock';
+  const unlockFn = mode === 'shared' ? 'pg_advisory_unlock_shared' : 'pg_advisory_unlock';
+  let released = false;
+  const held = client;
+  const release = async (broken = false): Promise<void> => {
+    if (released) return;
+    released = true;
+    let close = broken;
+    if (!close) {
+      try {
+        await held.query(`SELECT ${unlockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
+        await held.query('RESET lock_timeout');
+      } catch {
+        close = true;
+      }
+    }
+    // A closed connection gives up its locks; that is the fallback.
+    held.release(close ? true : undefined);
+  };
+  try {
+    await held.query(`SET lock_timeout = '${Math.max(1, deadline - Date.now())}ms'`);
+    await held.query(`SELECT ${lockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
+    // The wait limit was for the gate only; later locks on this connection
+    // set their own.
+    await held.query('RESET lock_timeout');
+  } catch (error) {
+    released = true;
+    if ((error as { code?: string })?.code === '55P03') {
+      await held.query('RESET lock_timeout').then(() => held.release(), () => held.release(true));
+      return null;
+    }
+    held.release(true);
+    throw error;
+  }
+  return { client: held, release };
+}
+
+/**
  * Run `fn` while holding the demo reset gate.
  *
  *   exclusive  the nightly reset and the manual reset: one at a time, and
  *              not while any sign-in is under way
  *   shared     a demo sign-in: any number together, never during a reset
  *
- * The gate is a database lock on a connection of its own, so it is shared by
- * every task and is given up if the task dies. `ran: false` means the gate
- * could not be had within the wait; nothing was run.
+ * The gate is a database lock, so it is shared by every task and is given
+ * up if the task dies. `ran: false` means the gate could not be had within
+ * the wait; nothing was run. Whatever happens to `fn` (it returns, throws,
+ * or runs past `maxHoldMs`), the gate and its connection are given up.
  */
 export async function withDemoResetGate<T>(
   mode: DemoGateMode,
   fn: () => Promise<T>,
-  options: { waitMs?: number } = {},
+  options: { waitMs?: number; maxHoldMs?: number } = {},
 ): Promise<{ ran: true; value: T } | { ran: false }> {
-  const client = await (await getPool()).connect();
-  let broken = false;
-  let held = false;
-  const lockFn = mode === 'shared' ? 'pg_advisory_lock_shared' : 'pg_advisory_lock';
-  const unlockFn = mode === 'shared' ? 'pg_advisory_unlock_shared' : 'pg_advisory_unlock';
+  const hold = await acquireDemoGate(mode, options.waitMs ?? DEMO_GATE_DEFAULT_WAIT_MS);
+  if (!hold) return { ran: false };
+  let timer: NodeJS.Timeout | undefined;
+  let overran = false;
   try {
-    await client.query(`SET lock_timeout = '${Math.max(1, Math.floor(options.waitMs ?? 10_000))}ms'`);
-    try {
-      await client.query(`SELECT ${lockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
-      held = true;
-    } catch (error) {
-      if ((error as { code?: string })?.code === '55P03') return { ran: false };
-      throw error;
-    }
-    return { ran: true, value: await fn() };
-  } catch (error) {
-    broken = true; // do not hand a connection in an unknown state back to the pool
-    throw error;
+    const work = runWithDemoGateConnection(hold.client, fn);
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        overran = true;
+        reject(new DemoGateHoldExceeded());
+      }, Math.max(1, Math.floor(options.maxHoldMs ?? DEMO_GATE_MAX_HOLD_MS)));
+    });
+    work.catch(() => {}); // if the limit wins, a later failure of fn is not unhandled
+    return { ran: true, value: await Promise.race([work, limit]) };
   } finally {
-    if (!broken) {
-      try {
-        if (held) await client.query(`SELECT ${unlockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
-        await client.query('RESET lock_timeout');
-      } catch {
-        broken = true;
-      }
-    }
-    client.release(broken ? true : undefined);
+    if (timer) clearTimeout(timer);
+    await hold.release(overran);
   }
 }
 
@@ -589,34 +715,27 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
   // Before a connection is even opened.
   if (!isDemoEnvironment(env)) return finish('refused', 'the demo environment switch is off');
 
-  let client: PoolClient;
+  // 1. The gate. One reset at a time, and none while a sign-in or a manual
+  //    reset is under way. It is held on one of the gate's own connections
+  //    (never the application pool's), and the removal runs on that same
+  //    connection, so a task that dies gives up both together.
+  let hold: GateHold | null;
   try {
-    client = await (await getPool()).connect();
+    hold = await acquireDemoGate('exclusive', waitMs);
   } catch (error) {
     return finish('failed_nothing_removed', `could not connect to the database (${describeFailure(error)})`);
   }
+  if (!hold) return finish('skipped_busy', 'the demo was busy (a reset or a sign-in) for the whole wait');
+  const client = hold.client;
 
-  let holdsGate = false;
   let connectionBroken = false;
   let inTransaction = false;
   try {
-    // 1. The gate. One reset at a time, and none while a sign-in or a manual
-    //    reset is under way. It belongs to this connection, so a task that
-    //    dies gives it up.
+    // Locks taken during the removal wait this long for writers in flight.
     await client.query(`SET lock_timeout = '${waitMs}ms'`);
-    try {
-      await client.query('SELECT pg_advisory_lock($1)', [DEMO_RESET_LOCK_KEY]);
-      holdsGate = true;
-    } catch (error) {
-      if ((error as { code?: string })?.code === '55P03') {
-        return finish('skipped_busy', 'the demo was busy (a reset or a sign-in) for the whole wait');
-      }
-      throw error;
-    }
-
     // 2. The ledger must be there. Without it "once a day" cannot be kept,
     //    so nothing is removed.
-    const ledger = await client.query('SELECT to_regclass($1) IS NOT NULL AS present', [`public.${DEMO_RESET_LEDGER_TABLE}`]);
+    const ledger = await client.query('SELECT to_regclass($1) IS NOT NULL AS present', [DEMO_RESET_LEDGER_TABLE]);
     if (ledger.rows[0]?.present !== true) {
       return finish('refused', 'the reset ledger table is missing; run the demo schema push');
     }
@@ -643,7 +762,7 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
       };
       let practiceId: number;
       try {
-        practiceId = (await reseed()).id;
+        practiceId = (await runWithDemoGateConnection(client, () => reseed())).id;
       } catch (error) {
         return fail('seed_failed', `seeding failed (${describeFailure(error)})`);
       }
@@ -691,14 +810,18 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
     if (done.rows.length > 0) return finish('already_completed', 'the reset for this date is already recorded');
 
     if (!inWindow) {
-      const any = await client.query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} LIMIT 1`);
-      if (any.rows.length === 0) return finish('not_due', 'no reset has run here yet; the first is due at the next 03:00 Eastern');
       if (beforeDue) {
+        // Before today's 03:00: the question is whether yesterday's ran.
         const previous = await client.query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} WHERE reset_date = $1::date`, [yesterday]);
         if (previous.rows.length > 0) return finish('not_due', 'the next reset is due at 03:00 Eastern');
+        // A ledger with nothing in it has no earlier reset to have missed.
+        const any = await client.query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} LIMIT 1`);
+        if (any.rows.length === 0) return finish('not_due', 'no reset has run here yet; the first is due at 03:00 Eastern');
         result.resetDate = yesterday;
         return finish('missed_window', `the reset for ${yesterday} did not run; nothing was removed`);
       }
+      // Past today's window with no record for today: missed, whatever the
+      // ledger holds, including nothing at all. A late start never removes.
       return finish('missed_window', `the reset for ${today} did not run within ${DEMO_RESET_CATCH_UP_MINUTES} minutes of 03:00 Eastern; nothing was removed`);
     }
 
@@ -812,15 +935,7 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
       `unexpected failure (${describeFailure(error)})`,
     );
   } finally {
-    if (!connectionBroken) {
-      try {
-        if (holdsGate) await client.query('SELECT pg_advisory_unlock($1)', [DEMO_RESET_LOCK_KEY]);
-        await client.query('RESET lock_timeout');
-      } catch {
-        connectionBroken = true;
-      }
-    }
     // A broken connection is closed, not reused: that is what frees its lock.
-    client.release(connectionBroken ? true : undefined);
+    await hold.release(connectionBroken);
   }
 }

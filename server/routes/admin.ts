@@ -201,7 +201,7 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     });
 
     // The ordered deletes and the re-seed live in the shared reset service.
-    const { resetDemoPracticeData, withDemoResetGate } = await import('../services/demoReset');
+    const { resetDemoPracticeData, withDemoResetGate, DemoGateHoldExceeded } = await import('../services/demoReset');
     let outcome: Awaited<ReturnType<typeof resetDemoPracticeData>>;
     if (!isDemoEnvironment()) {
       outcome = await resetDemoPracticeData(practiceId);
@@ -209,11 +209,18 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
       // Demo environment: never at the same time as the nightly reset or a
       // demo sign-in. If the nightly reset replaced the practice while this
       // request waited, there is nothing left for it to reset.
-      const gate = await withDemoResetGate('exclusive', async () => {
-        const current = await storage.getPractice(practiceId);
-        if (!current || (current as any).isDemo !== true) return null;
-        return resetDemoPracticeData(practiceId);
-      });
+      type ScopedOutcome = Awaited<ReturnType<typeof resetDemoPracticeData>>;
+      let gate: { ran: true; value: ScopedOutcome | null } | { ran: false };
+      try {
+        gate = await withDemoResetGate('exclusive', async () => {
+          const current = await storage.getPractice(practiceId);
+          if (!current || (current as any).isDemo !== true) return null;
+          return resetDemoPracticeData(practiceId);
+        });
+      } catch (error) {
+        if (!(error instanceof DemoGateHoldExceeded)) throw error;
+        gate = { ran: false };
+      }
       if (!gate.ran) {
         res.set('Retry-After', '10');
         return res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });

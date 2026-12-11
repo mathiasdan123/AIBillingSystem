@@ -17,12 +17,17 @@ const h = vi.hoisted(() => ({
   storage: { getUser: vi.fn(), getPractice: vi.fn(), createAuditLog: vi.fn() },
   resetDemoPracticeData: vi.fn(),
   withDemoResetGate: vi.fn(),
+  DemoGateHoldExceeded: Error as unknown as new () => Error,
 }));
 
 vi.mock('../storage', () => ({ storage: h.storage }));
 vi.mock('../db', () => ({ db: {}, getDb: async () => ({}) }));
 vi.mock('../seeds', () => ({ seedDatabase: vi.fn() }));
-vi.mock('../services/demoReset', () => ({ resetDemoPracticeData: h.resetDemoPracticeData, withDemoResetGate: h.withDemoResetGate }));
+vi.mock('../services/demoReset', () => {
+  class DemoGateHoldExceeded extends Error {}
+  h.DemoGateHoldExceeded = DemoGateHoldExceeded;
+  return { resetDemoPracticeData: h.resetDemoPracticeData, withDemoResetGate: h.withDemoResetGate, DemoGateHoldExceeded };
+});
 vi.mock('../services/cacheService', () => ({ cache: { clear: vi.fn(), getStats: vi.fn(() => ({})) } }));
 vi.mock('../scheduler', () => ({ triggerHardDeletionNow: vi.fn() }));
 vi.mock('../payer-integrations/adapters/payers/StediAdapter', () => ({ StediAdapter: class {} }));
@@ -88,6 +93,14 @@ describe('demo switch on', () => {
     expect(res.status).toBe(503);
     expect(res.headers['retry-after']).toBe('10');
     expect(h.resetDemoPracticeData).not.toHaveBeenCalled();
+    expect(h.storage.createAuditLog).not.toHaveBeenCalled();
+  });
+
+  it('a reset that runs past the gate\'s hold limit: 503 with Retry-After, not reported as done', async () => {
+    h.withDemoResetGate.mockImplementation(async () => { throw new h.DemoGateHoldExceeded(); });
+    const res = await post();
+    expect(res.status).toBe(503);
+    expect(res.headers['retry-after']).toBe('10');
     expect(h.storage.createAuditLog).not.toHaveBeenCalled();
   });
 

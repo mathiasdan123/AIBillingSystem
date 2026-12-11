@@ -26,6 +26,10 @@
  *     database with no schema yet passes: that is the state before the
  *     first push.
  *
+ * What it creates, only after all of the above has passed: the nightly
+ * reset's ledger (demo_ops.reset_runs; see demoEnvironment.ts). Nothing
+ * else, and nothing when any check fails.
+ *
  * Outside the demo environment it refuses to run, so it cannot be mistaken
  * for a check that covers anything else.
  */
@@ -36,6 +40,7 @@ import {
   databaseHostOf,
   demoEnvironmentConfigProblems,
   isDemoEnvironment,
+  provisionDemoResetLedger,
 } from './services/demoEnvironment';
 
 export async function runDemoMigrationGuard(env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
@@ -55,6 +60,14 @@ export async function runDemoMigrationGuard(env: NodeJS.ProcessEnv = process.env
   try {
     await client.connect();
     await assertDemoDatabase((text) => client.query(text), { allowMissingSchema: true });
+    // Every check has passed. Last step: make sure the nightly reset's ledger
+    // exists. It lives outside the public schema and outside shared/schema.ts,
+    // so the push that follows neither creates nor drops it.
+    try {
+      await provisionDemoResetLedger((text) => client.query(text));
+    } catch {
+      return ['Demo environment: the reset ledger could not be created, so the schema push must not run'];
+    }
   } catch (error) {
     const message = error instanceof Error && error.message.startsWith('Demo environment:')
       ? error.message

@@ -923,22 +923,36 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
   // practice until its session has been stored, so a reset cannot replace
   // the practice underneath it or leave a session that points at the old one.
   if (!isDemoEnvironment() || !isDemoLoginEnabled()) return demoLogin(req, res);
+  const busy = () => {
+    if (res.headersSent) return;
+    res.set('Retry-After', '10');
+    res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
+  };
+  const { withDemoResetGate, DemoGateHoldExceeded } = await import('../services/demoReset');
   try {
-    const { withDemoResetGate } = await import('../services/demoReset');
     const gate = await withDemoResetGate('shared', async () => {
-      // The session is written as the response ends; hold the gate until then.
+      // The session is written as the response ends; hold the gate until
+      // then. A response that is aborted closes, which also ends the hold.
+      const over = () => res.closed || res.destroyed || res.writableFinished;
+      // The caller went away while this request waited at the gate.
+      if (over()) return;
       const finished = new Promise<void>((resolve) => {
         res.once('finish', () => resolve());
         res.once('close', () => resolve());
       });
       await demoLogin(req, res);
-      await finished;
+      if (!over()) await finished;
     });
-    if (!gate.ran && !res.headersSent) {
-      res.set('Retry-After', '10');
-      res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
-    }
+    if (!gate.ran) busy();
   } catch (error) {
+    if (error instanceof DemoGateHoldExceeded) {
+      // The gate has been given up, so a reset may now run. This sign-in
+      // must not finish behind it: drop its session and answer "try again".
+      req.session = null;
+      if (res.headersSent) res.destroy();
+      else busy();
+      return;
+    }
     logger.error('Demo login error', { error: error instanceof Error ? error.name : 'error' });
     if (!res.headersSent) res.status(500).json({ message: 'Demo login failed' });
   }

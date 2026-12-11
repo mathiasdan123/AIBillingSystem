@@ -99,6 +99,8 @@ run('demo sign-in and sessions across the nightly reset (real Postgres, real ses
     for (const statement of readFileSync(path.join(out, sqlFile), 'utf8').split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
       await setup.query(statement);
     }
+    // The ledger, created the way the demo pre-migration check creates it.
+    await (await import('../services/demoEnvironment')).provisionDemoResetLedger((text) => setup.query(text));
     await setup.end();
 
     const env: Record<string, string> = {
@@ -135,6 +137,7 @@ run('demo sign-in and sessions across the nightly reset (real Postgres, real ses
   }, 300_000);
 
   afterAll(async () => {
+    await reset?.closeDemoGatePool().catch(() => {});
     await pool?.end().catch(() => {});
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
@@ -268,12 +271,12 @@ run('demo sign-in and sessions across the nightly reset (real Postgres, real ses
 
   it('if the reset epoch cannot be read, a request with a session fails closed instead of being let through', async () => {
     const { cookie } = await signIn();
-    await pool.query('ALTER TABLE demo_reset_runs RENAME TO demo_reset_runs_hidden');
+    await pool.query('ALTER TABLE demo_ops.reset_runs RENAME TO reset_runs_hidden');
     try {
       const res = await whoAmI(cookie);
       expect(res.status).toBe(500);
     } finally {
-      await pool.query('ALTER TABLE demo_reset_runs_hidden RENAME TO demo_reset_runs');
+      await pool.query('ALTER TABLE demo_ops.reset_runs_hidden RENAME TO reset_runs');
     }
     expect((await whoAmI(cookie)).status).toBe(200);
   }, 120_000);

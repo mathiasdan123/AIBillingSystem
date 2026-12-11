@@ -4769,26 +4769,6 @@ export const maintenanceWindows = pgTable("maintenance_windows", {
   index("idx_maintenance_windows_active_range").on(table.startsAt, table.endsAt),
 ]);
 
-// Demo environment only: one row per Eastern calendar date on which the
-// nightly reset removed the demo data. The row is written in the same
-// transaction as the removal, so "was today's reset done?" has one durable
-// answer for every task and every restart. Unused (and empty) elsewhere.
-// No foreign keys: the practice it names is itself replaced by a reset.
-export const demoResetRuns = pgTable("demo_reset_runs", {
-  id: serial("id").primaryKey(),
-  resetDate: date("reset_date").notNull().unique(),
-  // removed   = data removed and committed; seeding not yet confirmed
-  // completed = seeded again and checked
-  status: varchar("status").notNull(),
-  removedAt: timestamp("removed_at", { withTimezone: true }).notNull(),
-  removedRows: integer("removed_rows").default(0).notNull(),
-  completedAt: timestamp("completed_at", { withTimezone: true }),
-  seededPracticeRef: integer("seeded_practice_ref"),
-  recoveryAttempts: integer("recovery_attempts").default(0).notNull(),
-  // A fixed code, never free text.
-  lastFailure: varchar("last_failure"),
-});
-
 export const maintenanceWindowsRelations = relations(maintenanceWindows, ({ one }) => ({
   practice: one(practices, {
     fields: [maintenanceWindows.practiceId],
