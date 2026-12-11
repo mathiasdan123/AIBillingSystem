@@ -18,3 +18,24 @@ export const DEMO_ACCOUNTS: Record<string, DemoAccount> = {
   'reviewer1@demo.com': { password: demoReviewerPassword, firstName: 'Reviewer', lastName: 'Demo', role: 'admin' },
   'reviewer2@demo.com': { password: demoReviewerPassword, firstName: 'Reviewer', lastName: 'Two', role: 'admin' },
 };
+
+/** The addresses of the demo sign-in accounts, lower case. */
+export const DEMO_ACCOUNT_EMAILS: ReadonlySet<string> = new Set(Object.keys(DEMO_ACCOUNTS));
+
+/** True when the address is one of the demo sign-in accounts. */
+export function isDemoAccountEmail(email: string | null | undefined): boolean {
+  return typeof email === 'string' && DEMO_ACCOUNT_EMAILS.has(email.toLowerCase().trim());
+}
+
+/**
+ * The role a demo sign-in account is created with and restored to inside
+ * the dedicated demo environment: enough for the sample-data tour (patients,
+ * calendar, notes, claims and the practice's figures) and nothing that
+ * manages users or settings. Outside that environment the account keeps the
+ * role listed above, as before.
+ */
+export const DEMO_ENVIRONMENT_ACCOUNT_ROLE = 'billing';
+
+export function demoAccountBaselineRole(email: string, inDemoEnvironment: boolean): string {
+  return inDemoEnvironment ? DEMO_ENVIRONMENT_ACCOUNT_ROLE : DEMO_ACCOUNTS[email.toLowerCase().trim()].role;
+}

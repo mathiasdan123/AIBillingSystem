@@ -15,6 +15,10 @@
  *   - a session whose stamp is not the current epoch is never returned: it
  *     is destroyed and the request is treated as signed out.
  *
+ * A session issued by the demo sign-in also has an absolute lifetime, counted
+ * from that sign-in. Past it the session is treated exactly like one from
+ * before a reset: never returned, never written.
+ *
  * A demo sign-in is additionally fenced to the reset gate (DemoSignInFence):
  * once it no longer holds the gate, because it ran too long, its gate
  * connection was lost, or its caller went away, nothing it does can store a
@@ -30,6 +34,7 @@
  */
 import type { RequestHandler } from 'express';
 import type { SessionData, Store } from 'express-session';
+import { demoSessionMarkExpired } from './demoSessionMark';
 
 // Loaded on first use: this file is imported wherever the session
 // middleware is, and must not pull the database in with it.
@@ -153,13 +158,19 @@ export function guardDemoSessionStore<T extends Store>(store: T, readEpoch: () =
   const requestOf = (session: unknown): Carrier | undefined => (session as { req?: Carrier } | null | undefined)?.req;
   const fenceOf = (session: unknown) => requestOf(session)?.[SIGN_IN_FENCE] as DemoSignInFence | undefined;
   const remove = (sid: string) => new Promise<void>((resolve) => destroy(sid, () => resolve()));
+  // A session the demo sign-in issued ends a fixed time after it was issued
+  // (services/demoKeptSession.ts). Activity does not move that time: it is
+  // part of the mark, which is written once and signed.
+  const expired = (session: unknown) => demoSessionMarkExpired(session as Record<string, unknown> | null | undefined);
 
   store.get = (sid, callback) => {
     get(sid, (error, session) => {
       if (error || !session) return callback(error, session);
       readEpoch().then(
         (epoch) => {
-          if (stampOf(session) === epoch) return callback(null, session);
+          // Current epoch, and (for a session the demo sign-in issued) still
+          // inside its absolute lifetime. Otherwise it is gone.
+          if (stampOf(session) === epoch && !expired(session)) return callback(null, session);
           destroy(sid, () => callback(null, null));
         },
         (epochError) => callback(epochError),
@@ -170,6 +181,9 @@ export function guardDemoSessionStore<T extends Store>(store: T, readEpoch: () =
   store.set = (sid, session, callback) => {
     const fence = fenceOf(session);
     if (fence?.revoked) return callback?.(new DemoSignInFenced());
+    // Past its absolute lifetime: never written again, by anything. A
+    // request that was already under way cannot bring it back.
+    if (expired(session)) return fence ? callback?.(new DemoSignInFenced()) : void remove(sid).then(() => callback?.());
     readEpoch().then(
       (epoch) => {
         // The generation this work belongs to: the gate's for a sign-in,
@@ -202,6 +216,7 @@ export function guardDemoSessionStore<T extends Store>(store: T, readEpoch: () =
   if (touch) {
     store.touch = (sid, session, callback) => {
       if (fenceOf(session)?.revoked) return callback?.();
+      if (expired(session)) return void remove(sid).then(() => callback?.());
       readEpoch().then(
         (epoch) => {
           if (stampOf(session) !== epoch) return callback?.();

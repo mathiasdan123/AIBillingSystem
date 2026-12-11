@@ -1,5 +1,6 @@
 import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
+import { isKeptAccountInDemo } from '../services/demoKeptSession';
 import { Router } from 'express';
 import passport from 'passport';
 import { Strategy as LocalStrategy } from 'passport-local';
@@ -302,6 +303,12 @@ router.post('/signup', registrationLimiter, async (req, res) => {
       });
     }
 
+    // Demo environment only: a demo sign-in account's address cannot be
+    // claimed by signing up, whether or not the account exists yet.
+    if (isKeptAccountInDemo(normalizedEmail)) {
+      return res.status(400).json({ message: 'Unable to create account with this email' });
+    }
+
     // Check if user already exists
     const existingUser = await storage.getUserByEmail(normalizedEmail);
     if (existingUser) {
@@ -421,6 +428,12 @@ router.post('/register', registrationLimiter, async (req, res) => {
       });
     }
 
+    // Demo environment only: a demo sign-in account's address cannot be
+    // claimed by registering, with or without an invite.
+    if (isKeptAccountInDemo(normalizedEmail)) {
+      return res.status(400).json({ message: 'Unable to create account with this email' });
+    }
+
     // Check if user already exists
     const existingUser = await storage.getUserByEmail(normalizedEmail);
     if (existingUser) {
@@ -511,6 +524,12 @@ router.post('/register', registrationLimiter, async (req, res) => {
  * Login with email and password
  */
 router.post('/login', authLimiter, (req, res, next) => {
+  // Demo environment only: a demo sign-in account is entered through the
+  // demo sign-in and nothing else. Same answer as a wrong password; nothing
+  // is looked up, counted or stored.
+  if (isKeptAccountInDemo(typeof req.body?.email === 'string' ? req.body.email : null)) {
+    return res.status(401).json({ message: 'Invalid email or password' });
+  }
   passport.authenticate('local', (err: any, user: any, info: any) => {
     if (err) {
       logger.error('Login authentication error', { error: err });
@@ -615,6 +634,12 @@ router.post('/forgot-password', passwordResetLimiter, async (req, res) => {
     // Always return success to prevent email enumeration
     const successMessage = 'If an account exists with this email, you will receive a password reset link.';
 
+    // Demo environment only: a demo sign-in account has no password to
+    // recover. Same answer as for an unknown address; no token is created.
+    if (isKeptAccountInDemo(normalizedEmail)) {
+      return res.status(200).json({ message: successMessage });
+    }
+
     if (!user) {
       logger.info('Password reset requested for non-existent email', { email: normalizedEmail });
       return res.status(200).json({ message: successMessage });
@@ -670,6 +695,12 @@ router.post('/reset-password', authLimiter, async (req, res) => {
       return res.status(400).json({ message: 'Invalid or expired reset token' });
     }
 
+    // Demo environment only: a demo sign-in account's password is fixed.
+    if (isKeptAccountInDemo(user.email)) {
+      await storage.clearPasswordResetToken(user.id);
+      return res.status(400).json({ message: 'Invalid or expired reset token' });
+    }
+
     // Check if token is expired
     if (isTokenExpired(user.passwordResetExpires)) {
       await storage.clearPasswordResetToken(user.id);
@@ -721,6 +752,11 @@ router.post('/verify-email', async (req, res) => {
     const user = await storage.getUserByEmailVerificationToken(token);
 
     if (!user) {
+      return res.status(400).json({ message: 'Invalid verification token' });
+    }
+
+    // Demo environment only: nothing about a demo sign-in account changes here.
+    if (isKeptAccountInDemo(user.email)) {
       return res.status(400).json({ message: 'Invalid verification token' });
     }
 

@@ -28,7 +28,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { db, getPool } from '../db';
 import logger from './logger';
 import { ensureDemoPractice } from './demoPractice';
-import { DEMO_ACCOUNTS } from './demoAccounts';
+import { DEMO_ACCOUNTS, demoAccountBaselineRole } from './demoAccounts';
 import { runWithDemoGateConnection } from './demoGateContext';
 import {
   DEMO_DATABASE_HOST_ENV_VAR,
@@ -1204,7 +1204,8 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
           account.email.toLowerCase(),
           account.firstName,
           account.lastName,
-          account.role,
+          // The same baseline the demo sign-in creates the account with.
+          demoAccountBaselineRole(account.email, isDemoEnvironment()),
           passwordHashes.get(account.email),
         ]);
         accountsKept += restored.rowCount ?? 0;
