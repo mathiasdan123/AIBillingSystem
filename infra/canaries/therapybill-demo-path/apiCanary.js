@@ -24,9 +24,9 @@ const log = require('SyntheticsLogger');
 // CANARY_TARGET_HOST environment variable, not by editing this file. Only
 // these two hosts are accepted.
 const DEFAULT_HOST = 'app.therapybillai.com';
-const ALLOWED_HOSTS = [DEFAULT_HOST, 'demo.therapybillai.com'];
+const DEMO_HOST = 'demo.therapybillai.com';
 const HOST = (process.env.CANARY_TARGET_HOST || '').trim() || DEFAULT_HOST;
-if (!ALLOWED_HOSTS.includes(HOST)) {
+if (HOST !== DEFAULT_HOST && HOST !== DEMO_HOST) {
   throw new Error('CANARY_TARGET_HOST is not one of the hosts this canary may check');
 }
 
