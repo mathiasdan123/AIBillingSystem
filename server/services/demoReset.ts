@@ -577,10 +577,17 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
   const unlockFn = mode === 'shared' ? 'pg_advisory_unlock_shared' : 'pg_advisory_unlock';
   let released = false;
   const held = client;
+  // A connection the server drops while it is checked out reports that as
+  // an 'error' event. With nobody listening that would take the process
+  // down; here it only marks the connection as one to close, not reuse.
+  let lost = false;
+  const onLost = () => { lost = true; };
+  held.on('error', onLost);
   const release = async (broken = false): Promise<void> => {
     if (released) return;
     released = true;
-    let close = broken;
+    held.removeListener('error', onLost);
+    let close = broken || lost;
     if (!close) {
       try {
         await held.query(`SELECT ${unlockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
@@ -600,6 +607,11 @@ async function acquireDemoGate(mode: DemoGateMode, waitMs: number): Promise<Gate
     await held.query('RESET lock_timeout');
   } catch (error) {
     released = true;
+    held.removeListener('error', onLost);
+    if (lost) {
+      held.release(true);
+      throw error;
+    }
     if ((error as { code?: string })?.code === '55P03') {
       await held.query('RESET lock_timeout').then(() => held.release(), () => held.release(true));
       return null;

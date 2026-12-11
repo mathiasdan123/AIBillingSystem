@@ -341,6 +341,22 @@ run('the reset gate with a small application pool (real Postgres)', () => {
     await expectQuiet();
   }, 60_000);
 
+  it('a gate connection dropped by the database while held: no crash, the lock is gone, and the gate works again', async () => {
+    let release!: () => void;
+    const until = new Promise<void>((resolve) => { release = resolve; });
+    const holder = reset.withDemoResetGate('exclusive', () => until);
+    for (let i = 0; i < 100 && (await advisoryLocks()) < 1; i++) await sleep(20);
+    const killed = await q(
+      "SELECT pg_terminate_backend(l.pid) AS done FROM pg_locks l WHERE l.locktype = 'advisory' AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    );
+    expect(killed.length).toBe(1);
+    await sleep(300); // the drop arrives while nothing is being asked of the connection
+    expect(await advisoryLocks()).toBe(0);
+    release();
+    await holder;
+    await expectQuiet();
+  }, 60_000);
+
   it('the nightly reset waits its stated time for a busy gate, reports it, and removes nothing', async () => {
     let release!: () => void;
     const until = new Promise<void>((resolve) => { release = resolve; });
