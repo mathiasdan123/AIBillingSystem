@@ -51,7 +51,8 @@ describe('fixed-sidebar layout offset', () => {
     );
     // If someone changes the sidebar's width or breakpoint, the md:ml-64 on
     // the layout wrapper must change with it — this pins the pairing.
-    expect(navSrc).toMatch(/hidden md:flex fixed left-0 top-0 bottom-0 w-64/);
+    // The top edge sits below the demo banner when there is one; the offset is zero otherwise.
+    expect(navSrc).toContain('hidden md:flex fixed left-0 top-[var(--demo-banner-h,0px)] bottom-0 w-64');
   });
 
   it('no page or component re-adds md:ml-64 (would double the offset)', () => {

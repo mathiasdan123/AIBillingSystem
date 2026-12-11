@@ -443,6 +443,24 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(server.output()).not.toMatch(/registering jobs/);
       expect(await scalar(url, SCHEDULER_LOCKS)).toBe(0);
 
+      // The one job the demo environment does have: registered once, for 03:00 Eastern.
+      const scheduled = server.output().match(/Demo nightly reset scheduled.*/g) ?? [];
+      expect(scheduled).toHaveLength(1);
+      expect(scheduled[0]).toMatch(/demoNightlyReset/);
+      expect(scheduled[0]).toMatch(/America\/New_York/);
+      const nextRun = /"nextRun":"([^"]+)"/.exec(scheduled[0])?.[1] ?? /nextRun[=: ]+"?([0-9T:.Z-]+)/.exec(scheduled[0])?.[1];
+      expect(nextRun, scheduled[0]).toBeTruthy();
+      const local = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(new Date(nextRun!));
+      expect(local).toBe('03:00');
+      expect(new Date(nextRun!).getTime() - Date.now()).toBeLessThanOrEqual(25 * 3_600_000);
+      // Registering it ran nothing.
+      expect(server.output()).not.toMatch(/Demo nightly reset (completed|FAILED|skipped)/);
+
+      // The run-time flag the banner reads.
+      const release = JSON.parse((await fetchText(server.port, '/api/release')).text);
+      expect(release.demo).toBe(true);
+      expect(JSON.parse((await fetchText(server.port, '/api/health')).text).demo).toBe(true);
+
       const before = mailConnections;
       const contact = await fetchText(server.port, '/api/contact', { method: 'POST', body: CONTACT });
       expect(contact.status).toBe(503);
@@ -464,6 +482,14 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       expect(server.output()).toMatch(/acquired leadership, registering jobs/);
       expect(server.output()).not.toMatch(/Scheduler not started/);
       expect(await scalar(url, SCHEDULER_LOCKS)).toBe(1);
+
+      // No nightly reset outside the demo environment, and the banner flag is off.
+      expect(server.output()).not.toMatch(/Demo nightly reset/);
+      expect(server.output()).not.toMatch(/demoNightlyReset/);
+      const release = JSON.parse((await fetchText(server.port, '/api/release')).text);
+      expect(release.demo).toBe(false);
+      expect(JSON.parse((await fetchText(server.port, '/api/health')).text).demo).toBe(false);
+      expect((await fetchText(server.port, '/')).text).not.toMatch(/app-environment/);
 
       // No mail credentials are configured, so this is the existing
       // "logged, not emailed" answer; nothing is sent.

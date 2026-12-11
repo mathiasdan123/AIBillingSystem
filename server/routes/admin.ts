@@ -194,109 +194,16 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
       });
     }
 
-    const { db } = await import('../db');
-    const { sql } = await import('drizzle-orm');
-
     logger.warn('Admin: resetting all demo data', {
       practiceId,
       userId: req.user?.claims?.sub,
     });
 
-    // Delete using explicit cascading subqueries in FK-safe order
-    const patientCheck = await db.execute(sql`SELECT COUNT(*) as count FROM patients WHERE practice_id = ${practiceId}`);
-    logger.warn(`Reset: found ${JSON.stringify(patientCheck.rows)} patients for practice ${practiceId}`);
-
-    let deleted = 0;
-    const run = async (label: string, query: ReturnType<typeof sql>) => {
-      try {
-        const result = await db.execute(query);
-        const count = (result as any).rowCount ?? 0;
-        if (count > 0) {
-          logger.warn(`Reset: deleted ${count} from ${label}`);
-          deleted += count;
-        }
-      } catch (err: any) {
-        logger.warn(`Reset: error on ${label}: ${err.message}`);
-      }
-    };
-
-    // Tables with claim_id FK (must delete before claims)
-    await run('claim_line_items', sql`DELETE FROM claim_line_items WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('claim_follow_ups', sql`DELETE FROM claim_follow_ups WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('claim_corrections', sql`DELETE FROM claim_corrections WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('claim_outcomes', sql`DELETE FROM claim_outcomes WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('claim_status_checks', sql`DELETE FROM claim_status_checks WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('appeal_outcomes', sql`DELETE FROM appeal_outcomes WHERE appeal_id IN (SELECT id FROM appeals WHERE practice_id = ${practiceId})`);
-    await run('appeals', sql`DELETE FROM appeals WHERE practice_id = ${practiceId}`);
-    await run('payment_postings', sql`DELETE FROM payment_postings WHERE claim_id IN (SELECT id FROM claims WHERE practice_id = ${practiceId})`);
-    await run('superbills', sql`DELETE FROM superbills WHERE practice_id = ${practiceId}`);
-
-    // Tables with patient_id FK (must delete before patients)
-    await run('eligibility_checks', sql`DELETE FROM eligibility_checks WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('eligibility_alerts', sql`DELETE FROM eligibility_alerts WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    // Notes carry no practice column: they are reached through their session.
-    // Sessions themselves go last (below), after everything that points at them.
-    await run('soap_note_goal_progress', sql`DELETE FROM soap_note_goal_progress WHERE soap_note_id IN (SELECT id FROM soap_notes WHERE session_id IN (SELECT id FROM treatment_sessions WHERE practice_id = ${practiceId}))`);
-    await run('activity_progress_log', sql`DELETE FROM activity_progress_log WHERE practice_id = ${practiceId}`);
-    await run('soap_note_drafts', sql`DELETE FROM soap_note_drafts WHERE practice_id = ${practiceId}`);
-    await run('soap_notes', sql`DELETE FROM soap_notes WHERE session_id IN (SELECT id FROM treatment_sessions WHERE practice_id = ${practiceId})`);
-    await run('data_capture_events', sql`DELETE FROM data_capture_events WHERE practice_id = ${practiceId}`);
-    await run('goal_progress_notes', sql`DELETE FROM goal_progress_notes WHERE goal_id IN (SELECT id FROM treatment_goals WHERE practice_id = ${practiceId})`);
-    await run('treatment_objectives', sql`DELETE FROM treatment_objectives WHERE goal_id IN (SELECT id FROM treatment_goals WHERE practice_id = ${practiceId})`);
-    await run('treatment_interventions', sql`DELETE FROM treatment_interventions WHERE treatment_plan_id IN (SELECT id FROM treatment_plans WHERE practice_id = ${practiceId})`);
-    await run('treatment_goals', sql`DELETE FROM treatment_goals WHERE practice_id = ${practiceId}`);
-    await run('treatment_plans', sql`DELETE FROM treatment_plans WHERE practice_id = ${practiceId}`);
-    await run('payment_plan_installments', sql`DELETE FROM payment_plan_installments WHERE payment_plan_id IN (SELECT id FROM payment_plans WHERE practice_id = ${practiceId})`);
-    await run('payment_plans', sql`DELETE FROM payment_plans WHERE practice_id = ${practiceId}`);
-    await run('payment_transactions', sql`DELETE FROM payment_transactions WHERE practice_id = ${practiceId}`);
-    await run('patient_payments', sql`DELETE FROM patient_payments WHERE practice_id = ${practiceId}`);
-    await run('payments', sql`DELETE FROM payments WHERE practice_id = ${practiceId}`);
-    await run('invoices', sql`DELETE FROM invoices WHERE practice_id = ${practiceId}`);
-    await run('time_entries', sql`DELETE FROM time_entries WHERE practice_id = ${practiceId}`);
-    await run('remittance_line_items', sql`DELETE FROM remittance_line_items WHERE remittance_id IN (SELECT id FROM remittance_advice WHERE practice_id = ${practiceId})`);
-    await run('remittance_advice', sql`DELETE FROM remittance_advice WHERE practice_id = ${practiceId}`);
-    await run('expenses', sql`DELETE FROM expenses WHERE practice_id = ${practiceId}`);
-    await run('message_notifications', sql`DELETE FROM message_notifications WHERE message_id IN (SELECT id FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE practice_id = ${practiceId}))`);
-    await run('messages', sql`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE practice_id = ${practiceId})`);
-    await run('conversations', sql`DELETE FROM conversations WHERE practice_id = ${practiceId}`);
-    await run('patient_documents', sql`DELETE FROM patient_documents WHERE practice_id = ${practiceId}`);
-    await run('patient_statements', sql`DELETE FROM patient_statements WHERE practice_id = ${practiceId}`);
-    await run('patient_consents', sql`DELETE FROM patient_consents WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('patient_assessments', sql`DELETE FROM patient_assessments WHERE practice_id = ${practiceId}`);
-    await run('assessment_schedules', sql`DELETE FROM assessment_schedules WHERE practice_id = ${practiceId}`);
-    await run('survey_responses', sql`DELETE FROM survey_responses WHERE practice_id = ${practiceId}`);
-    await run('survey_assignments', sql`DELETE FROM survey_assignments WHERE practice_id = ${practiceId}`);
-    await run('patient_portal_access', sql`DELETE FROM patient_portal_access WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('patient_insurance_authorizations', sql`DELETE FROM patient_insurance_authorizations WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('treatment_authorizations', sql`DELETE FROM treatment_authorizations WHERE practice_id = ${practiceId}`);
-    await run('patient_plan_documents', sql`DELETE FROM patient_plan_documents WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('patient_plan_benefits', sql`DELETE FROM patient_plan_benefits WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('patient_payment_methods', sql`DELETE FROM patient_payment_methods WHERE patient_id IN (SELECT id FROM patients WHERE practice_id = ${practiceId})`);
-    await run('patient_progress_notes', sql`DELETE FROM patient_progress_notes WHERE practice_id = ${practiceId}`);
-    await run('referral_communications', sql`DELETE FROM referral_communications WHERE referral_id IN (SELECT id FROM referrals WHERE practice_id = ${practiceId})`);
-    await run('referrals', sql`DELETE FROM referrals WHERE practice_id = ${practiceId}`);
-    await run('appointment_requests', sql`DELETE FROM appointment_requests WHERE practice_id = ${practiceId}`);
-    await run('online_bookings', sql`DELETE FROM online_bookings WHERE practice_id = ${practiceId}`);
-    await run('waitlist', sql`DELETE FROM waitlist WHERE practice_id = ${practiceId}`);
-    await run('review_requests', sql`DELETE FROM review_requests WHERE practice_id = ${practiceId}`);
-    await run('patient_feedback', sql`DELETE FROM patient_feedback WHERE practice_id = ${practiceId}`);
-    await run('appointments', sql`DELETE FROM appointments WHERE practice_id = ${practiceId}`);
-
-    // Now safe to delete claims, sessions, patients. (The payer list is
-    // shared by every practice and is not touched.)
-    await run('claims', sql`DELETE FROM claims WHERE practice_id = ${practiceId}`);
-    await run('treatment_sessions', sql`DELETE FROM treatment_sessions WHERE practice_id = ${practiceId}`);
-    await run('patients', sql`DELETE FROM patients WHERE practice_id = ${practiceId}`);
-
-    // Re-seed through the demo practice's own routine, which only ever
-    // writes to the demo practice and only seeds it when it is empty.
-    const { ensureDemoPractice } = await import('../services/demoPractice');
-    const reseeded = await ensureDemoPractice();
-    if (reseeded.id !== practiceId) {
-      logger.warn('Demo data reset: re-seed ran for a different demo practice', {
-        practiceId,
-        reseededPracticeId: reseeded.id,
-      });
+    // The ordered deletes and the re-seed live in the shared reset service.
+    const { resetDemoPracticeData } = await import('../services/demoReset');
+    const { deletedRows: deleted, failedSteps } = await resetDemoPracticeData(practiceId);
+    if (failedSteps.length > 0) {
+      logger.warn('Admin: demo data reset had steps that failed', { practiceId, tables: failedSteps.map((step) => step.table) });
     }
 
     await storage.createAuditLog({

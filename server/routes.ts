@@ -58,7 +58,7 @@ import { mcpOAuthCallbackLimiter } from "./middleware/mcpRateLimits";
 import logger from "./services/logger";
 import { cache } from "./services/cacheService";
 import { getRedisClient, isRedisReady } from "./services/redisClient";
-import { environmentLabel } from "./services/demoEnvironment";
+import { environmentLabel, isDemoEnvironment } from "./services/demoEnvironment";
 import { registerPatientRightsRoutes } from "./routes/patientRightsRoutes";
 import { registerBaaRoutes } from "./routes/baaRoutes";
 import { registerBreachNotificationRoutes } from "./routes/breachNotificationRoutes";
@@ -75,7 +75,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // poll it cheaply. The SHA is already public via /api/health.
   app.get('/api/release', (_req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
-    res.json({ release: process.env.RELEASE_SHA || 'unknown' });
+    // `demo` drives the demo banner in the browser. It is read from this
+    // process's own switch at request time, so one image serves both environments.
+    res.json({ release: process.env.RELEASE_SHA || 'unknown', demo: isDemoEnvironment() });
   });
 
   // Data-presence health: catches "the route works but the table is empty".
@@ -160,6 +162,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       uptime: process.uptime(),
       release: process.env.RELEASE_SHA || 'unknown',
       environment: environmentLabel(),
+      demo: isDemoEnvironment(),
       checks,
       responseTime: Date.now() - startTime
     });
