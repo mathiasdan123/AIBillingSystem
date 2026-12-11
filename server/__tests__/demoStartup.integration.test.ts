@@ -298,6 +298,13 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     expect(first.output()).toMatch(/Demo environment configuration checks passed/);
     expect(first.output()).toMatch(/Demo environment database check passed/);
     expect(first.output()).toMatch(/no sample practice created/);
+    // This task is opted out of scheduled work (DISABLE_SCHEDULER=1): the
+    // demo reset timer is not registered on it either, and it says so.
+    const optOut = Date.now() + 10_000;
+    while (Date.now() < optOut && !/Demo nightly reset not scheduled/.test(first.output())) await new Promise((r) => setTimeout(r, 200));
+    expect(first.output()).toMatch(/Demo nightly reset not scheduled on this task: DISABLE_SCHEDULER=1/);
+    expect(first.output()).not.toMatch(/Demo nightly reset scheduled/);
+    expect(first.output()).not.toMatch(/Demo nightly reset(:| completed| FAILED| MISSED)/);
     expect(await total()).toBe(0);
 
     // The page shell is marked as demo on every path that returns it -- the
@@ -453,8 +460,15 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const local = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(new Date(nextRun!));
       expect(local).toBe('03:00');
       expect(new Date(nextRun!).getTime() - Date.now()).toBeLessThanOrEqual(25 * 3_600_000);
-      // Registering it ran nothing.
-      expect(server.output()).not.toMatch(/Demo nightly reset (completed|FAILED|skipped)/);
+      // The one call after start: on a database where no reset has ever run
+      // it removes nothing (unless this test happens to run between 03:00 and
+      // 04:30 Eastern, when it is due) and never reports a failure.
+      const reconcile = Date.now() + 20_000;
+      while (Date.now() < reconcile && !/Demo nightly reset(:| completed)/.test(server.output().replace(/Demo nightly reset scheduled/g, ''))) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      expect(server.output()).toMatch(/Demo nightly reset: nothing done \(not_due\)|Demo nightly reset completed/);
+      expect(server.output()).not.toMatch(/Demo nightly reset (FAILED|MISSED)/);
 
       // The run-time flag the banner reads.
       const release = JSON.parse((await fetchText(server.port, '/api/release')).text);

@@ -9,7 +9,8 @@ import { readFileSync } from "fs";
 import path from "path";
 import DemoEnvironmentBanner, { DEMO_BANNER_TEXT, DEMO_BANNER_HEIGHT_VAR } from "@/components/DemoEnvironmentBanner";
 
-const EXACT_TEXT = "Demo environment. Sample data only. Do not enter real patient information. Data resets nightly.";
+const EXACT_TEXT =
+  "Demo environment. Sample data only. Do not enter real patient information. Data resets nightly at 3:00 AM Eastern, and everyone is signed out.";
 
 function markPage(demo: boolean) {
   document.head.querySelectorAll('meta[name="app-environment"]').forEach((node) => node.remove());

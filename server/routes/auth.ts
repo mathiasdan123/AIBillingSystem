@@ -22,6 +22,8 @@ import { setMfaVerified, clearMfaVerification, isMfaSessionValid, MFA_PROTECTED_
 import { authLimiter, mfaChallengeLimiter } from '../middleware/rate-limiter';
 import logger from '../services/logger';
 import { isDemoLoginEnabled } from '../services/demoLoginGate';
+import { DEMO_ACCOUNTS } from '../services/demoAccounts';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import { isPlatformAdminEmail } from '../services/platformAdmin';
 
 const router = Router();
@@ -900,14 +902,7 @@ router.post('/therapists', isAuthenticated, isAdmin, async (req: any, res) => {
 
 // ==================== DEMO / DEV ACCOUNTS ====================
 
-// Demo accounts that can be auto-created and logged into
-const _demoAdminPassword = process.env.DEMO_ADMIN_PASSWORD || 'demo1234';
-const _demoReviewerPassword = process.env.DEMO_REVIEWER_PASSWORD || 'TherapyDemo2024#';
-const DEMO_ACCOUNTS: Record<string, { password: string; firstName: string; lastName: string; role: string }> = {
-  'demo@therapybill.com': { password: _demoAdminPassword, firstName: 'Demo', lastName: 'Admin', role: 'admin' },
-  'reviewer1@demo.com': { password: _demoReviewerPassword, firstName: 'Reviewer', lastName: 'Demo', role: 'admin' },
-  'reviewer2@demo.com': { password: _demoReviewerPassword, firstName: 'Reviewer', lastName: 'Two', role: 'admin' },
-};
+// Demo accounts that can be auto-created and logged into: server/services/demoAccounts.ts
 
 // Demo login endpoint - creates demo user if needed and logs in.
 // SAFE IN PRODUCTION: every demo account is bound to the isolated demo practice
@@ -923,6 +918,33 @@ const demoLoginRateLimit = async (req: any, res: any, next: any) => {
 };
 
 router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
+  // Demo environment: a sign-in and a reset never overlap. The sign-in holds
+  // the reset gate (shared with other sign-ins) from before it looks up the
+  // practice until its session has been stored, so a reset cannot replace
+  // the practice underneath it or leave a session that points at the old one.
+  if (!isDemoEnvironment() || !isDemoLoginEnabled()) return demoLogin(req, res);
+  try {
+    const { withDemoResetGate } = await import('../services/demoReset');
+    const gate = await withDemoResetGate('shared', async () => {
+      // The session is written as the response ends; hold the gate until then.
+      const finished = new Promise<void>((resolve) => {
+        res.once('finish', () => resolve());
+        res.once('close', () => resolve());
+      });
+      await demoLogin(req, res);
+      await finished;
+    });
+    if (!gate.ran && !res.headersSent) {
+      res.set('Retry-After', '10');
+      res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
+    }
+  } catch (error) {
+    logger.error('Demo login error', { error: error instanceof Error ? error.name : 'error' });
+    if (!res.headersSent) res.status(500).json({ message: 'Demo login failed' });
+  }
+});
+
+async function demoLogin(req: any, res: Response) {
   // Off unless DEMO_LOGIN_ENABLED=true (server/services/demoLoginGate.ts):
   // a public, credential-free login is not something to leave reachable by
   // default. 404, as if the route did not exist.
@@ -991,7 +1013,7 @@ router.post('/demo-login', demoLoginRateLimit, async (req: any, res) => {
     logger.error('Demo login error', { error: error instanceof Error ? error.stack : String(error) });
     res.status(500).json({ message: 'Demo login failed', detail: error instanceof Error ? error.message : 'unknown' });
   }
-});
+}
 
 // Development user endpoint - DISABLED IN PRODUCTION
 if (process.env.NODE_ENV === 'development' && process.env.ENABLE_DEV_USER === 'true') {

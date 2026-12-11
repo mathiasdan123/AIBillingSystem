@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useDemoEnvironment } from "@/hooks/useDemoEnvironment";
 
 export const DEMO_BANNER_TEXT =
-  "Demo environment. Sample data only. Do not enter real patient information. Data resets nightly.";
+  "Demo environment. Sample data only. Do not enter real patient information. Data resets nightly at 3:00 AM Eastern, and everyone is signed out.";
 
 /** Height of the banner, for elements pinned to the top of the window. Unset (0) outside the demo environment. */
 export const DEMO_BANNER_HEIGHT_VAR = "--demo-banner-h";

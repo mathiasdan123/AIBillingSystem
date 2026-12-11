@@ -19,6 +19,7 @@ import { getAuthorizedPracticeId } from '../utils/practiceScope';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
 import { triggerHardDeletionNow } from '../scheduler';
 import { cache } from '../services/cacheService';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import logger from '../services/logger';
 import { callerPracticeOrRefuse } from '../utils/practiceScope';
 
@@ -200,8 +201,29 @@ router.post('/admin/reset-demo-data', isAuthenticated, isAdminOrBilling, async (
     });
 
     // The ordered deletes and the re-seed live in the shared reset service.
-    const { resetDemoPracticeData } = await import('../services/demoReset');
-    const { deletedRows: deleted, failedSteps } = await resetDemoPracticeData(practiceId);
+    const { resetDemoPracticeData, withDemoResetGate } = await import('../services/demoReset');
+    let outcome: Awaited<ReturnType<typeof resetDemoPracticeData>>;
+    if (!isDemoEnvironment()) {
+      outcome = await resetDemoPracticeData(practiceId);
+    } else {
+      // Demo environment: never at the same time as the nightly reset or a
+      // demo sign-in. If the nightly reset replaced the practice while this
+      // request waited, there is nothing left for it to reset.
+      const gate = await withDemoResetGate('exclusive', async () => {
+        const current = await storage.getPractice(practiceId);
+        if (!current || (current as any).isDemo !== true) return null;
+        return resetDemoPracticeData(practiceId);
+      });
+      if (!gate.ran) {
+        res.set('Retry-After', '10');
+        return res.status(503).json({ message: 'The demo is being reset. Try again in a moment.' });
+      }
+      if (!gate.value) {
+        return res.status(409).json({ message: 'The demo was reset while this request was waiting. Sign in again.' });
+      }
+      outcome = gate.value;
+    }
+    const { deletedRows: deleted, failedSteps } = outcome;
     if (failedSteps.length > 0) {
       logger.warn('Admin: demo data reset had steps that failed', { practiceId, tables: failedSteps.map((step) => step.table) });
     }

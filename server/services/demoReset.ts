@@ -26,6 +26,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db, getPool } from '../db';
 import logger from './logger';
 import { ensureDemoPractice } from './demoPractice';
+import { DEMO_ACCOUNTS } from './demoAccounts';
 import {
   DEMO_DATABASE_HOST_ENV_VAR,
   assertDemoDatabase,
@@ -160,7 +161,8 @@ export const DEMO_PRACTICE_LOCK_KEY = 918273645;
  * The demo sign-in accounts. These rows survive a reset; their profile
  * fields are put back to these values and everything a visitor could have
  * set on them (second-factor enrolment, lockouts, tokens) is cleared.
- * Passwords are left alone: demo sign-in does not use one.
+ * The password goes back to the one the demo sign-in route creates the
+ * account with.
  */
 export const DEMO_SIGN_IN_ACCOUNTS: ReadonlyArray<{ email: string; firstName: string; lastName: string; role: string }> = [
   { email: 'demo@therapybill.com', firstName: 'Demo', lastName: 'Admin', role: 'admin' },
@@ -188,6 +190,8 @@ export const NIGHTLY_RESET_KEPT_TABLES: ReadonlyArray<string> = [
   'payer_integrations',
   'reimbursement_benchmarks',
   'audit_log',
+  // The reset's own record. Emptying it would forget that today's reset ran.
+  'demo_reset_runs',
 ];
 
 /**
@@ -330,34 +334,74 @@ export const NIGHTLY_RESET_STEPS: ReadonlyArray<{ table: string; where: string }
   { table: 'practices', where: `is_demo IS TRUE` },
 ];
 
+/** The nightly reset is due at this hour, in this zone, every calendar date. */
+export const DEMO_RESET_TIMEZONE = 'America/New_York';
+export const DEMO_RESET_HOUR = 3;
+/**
+ * How long after 03:00 a reset that has not happened yet may still remove
+ * data. A task that starts, or a timer that fires, later than this reports
+ * the reset as missed and removes nothing: a restart in the daytime never
+ * wipes the demo under visitors.
+ */
+export const DEMO_RESET_CATCH_UP_MINUTES = 90;
+export const DEMO_RESET_LEDGER_TABLE = 'demo_reset_runs';
+
 export type NightlyResetOutcome =
-  /** Everything removed, the practice seeded again and checked. */
+  /** This call removed the data, seeded the practice again and checked it. */
   | 'completed'
-  /** Another reset holds the lock. Nothing was done by this call. */
-  | 'skipped_already_running'
+  /** The data had been removed earlier (by this or another task); this call only finished the seeding. Nothing was removed by this call. */
+  | 'recovered'
+  /** The ledger already shows the reset for this date as done. Nothing was done. */
+  | 'already_completed'
+  /** Nothing is due: it is before 03:00 and the previous date is accounted for, or no reset has ever run here. */
+  | 'not_due'
+  /** A reset, a manual reset or a sign-in held the gate for the whole wait. Nothing was done; try again shortly. */
+  | 'skipped_busy'
+  /** The reset for this date did not happen and it is now past the catch-up window. Nothing was removed. */
+  | 'missed_window'
   /** A safety check said no. Nothing was changed. */
   | 'refused'
-  /** Something failed while removing data. The transaction was rolled back: nothing was removed. */
+  /** Removal failed and was rolled back. Nothing was removed. */
   | 'failed_nothing_removed'
-  /** Data was removed, but seeding or the final check failed. The demo practice may be missing or incomplete. */
-  | 'failed_after_removal';
+  /** The data is removed (the ledger says so) but seeding or the final check has not succeeded yet. The next call resumes it without removing anything. */
+  | 'failed_after_removal'
+  /** The commit's outcome is unknown and the ledger could not be read. Nothing more was attempted; the next call reads the ledger first. */
+  | 'failed_unknown';
 
 export interface NightlyResetResult {
   outcome: NightlyResetOutcome;
-  /** Rows removed per table (only tables where something was removed). Empty unless removal was committed. */
+  /** The Eastern calendar date this call was about (YYYY-MM-DD), once known. */
+  resetDate: string | null;
+  /** True only when this call's own transaction removed data and committed. */
+  removedByThisCall: boolean;
+  /** Rows removed per table by this call. */
   removed: Record<string, number>;
   removedTotal: number;
-  /** Demo sign-in accounts that were kept and put back to their seeded values. */
+  /** Demo sign-in accounts put back to their baseline by this call. */
   accountsKept: number;
-  /** The seeded practice after a completed reset. */
+  /** The seeded practice, when this call confirmed it. */
   practiceId: number | null;
-  /** Why, for every outcome other than completed. */
+  /** Why, for every outcome other than completed. Fixed wording and error codes only. */
   reason: string | null;
 }
 
 class ResetRefused extends Error {}
 
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+/**
+ * What may be said about a failure. Database errors carry row values in
+ * their text, and a seeding error can carry anything; only the error class,
+ * the database's error code and the names of the table and constraint are
+ * passed on.
+ */
+function describeFailure(error: unknown): string {
+  const e = (error ?? {}) as { code?: unknown; table?: unknown; constraint?: unknown; name?: unknown };
+  const parts: string[] = [];
+  if (typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code)) parts.push(`code ${e.code}`);
+  if (typeof e.table === 'string' && /^[a-z0-9_]+$/.test(e.table)) parts.push(`table ${e.table}`);
+  if (typeof e.constraint === 'string' && /^[A-Za-z0-9_]+$/.test(e.constraint)) parts.push(`constraint ${e.constraint}`);
+  if (parts.length === 0) parts.push(typeof e.name === 'string' && /^[A-Za-z]+$/.test(e.name) ? e.name : 'error');
+  return parts.join(', ');
+}
 
 /**
  * The checks made again immediately before anything is removed, on the very
@@ -380,15 +424,22 @@ async function assertStillDemoDatabase(client: PoolClient, env: NodeJS.ProcessEn
   try {
     await assertDemoDatabase((text) => client.query(text));
   } catch (error) {
-    throw new ResetRefused(message(error));
+    // The guard's own wording: it names no row.
+    throw new ResetRefused(error instanceof Error ? error.message : 'the demo database check failed');
   }
 }
 
+/**
+ * The authentication baseline of a demo sign-in account: exactly what the
+ * demo sign-in route creates. Everything a visitor could have changed on the
+ * account is put back; the account itself, and so the demo sign-in, stays.
+ */
 const RESTORE_ACCOUNT_SQL = `
   UPDATE users
      SET first_name = $2,
          last_name = $3,
          role = $4,
+         password_hash = $5,
          practice_id = NULL,
          supervisor_id = NULL,
          requires_cosign = false,
@@ -407,6 +458,7 @@ const RESTORE_ACCOUNT_SQL = `
          email_verification_expires = NULL,
          failed_login_attempts = 0,
          lockout_until = NULL,
+         last_login_at = NULL,
          password_reset_token = NULL,
          password_reset_expires = NULL,
          sso_provider = NULL,
@@ -414,26 +466,114 @@ const RESTORE_ACCOUNT_SQL = `
          updated_at = NOW()
    WHERE lower(email) = $1`;
 
+const KEPT_EMAILS = DEMO_SIGN_IN_ACCOUNTS.map((account) => account.email.toLowerCase());
+
+// ---------------------------------------------------------------------------
+// The gate: who may touch the demo practice at the same time
+// ---------------------------------------------------------------------------
+
+export type DemoGateMode = 'shared' | 'exclusive';
+
+/**
+ * Run `fn` while holding the demo reset gate.
+ *
+ *   exclusive  the nightly reset and the manual reset: one at a time, and
+ *              not while any sign-in is under way
+ *   shared     a demo sign-in: any number together, never during a reset
+ *
+ * The gate is a database lock on a connection of its own, so it is shared by
+ * every task and is given up if the task dies. `ran: false` means the gate
+ * could not be had within the wait; nothing was run.
+ */
+export async function withDemoResetGate<T>(
+  mode: DemoGateMode,
+  fn: () => Promise<T>,
+  options: { waitMs?: number } = {},
+): Promise<{ ran: true; value: T } | { ran: false }> {
+  const client = await (await getPool()).connect();
+  let broken = false;
+  let held = false;
+  const lockFn = mode === 'shared' ? 'pg_advisory_lock_shared' : 'pg_advisory_lock';
+  const unlockFn = mode === 'shared' ? 'pg_advisory_unlock_shared' : 'pg_advisory_unlock';
+  try {
+    await client.query(`SET lock_timeout = '${Math.max(1, Math.floor(options.waitMs ?? 10_000))}ms'`);
+    try {
+      await client.query(`SELECT ${lockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
+      held = true;
+    } catch (error) {
+      if ((error as { code?: string })?.code === '55P03') return { ran: false };
+      throw error;
+    }
+    return { ran: true, value: await fn() };
+  } catch (error) {
+    broken = true; // do not hand a connection in an unknown state back to the pool
+    throw error;
+  } finally {
+    if (!broken) {
+      try {
+        if (held) await client.query(`SELECT ${unlockFn}($1)`, [DEMO_RESET_LOCK_KEY]);
+        await client.query('RESET lock_timeout');
+      } catch {
+        broken = true;
+      }
+    }
+    client.release(broken ? true : undefined);
+  }
+}
+
+/**
+ * The number that changes every time a nightly reset removes the data. A
+ * browser session is stamped with it when it is first stored and is only
+ * honoured while the number is unchanged (server/services/demoSessionStore.ts).
+ */
+export async function readDemoResetEpoch(): Promise<number> {
+  const result = await (await getPool()).query(`SELECT COALESCE(max(id), 0)::int AS epoch FROM ${DEMO_RESET_LEDGER_TABLE}`);
+  return Number(result.rows[0]?.epoch ?? 0);
+}
+
+// ---------------------------------------------------------------------------
+// The nightly reset
+// ---------------------------------------------------------------------------
+
 export interface NightlyResetOptions {
   env?: NodeJS.ProcessEnv;
   /** Seeds the demo practice. Replaceable in tests to exercise a failed seed. */
   reseed?: () => Promise<{ id: number }>;
-  /** How long to wait for a demo sign-in that is seeding right now. */
+  /** How long to wait for the gate and for row locks. */
   lockTimeoutMs?: number;
+  /** Tests only: the instant to treat as now. Otherwise the database's clock, which every task shares. */
+  now?: Date;
+  /** Tests only: ends the removal transaction. Replaceable to exercise a commit whose outcome is not known. */
+  commit?: (client: PoolClient) => Promise<void>;
 }
 
+interface LedgerRow {
+  id: number;
+  reset_date: string;
+  status: string;
+  removed_rows: number;
+}
+
+const LEDGER_COLUMNS = "id, to_char(reset_date, 'YYYY-MM-DD') AS reset_date, status, removed_rows";
+
 /**
- * Return the demo database to its seeded state. Safe to call at any time,
- * from any number of tasks at once, and again after a failure.
+ * Bring the demo database to its seeded state once per Eastern calendar
+ * date. Safe to call at any time, from any number of tasks at once, after a
+ * crash, and again after any failure: what has already happened is read
+ * from the ledger, never assumed.
  *
- * It never throws: what happened is in the result, and anything other than
- * `completed` or `skipped_already_running` is a failure to be reported.
+ * It never throws. Anything other than completed, recovered,
+ * already_completed, not_due or skipped_busy is a failure to be reported.
  */
 export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Promise<NightlyResetResult> {
   const env = options.env ?? process.env;
   const reseed = options.reseed ?? ensureDemoPractice;
+  const waitMs = Math.max(1, Math.floor(options.lockTimeoutMs ?? 15_000));
+  const commit = options.commit ?? (async (c: PoolClient) => void (await c.query('COMMIT')));
   const result: NightlyResetResult = {
     outcome: 'refused',
+    resetDate: null,
+    removedByThisCall: false,
     removed: {},
     removedTotal: 0,
     accountsKept: 0,
@@ -453,109 +593,229 @@ export async function runNightlyDemoReset(options: NightlyResetOptions = {}): Pr
   try {
     client = await (await getPool()).connect();
   } catch (error) {
-    return finish('failed_nothing_removed', `could not connect to the database: ${message(error)}`);
+    return finish('failed_nothing_removed', `could not connect to the database (${describeFailure(error)})`);
   }
 
-  let holdsResetLock = false;
+  let holdsGate = false;
   let connectionBroken = false;
-  let removalCommitted = false;
+  let inTransaction = false;
   try {
-    // 1. One reset at a time. The lock belongs to this connection, so a task
-    //    that dies mid-reset gives it up when its connection closes.
-    const lock = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [DEMO_RESET_LOCK_KEY]);
-    holdsResetLock = lock.rows[0]?.locked === true;
-    if (!holdsResetLock) return finish('skipped_already_running', 'another reset is in progress');
+    // 1. The gate. One reset at a time, and none while a sign-in or a manual
+    //    reset is under way. It belongs to this connection, so a task that
+    //    dies gives it up.
+    await client.query(`SET lock_timeout = '${waitMs}ms'`);
+    try {
+      await client.query('SELECT pg_advisory_lock($1)', [DEMO_RESET_LOCK_KEY]);
+      holdsGate = true;
+    } catch (error) {
+      if ((error as { code?: string })?.code === '55P03') {
+        return finish('skipped_busy', 'the demo was busy (a reset or a sign-in) for the whole wait');
+      }
+      throw error;
+    }
 
-    // 2. Remove, in one transaction: all of it or none of it.
+    // 2. The ledger must be there. Without it "once a day" cannot be kept,
+    //    so nothing is removed.
+    const ledger = await client.query('SELECT to_regclass($1) IS NOT NULL AS present', [`public.${DEMO_RESET_LEDGER_TABLE}`]);
+    if (ledger.rows[0]?.present !== true) {
+      return finish('refused', 'the reset ledger table is missing; run the demo schema push');
+    }
+
+    // 3. What date and time it is in the Eastern zone, by one clock.
+    const clock = await client.query(
+      `SELECT to_char(l, 'YYYY-MM-DD') AS today,
+              to_char(l - interval '1 day', 'YYYY-MM-DD') AS yesterday,
+              (l::time < make_time($2, 0, 0)) AS before_due,
+              (l::time >= make_time($2, 0, 0) AND l::time < make_time($2, 0, 0) + make_interval(mins => $3)) AS in_window
+         FROM (SELECT COALESCE($1::timestamptz, now()) AT TIME ZONE '${DEMO_RESET_TIMEZONE}' AS l) clock`,
+      [options.now ? options.now.toISOString() : null, DEMO_RESET_HOUR, DEMO_RESET_CATCH_UP_MINUTES],
+    );
+    const { today, yesterday, before_due: beforeDue, in_window: inWindow } = clock.rows[0];
+    result.resetDate = today;
+
+    /** Seed, re-bind the kept accounts, check, and only then mark the ledger. */
+    const finishSeeding = async (): Promise<string | null> => {
+      const fail = async (code: string, detail: string) => {
+        await client
+          .query(`UPDATE ${DEMO_RESET_LEDGER_TABLE} SET recovery_attempts = recovery_attempts + 1, last_failure = $1 WHERE status = 'removed'`, [code])
+          .catch(() => {});
+        return detail;
+      };
+      let practiceId: number;
+      try {
+        practiceId = (await reseed()).id;
+      } catch (error) {
+        return fail('seed_failed', `seeding failed (${describeFailure(error)})`);
+      }
+      try {
+        await client.query('UPDATE users SET practice_id = $1, updated_at = NOW() WHERE lower(email) = ANY($2::text[])', [practiceId, KEPT_EMAILS]);
+        const check = await client.query(
+          `SELECT (SELECT count(*)::int FROM practices) AS practices,
+                  (SELECT count(*)::int FROM practices WHERE is_demo IS TRUE AND id = $1) AS seeded,
+                  (SELECT count(*)::int FROM patients WHERE practice_id = $1) AS patients,
+                  (SELECT count(*)::int FROM claims WHERE practice_id = $1) AS claims`,
+          [practiceId],
+        );
+        const row = check.rows[0] ?? {};
+        if (row.practices !== 1 || row.seeded !== 1 || !(row.patients > 0) || !(row.claims > 0)) {
+          return fail(
+            'check_failed',
+            `the seeded practice did not pass its check (practices=${row.practices}, seeded=${row.seeded}, patients=${row.patients}, claims=${row.claims})`,
+          );
+        }
+        await client.query(
+          `UPDATE ${DEMO_RESET_LEDGER_TABLE} SET status = 'completed', completed_at = now(), seeded_practice_ref = $1, last_failure = NULL WHERE status = 'removed'`,
+          [practiceId],
+        );
+      } catch (error) {
+        return fail('check_failed', `the final check failed (${describeFailure(error)})`);
+      }
+      result.practiceId = practiceId;
+      return null;
+    };
+
+    // 4. A reset whose removal committed but whose seeding did not finish
+    //    (this date or an earlier one): finish it. Nothing is removed here,
+    //    at any time of day.
+    const unfinished = await client.query<LedgerRow>(`SELECT ${LEDGER_COLUMNS} FROM ${DEMO_RESET_LEDGER_TABLE} WHERE status = 'removed' ORDER BY reset_date`);
+    if (unfinished.rows.length > 0) {
+      const problem = await finishSeeding();
+      if (problem) return finish('failed_after_removal', `data was removed earlier and is still not seeded: ${problem}`);
+      if (unfinished.rows.some((row) => row.reset_date === today)) {
+        return finish('recovered', 'the data had already been removed for this date; seeding was finished without removing anything');
+      }
+    }
+
+    // 5. Has this date's reset been done?
+    const done = await client.query<LedgerRow>(`SELECT ${LEDGER_COLUMNS} FROM ${DEMO_RESET_LEDGER_TABLE} WHERE reset_date = $1::date`, [today]);
+    if (done.rows.length > 0) return finish('already_completed', 'the reset for this date is already recorded');
+
+    if (!inWindow) {
+      const any = await client.query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} LIMIT 1`);
+      if (any.rows.length === 0) return finish('not_due', 'no reset has run here yet; the first is due at the next 03:00 Eastern');
+      if (beforeDue) {
+        const previous = await client.query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} WHERE reset_date = $1::date`, [yesterday]);
+        if (previous.rows.length > 0) return finish('not_due', 'the next reset is due at 03:00 Eastern');
+        result.resetDate = yesterday;
+        return finish('missed_window', `the reset for ${yesterday} did not run; nothing was removed`);
+      }
+      return finish('missed_window', `the reset for ${today} did not run within ${DEMO_RESET_CATCH_UP_MINUTES} minutes of 03:00 Eastern; nothing was removed`);
+    }
+
+    // 6. Remove, and record that it was removed, in one transaction: both or
+    //    neither.
+    const passwordHashes = new Map<string, string>();
+    try {
+      const { hashPassword } = await import('./passwordService');
+      for (const account of DEMO_SIGN_IN_ACCOUNTS) {
+        passwordHashes.set(account.email, await hashPassword(DEMO_ACCOUNTS[account.email].password));
+      }
+    } catch (error) {
+      return finish('failed_nothing_removed', `could not prepare the account baseline (${describeFailure(error)})`);
+    }
+
     const removed: Record<string, number> = {};
     let accountsKept = 0;
+    let commitAttempted = false;
     try {
       await client.query('BEGIN');
-      await client.query(`SET LOCAL lock_timeout = '${Math.max(1, Math.floor(options.lockTimeoutMs ?? 60_000))}ms'`);
+      inTransaction = true;
       // Wait out a demo sign-in that is seeding or repairing right now, and
       // keep the next one out until this transaction ends.
       await client.query('SELECT pg_advisory_xact_lock($1)', [DEMO_PRACTICE_LOCK_KEY]);
       // No practice can be added or re-marked while the check below is relied on.
       await client.query('LOCK TABLE practices IN SHARE ROW EXCLUSIVE MODE');
+      // Requests already in flight: wait for any that is writing under these
+      // rows, and make any that tries from now on wait for this transaction
+      // (it then finds the row gone and fails, instead of slipping a row in).
+      await client.query('SELECT id FROM practices WHERE is_demo IS TRUE ORDER BY id FOR UPDATE');
+      await client.query(`SELECT id FROM users WHERE practice_id IS NULL OR practice_id IN (${DEMO_PRACTICE_IDS}) ORDER BY id FOR UPDATE`);
       await assertStillDemoDatabase(client, env);
 
-      const keepEmails = DEMO_SIGN_IN_ACCOUNTS.map((account) => account.email.toLowerCase());
-      // The kept accounts first: put back to their seeded values and detached
-      // from the practice, which is about to be removed.
+      const claimed = await client.query(
+        `INSERT INTO ${DEMO_RESET_LEDGER_TABLE} (reset_date, status, removed_at) VALUES ($1::date, 'removed', now())
+         ON CONFLICT (reset_date) DO NOTHING RETURNING id`,
+        [today],
+      );
+      if (claimed.rows.length === 0) {
+        await client.query('ROLLBACK');
+        inTransaction = false;
+        return finish('already_completed', 'the reset for this date is already recorded');
+      }
+
+      // The kept accounts first: back to their baseline and detached from
+      // the practice, which is about to be removed.
       for (const account of DEMO_SIGN_IN_ACCOUNTS) {
         const restored = await client.query(RESTORE_ACCOUNT_SQL, [
           account.email.toLowerCase(),
           account.firstName,
           account.lastName,
           account.role,
+          passwordHashes.get(account.email),
         ]);
         accountsKept += restored.rowCount ?? 0;
       }
       for (const step of NIGHTLY_RESET_STEPS) {
-        const params = step.where.includes('$1') ? [keepEmails] : [];
+        const params = step.where.includes('$1') ? [KEPT_EMAILS] : [];
         const outcome = await client.query(`DELETE FROM ${step.table} WHERE ${step.where}`, params);
         if (outcome.rowCount) removed[step.table] = outcome.rowCount;
       }
-      await client.query('COMMIT');
-      removalCommitted = true;
+      const total = Object.values(removed).reduce((sum, count) => sum + count, 0);
+      await client.query(`UPDATE ${DEMO_RESET_LEDGER_TABLE} SET removed_rows = $2 WHERE id = $1`, [claimed.rows[0].id, total]);
+      commitAttempted = true;
+      await commit(client);
+      inTransaction = false;
     } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        connectionBroken = true; // closing the connection also ends the transaction
+      if (commitAttempted) {
+        // The commit was sent and something went wrong: it may or may not
+        // have taken effect. The ledger row was part of that transaction,
+        // so the ledger is the answer. Ask on a fresh connection.
+        connectionBroken = true;
+        inTransaction = false;
+        try {
+          const row = await (await getPool()).query(`SELECT 1 FROM ${DEMO_RESET_LEDGER_TABLE} WHERE reset_date = $1::date`, [today]);
+          if (row.rows.length === 0) {
+            return finish('failed_nothing_removed', `the removal did not commit (${describeFailure(error)}); nothing was removed`);
+          }
+          return finish(
+            'failed_after_removal',
+            'the commit reported a failure but the ledger shows the removal committed; seeding will be finished by the next run without removing anything',
+          );
+        } catch (lookupError) {
+          return finish('failed_unknown', `the commit's outcome is unknown and the ledger could not be read (${describeFailure(lookupError)}); the next run reads the ledger first`);
+        }
+      }
+      if (inTransaction) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          connectionBroken = true; // closing the connection also ends the transaction
+        }
+        inTransaction = false;
       }
       if (error instanceof ResetRefused) return finish('refused', error.message);
-      return finish('failed_nothing_removed', `removal failed and was rolled back: ${message(error)}`);
+      return finish('failed_nothing_removed', `removal failed and was rolled back (${describeFailure(error)})`);
     }
+    result.removedByThisCall = true;
     result.removed = removed;
     result.removedTotal = Object.values(removed).reduce((sum, count) => sum + count, 0);
     result.accountsKept = accountsKept;
 
-    // 3. Seed again, with the routine a first demo sign-in uses. This call is
-    //    still under the reset lock, so a second reset cannot start under it.
-    let practiceId: number;
-    try {
-      practiceId = (await reseed()).id;
-    } catch (error) {
-      return finish('failed_after_removal', `data was removed but seeding failed: ${message(error)}`);
-    }
-
-    // 4. Point the kept accounts at the new practice and check the result.
-    try {
-      await client.query('UPDATE users SET practice_id = $1, updated_at = NOW() WHERE lower(email) = ANY($2::text[])', [
-        practiceId,
-        DEMO_SIGN_IN_ACCOUNTS.map((account) => account.email.toLowerCase()),
-      ]);
-      const check = await client.query(
-        `SELECT (SELECT count(*)::int FROM practices) AS practices,
-                (SELECT count(*)::int FROM practices WHERE is_demo IS TRUE AND id = $1) AS seeded,
-                (SELECT count(*)::int FROM patients WHERE practice_id = $1) AS patients,
-                (SELECT count(*)::int FROM claims WHERE practice_id = $1) AS claims`,
-        [practiceId],
-      );
-      const row = check.rows[0] ?? {};
-      if (row.practices !== 1 || row.seeded !== 1 || !(row.patients > 0) || !(row.claims > 0)) {
-        return finish(
-          'failed_after_removal',
-          `data was removed but the seeded practice did not pass its check (practices=${row.practices}, seeded=${row.seeded}, patients=${row.patients}, claims=${row.claims})`,
-        );
-      }
-    } catch (error) {
-      return finish('failed_after_removal', `data was removed and seeded, but the final check failed: ${message(error)}`);
-    }
-
-    result.practiceId = practiceId;
+    // 7. Seed again, still under the gate.
+    const problem = await finishSeeding();
+    if (problem) return finish('failed_after_removal', `data was removed but ${problem}`);
     return finish('completed', null);
   } catch (error) {
     connectionBroken = true;
     return finish(
-      removalCommitted ? 'failed_after_removal' : 'failed_nothing_removed',
-      `unexpected failure: ${message(error)}`,
+      result.removedByThisCall ? 'failed_after_removal' : 'failed_nothing_removed',
+      `unexpected failure (${describeFailure(error)})`,
     );
   } finally {
-    if (holdsResetLock && !connectionBroken) {
+    if (!connectionBroken) {
       try {
-        await client.query('SELECT pg_advisory_unlock($1)', [DEMO_RESET_LOCK_KEY]);
+        if (holdsGate) await client.query('SELECT pg_advisory_unlock($1)', [DEMO_RESET_LOCK_KEY]);
+        await client.query('RESET lock_timeout');
       } catch {
         connectionBroken = true;
       }

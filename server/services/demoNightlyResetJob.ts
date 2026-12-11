@@ -80,65 +80,123 @@ export function nextDemoResetTime(after: Date): Date {
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let nextRunAt: Date | null = null;
+let retryAt: Date | null = null;
+let retriesLeft = 0;
 
-/** Run the reset once and say plainly what happened. Never throws. */
-export async function runDemoNightlyResetJob(): Promise<NightlyResetResult | null> {
+/** After a run that should be tried again: how soon, and how many times. */
+const RETRY_MS = 5 * 60 * 1000;
+const MAX_RETRIES = 36; // three hours; the reset itself decides what a retry may still do
+
+const RETRYABLE: ReadonlySet<NightlyResetResult['outcome']> = new Set<NightlyResetResult['outcome']>([
+  'skipped_busy',
+  'failed_nothing_removed',
+  'failed_after_removal',
+  'failed_unknown',
+]);
+const QUIET: ReadonlySet<NightlyResetResult['outcome']> = new Set<NightlyResetResult['outcome']>(['already_completed', 'not_due', 'skipped_busy']);
+
+/**
+ * Run the reset once and say plainly what happened. `trigger` is only for
+ * the log line: what the reset may do is decided by the reset from the
+ * database's clock and its ledger, not by who called it.
+ */
+export async function runDemoNightlyResetJob(trigger: 'scheduled' | 'startup' | 'retry' = 'scheduled'): Promise<NightlyResetResult | null> {
   if (!isDemoEnvironment()) {
-    logger.error('Demo nightly reset invoked outside the demo environment; nothing was done');
-    return null;
-  }
-  let result: NightlyResetResult;
-  try {
-    result = await runNightlyDemoReset();
-  } catch (error) {
-    logger.error('Demo nightly reset FAILED: unexpected error', {
+    logger.error('Demo nightly reset FAILED: called outside the demo environment; nothing was done', {
       job: DEMO_NIGHTLY_RESET_JOB_NAME,
-      error: error instanceof Error ? error.message : String(error),
     });
     return null;
   }
-  const summary = {
-    job: DEMO_NIGHTLY_RESET_JOB_NAME,
-    outcome: result.outcome,
-    reason: result.reason,
-    removedTotal: result.removedTotal,
-    removed: result.removed,
-    accountsKept: result.accountsKept,
-    practiceId: result.practiceId,
-  };
-  if (result.outcome === 'completed') {
-    logger.info('Demo nightly reset completed', summary);
-  } else if (result.outcome === 'skipped_already_running') {
-    logger.info('Demo nightly reset skipped: another task is running it', summary);
-  } else {
-    // refused, failed_nothing_removed, failed_after_removal
-    logger.error('Demo nightly reset FAILED', summary);
+  try {
+    const result = await runNightlyDemoReset();
+    const fields = {
+      job: DEMO_NIGHTLY_RESET_JOB_NAME,
+      trigger,
+      outcome: result.outcome,
+      resetDate: result.resetDate,
+      removedTotal: result.removedTotal,
+      accountsKept: result.accountsKept,
+      practiceId: result.practiceId,
+      reason: result.reason,
+    };
+    if (result.outcome === 'completed') {
+      logger.info('Demo nightly reset completed', fields);
+    } else if (result.outcome === 'recovered') {
+      logger.warn('Demo nightly reset recovered: seeding finished for data removed earlier; nothing was removed now', fields);
+    } else if (QUIET.has(result.outcome)) {
+      logger.info(`Demo nightly reset: nothing done (${result.outcome})`, fields);
+    } else if (result.outcome === 'missed_window') {
+      logger.error('Demo nightly reset MISSED: nothing was removed', fields);
+    } else {
+      logger.error('Demo nightly reset FAILED', fields);
+    }
+    return result;
+  } catch (error) {
+    // runNightlyDemoReset reports failures in its result; this is for the unexpected.
+    logger.error('Demo nightly reset FAILED: unexpected error', {
+      job: DEMO_NIGHTLY_RESET_JOB_NAME,
+      trigger,
+      error: error instanceof Error ? error.name : 'error',
+    });
+    return null;
   }
-  return result;
 }
 
 /**
  * Register the job. Does nothing, and registers nothing, unless the demo
- * switch is on. Calling it again does not register a second copy.
+ * switch is on. A task opted out of scheduled work (DISABLE_SCHEDULER=1,
+ * the same setting the main scheduler honours) gets no timer either.
+ * Calling it again does not register a second copy.
+ *
+ * Besides the 03:00 run there is one call shortly after start. It removes
+ * data only if 03:00 passed less than the catch-up window ago and the ledger
+ * has no record for the date; otherwise it finishes an interrupted seeding
+ * or reports a missed reset.
  */
-export function startDemoNightlyResetJob(): boolean {
+export function startDemoNightlyResetJob(options: { startupDelayMs?: number } = {}): boolean {
   if (!isDemoEnvironment()) return false;
+  if (process.env.DISABLE_SCHEDULER === '1') {
+    logger.info('Demo nightly reset not scheduled on this task: DISABLE_SCHEDULER=1', { job: DEMO_NIGHTLY_RESET_JOB_NAME });
+    return false;
+  }
   if (timer) return true;
   nextRunAt = nextDemoResetTime(new Date());
+  retryAt = new Date(Date.now() + Math.max(0, options.startupDelayMs ?? 5_000));
+  retriesLeft = 0;
+  let firstCall = true;
 
+  const run = async (trigger: 'scheduled' | 'startup' | 'retry') => {
+    const result = await runDemoNightlyResetJob(trigger);
+    if (!nextRunAt) return; // stopped meanwhile
+    if (trigger === 'scheduled') retriesLeft = MAX_RETRIES;
+    if (result && RETRYABLE.has(result.outcome) && retriesLeft > 0) {
+      retriesLeft -= 1;
+      retryAt = new Date(Date.now() + RETRY_MS);
+      arm();
+    }
+  };
   const tick = () => {
     timer = null;
     if (!isDemoEnvironment() || !nextRunAt) return; // switched off underneath us: stop
-    const now = new Date();
-    if (now.getTime() >= nextRunAt.getTime()) {
-      nextRunAt = nextDemoResetTime(now);
-      void runDemoNightlyResetJob();
+    const now = Date.now();
+    if (now >= nextRunAt.getTime()) {
+      nextRunAt = nextDemoResetTime(new Date(now));
+      retryAt = null;
+      void run('scheduled');
+    } else if (retryAt && now >= retryAt.getTime()) {
+      retryAt = null;
+      const trigger = firstCall ? 'startup' : 'retry';
+      if (firstCall) retriesLeft = MAX_RETRIES;
+      void run(trigger);
     }
+    firstCall = false;
     arm();
   };
   const arm = () => {
     if (!nextRunAt) return;
-    const wait = Math.min(MAX_SLEEP_MS, Math.max(0, nextRunAt.getTime() - Date.now()));
+    if (timer) clearTimeout(timer);
+    const due = Math.min(nextRunAt.getTime(), retryAt ? retryAt.getTime() : Infinity);
+    const wait = Math.min(MAX_SLEEP_MS, Math.max(0, due - Date.now()));
     timer = setTimeout(tick, wait);
     timer.unref?.(); // never keeps the process alive on its own
   };
@@ -157,6 +215,8 @@ export function stopDemoNightlyResetJob(): void {
   if (timer) clearTimeout(timer);
   timer = null;
   nextRunAt = null;
+  retryAt = null;
+  retriesLeft = 0;
 }
 
 /** When the job will next run, or null when it is not registered. */

@@ -29,7 +29,7 @@ const newYork = (instant: Date) =>
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
   }).format(instant).replace(',', '');
 const HOUR = 3_600_000;
-const completed = { outcome: 'completed', removed: { patients: 7 }, removedTotal: 7, accountsKept: 3, practiceId: 5, reason: null };
+const completed = { outcome: 'completed', resetDate: '2027-06-02', removedByThisCall: true, removed: { patients: 7 }, removedTotal: 7, accountsKept: 3, practiceId: 5, reason: null };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -87,6 +87,16 @@ describe('03:00 America/New_York', () => {
 });
 
 describe('registration', () => {
+  const calls = () => h.runNightlyDemoReset.mock.calls.length;
+  /** Start, let the one start-up call happen, and forget it. */
+  const startAndSettle = async () => {
+    expect(startDemoNightlyResetJob()).toBe(true);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(calls()).toBe(1);
+    h.runNightlyDemoReset.mockClear();
+    h.logger.info.mockClear();
+  };
+
   it('switch off: nothing is registered, no timer exists, and the reset never runs', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2027-03-13T12:00:00Z'));
@@ -106,24 +116,69 @@ describe('registration', () => {
     expect(startDemoNightlyResetJob()).toBe(false);
   });
 
+  it('a task opted out of scheduled work (DISABLE_SCHEDULER=1) gets no timer and never runs the reset, and says so', async () => {
+    process.env.DEMO_ENVIRONMENT = 'true';
+    process.env.DISABLE_SCHEDULER = '1';
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-03-13T12:00:00Z'));
+    const timersBefore = vi.getTimerCount();
+    try {
+      expect(startDemoNightlyResetJob()).toBe(false);
+      expect(vi.getTimerCount()).toBe(timersBefore);
+      expect(demoNightlyResetNextRun()).toBeNull();
+      await vi.advanceTimersByTimeAsync(72 * HOUR);
+      expect(h.runNightlyDemoReset).not.toHaveBeenCalled();
+      expect(h.logger.info).toHaveBeenCalledTimes(1);
+      expect(h.logger.info).toHaveBeenCalledWith('Demo nightly reset not scheduled on this task: DISABLE_SCHEDULER=1', expect.anything());
+    } finally {
+      delete process.env.DISABLE_SCHEDULER;
+    }
+  });
+
+  it.each(['0', 'true', ''])('DISABLE_SCHEDULER=%j is not the opt-out (same rule as the main scheduler)', (value) => {
+    process.env.DEMO_ENVIRONMENT = 'true';
+    process.env.DISABLE_SCHEDULER = value;
+    vi.useFakeTimers();
+    try {
+      expect(startDemoNightlyResetJob()).toBe(true);
+    } finally {
+      delete process.env.DISABLE_SCHEDULER;
+    }
+  });
+
+  it('one call shortly after start, marked as start-up; what it may do is the reset\'s decision', async () => {
+    process.env.DEMO_ENVIRONMENT = 'true';
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-06-01T16:00:00Z')); // midday
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome: 'missed_window', removedTotal: 0, reason: 'synthetic' });
+    startDemoNightlyResetJob();
+    expect(calls()).toBe(0);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(calls()).toBe(1);
+    expect(h.runNightlyDemoReset).toHaveBeenCalledWith(); // no time, no override: the database clock and the ledger decide
+    expect(h.logger.error).toHaveBeenCalledWith('Demo nightly reset MISSED: nothing was removed', expect.objectContaining({ trigger: 'startup' }));
+    // A missed reset is reported once, not retried through the day.
+    await vi.advanceTimersByTimeAsync(10 * HOUR);
+    expect(calls()).toBe(1);
+  });
+
   it('switch on, across the spring clock change: runs at 03:00 local on each night and not an hour late', async () => {
     process.env.DEMO_ENVIRONMENT = 'true';
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2027-03-13T12:00:00Z'));
-
-    expect(startDemoNightlyResetJob()).toBe(true);
+    await startAndSettle();
     expect(demoNightlyResetNextRun()!.toISOString()).toBe('2027-03-14T07:00:00.000Z');
 
     await vi.advanceTimersByTimeAsync(new Date('2027-03-14T06:59:59Z').getTime() - Date.now());
-    expect(h.runNightlyDemoReset).not.toHaveBeenCalled();
+    expect(calls()).toBe(0);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(1);
+    expect(calls()).toBe(1);
     expect(newYork(new Date()).slice(0, 16)).toBe('2027-03-14 03:00');
 
     await vi.advanceTimersByTimeAsync(23 * HOUR + 50 * 60_000);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(1);
+    expect(calls()).toBe(1);
     await vi.advanceTimersByTimeAsync(11 * 60_000);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(2);
+    expect(calls()).toBe(2);
     expect(newYork(new Date()).slice(0, 13)).toBe('2027-03-15 03');
   });
 
@@ -131,14 +186,14 @@ describe('registration', () => {
     process.env.DEMO_ENVIRONMENT = 'true';
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2027-11-06T12:00:00Z'));
-    startDemoNightlyResetJob();
+    await startAndSettle();
 
     await vi.advanceTimersByTimeAsync(new Date('2027-11-07T07:59:00Z').getTime() - Date.now()); // 02:59 EST
-    expect(h.runNightlyDemoReset).not.toHaveBeenCalled();
+    expect(calls()).toBe(0);
     await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(1);
+    expect(calls()).toBe(1);
     await vi.advanceTimersByTimeAsync(20 * HOUR);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(1);
+    expect(calls()).toBe(1);
   });
 
   it('a week of nights is a week of runs; starting twice does not double them; stopping ends them', async () => {
@@ -146,16 +201,65 @@ describe('registration', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2027-06-01T12:00:00Z'));
     startDemoNightlyResetJob();
-    startDemoNightlyResetJob();
+    await startAndSettle();
     expect(vi.getTimerCount()).toBe(1);
 
     await vi.advanceTimersByTimeAsync(7 * 24 * HOUR);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(7);
+    expect(calls()).toBe(7);
 
     stopDemoNightlyResetJob();
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(3 * 24 * HOUR);
-    expect(h.runNightlyDemoReset).toHaveBeenCalledTimes(7);
+    expect(calls()).toBe(7);
+  });
+
+  it.each(['skipped_busy', 'failed_nothing_removed', 'failed_after_removal', 'failed_unknown'])(
+    '%s at 03:00 is tried again five minutes later, and stops being tried once it settles',
+    async (outcome) => {
+      process.env.DEMO_ENVIRONMENT = 'true';
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-06-01T12:00:00Z'));
+      await startAndSettle();
+      h.runNightlyDemoReset
+        .mockResolvedValueOnce({ ...completed, outcome, reason: 'synthetic' })
+        .mockResolvedValueOnce({ ...completed, outcome, reason: 'synthetic' })
+        .mockResolvedValue({ ...completed, outcome: outcome === 'failed_after_removal' ? 'recovered' : 'completed' });
+
+      await vi.advanceTimersByTimeAsync(new Date('2027-06-02T07:00:01Z').getTime() - Date.now());
+      expect(calls()).toBe(1);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(calls()).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls()).toBe(2);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(calls()).toBe(3);
+      await vi.advanceTimersByTimeAsync(12 * HOUR);
+      expect(calls()).toBe(3);
+    },
+  );
+
+  it.each(['completed', 'recovered', 'already_completed', 'not_due', 'missed_window', 'refused'])('%s is not retried', async (outcome) => {
+    process.env.DEMO_ENVIRONMENT = 'true';
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-06-01T12:00:00Z'));
+    await startAndSettle();
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome, reason: 'synthetic' });
+    await vi.advanceTimersByTimeAsync(new Date('2027-06-02T07:00:01Z').getTime() - Date.now());
+    await vi.advanceTimersByTimeAsync(20 * HOUR);
+    expect(calls()).toBe(1);
+  });
+
+  it('retries are bounded: a failure that never clears is tried 36 more times over three hours, then left for the next night', async () => {
+    process.env.DEMO_ENVIRONMENT = 'true';
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-06-01T12:00:00Z'));
+    await startAndSettle();
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome: 'failed_after_removal', reason: 'synthetic' });
+    await vi.advanceTimersByTimeAsync(new Date('2027-06-02T07:00:01Z').getTime() - Date.now());
+    await vi.advanceTimersByTimeAsync(20 * HOUR);
+    expect(calls()).toBe(37);
+    await vi.advanceTimersByTimeAsync(4 * HOUR + 60_000); // the next 03:00
+    expect(calls()).toBe(38);
   });
 
   it('if the switch is turned off while registered, the job stops instead of running', async () => {
@@ -184,24 +288,43 @@ describe('what the job reports', () => {
     expect(h.logger.error).not.toHaveBeenCalled();
   });
 
-  it('another task is already running it: said as a skip, not as a completed reset', async () => {
-    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome: 'skipped_already_running', removed: {}, removedTotal: 0, reason: 'another reset is in progress' });
-    await runDemoNightlyResetJob();
-    expect(h.logger.info).toHaveBeenCalledWith('Demo nightly reset skipped: another task is running it', expect.anything());
+  it('recovered: a warning that says nothing was removed now', async () => {
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome: 'recovered', removedTotal: 0 });
+    await runDemoNightlyResetJob('retry');
+    expect(h.logger.warn).toHaveBeenCalledWith(
+      'Demo nightly reset recovered: seeding finished for data removed earlier; nothing was removed now',
+      expect.objectContaining({ trigger: 'retry' }),
+    );
     expect(h.logger.info).not.toHaveBeenCalledWith('Demo nightly reset completed', expect.anything());
   });
 
-  it.each(['refused', 'failed_nothing_removed', 'failed_after_removal'])('%s is logged as a failure, never as completed', async (outcome) => {
+  it.each(['already_completed', 'not_due', 'skipped_busy'])('%s: said as nothing done, not as a completed reset', async (outcome) => {
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome, removed: {}, removedTotal: 0, reason: 'synthetic' });
+    await runDemoNightlyResetJob();
+    expect(h.logger.info).toHaveBeenCalledWith(`Demo nightly reset: nothing done (${outcome})`, expect.anything());
+    expect(h.logger.info).not.toHaveBeenCalledWith('Demo nightly reset completed', expect.anything());
+    expect(h.logger.error).not.toHaveBeenCalled();
+  });
+
+  it('a missed reset is an error that says nothing was removed', async () => {
+    h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome: 'missed_window', removedTotal: 0, resetDate: '2027-06-01', reason: 'synthetic' });
+    await runDemoNightlyResetJob('startup');
+    expect(h.logger.error).toHaveBeenCalledWith('Demo nightly reset MISSED: nothing was removed', expect.objectContaining({ resetDate: '2027-06-01' }));
+    expect(h.logger.info).not.toHaveBeenCalled();
+  });
+
+  it.each(['refused', 'failed_nothing_removed', 'failed_after_removal', 'failed_unknown'])('%s is logged as a failure, never as completed', async (outcome) => {
     h.runNightlyDemoReset.mockResolvedValue({ ...completed, outcome, reason: 'synthetic reason', practiceId: null });
     await runDemoNightlyResetJob();
     expect(h.logger.error).toHaveBeenCalledWith('Demo nightly reset FAILED', expect.objectContaining({ outcome, reason: 'synthetic reason' }));
     expect(h.logger.info).not.toHaveBeenCalled();
   });
 
-  it('an unexpected throw is logged as a failure and does not escape', async () => {
-    h.runNightlyDemoReset.mockRejectedValue(new Error('synthetic crash'));
+  it('an unexpected throw is logged as a failure by its class only, and does not escape', async () => {
+    h.runNightlyDemoReset.mockRejectedValue(new Error('synthetic crash mentioning Jane Example'));
     await expect(runDemoNightlyResetJob()).resolves.toBeNull();
-    expect(h.logger.error).toHaveBeenCalledWith('Demo nightly reset FAILED: unexpected error', expect.objectContaining({ error: 'synthetic crash' }));
+    expect(h.logger.error).toHaveBeenCalledWith('Demo nightly reset FAILED: unexpected error', expect.objectContaining({ error: 'Error' }));
+    expect(JSON.stringify(h.logger.error.mock.calls)).not.toMatch(/Jane/);
   });
 
   it('switch off: the job body refuses to call the reset at all', async () => {
@@ -219,7 +342,7 @@ describe('source rules', () => {
     const imports = [...read('services/demoNightlyResetJob.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort();
     expect(imports).toEqual(['./demoEnvironment', './demoReset', './logger']);
     const resetImports = [...read('services/demoReset.ts').matchAll(/from '([^']+)'/g)].map((m) => m[1]).sort();
-    expect(resetImports).toEqual(['../db', './demoEnvironment', './demoPractice', './logger', 'drizzle-orm', 'pg']);
+    expect(resetImports).toEqual(['../db', './demoAccounts', './demoEnvironment', './demoPractice', './logger', 'drizzle-orm', 'pg']);
   });
 
   it('the production scheduler still registers nothing in the demo environment and knows nothing of this job', () => {

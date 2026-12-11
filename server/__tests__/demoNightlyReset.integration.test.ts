@@ -67,8 +67,15 @@ run('nightly demo reset (real Postgres)', () => {
     AI_PROVIDER: 'bedrock',
     ...overrides,
   });
+  // Each call without an explicit time is a new night: 03:05 Eastern (EST) on
+  // the next date, starting 11 January 2027. Explicit dates in the tests are
+  // in March or later, so the two never meet.
+  let nights = 0;
+  const nextNight = () => new Date(Date.UTC(2027, 0, 11 + nights++, 8, 5, 0));
   const runReset = (options: Parameters<Reset['runNightlyDemoReset']>[0] = {}) =>
-    reset.runNightlyDemoReset({ env: demoEnv(), ...options });
+    reset.runNightlyDemoReset({ env: demoEnv(), now: options.now ?? nextNight(), ...options });
+  /** Row counts without the two tables that only ever grow. */
+  const norm = (c: Record<string, number>) => ({ ...c, audit_log: 0, demo_reset_runs: 0 });
 
   const allTables = async () =>
     (await q("SELECT table_name AS t FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1")).map((r) => r.t as string);
@@ -129,15 +136,16 @@ run('nightly demo reset (real Postgres)', () => {
     await cloneRow('appointments', appointment.id, { practice_id: null }); // a working record with no practice
     // an invited colleague and their browser session
     await pool.query(
-      "INSERT INTO users (id, email, first_name, last_name, role, practice_id, password_hash) VALUES ('visitor-invited', 'colleague@synthetic.test', 'Invited', 'Colleague', 'therapist', $1, 'synthetic-hash')",
+      "INSERT INTO users (id, email, first_name, last_name, role, practice_id, password_hash) VALUES ('visitor-invited', 'colleague@synthetic.test', 'Invited', 'Colleague', 'therapist', $1, 'synthetic-hash') ON CONFLICT (id) DO NOTHING",
       [practiceId],
     );
-    await pool.query("INSERT INTO users (id, email, role) VALUES ('visitor-no-practice', 'stray@synthetic.test', 'therapist')");
+    await pool.query("INSERT INTO users (id, email, role) VALUES ('visitor-no-practice', 'stray@synthetic.test', 'therapist') ON CONFLICT (id) DO NOTHING");
     await pool.query(
       `INSERT INTO sessions (sid, sess, expire) VALUES
          ('live-session', '{"passport":{"user":{"claims":{"sub":"demo-sign-in-0"}}}}', NOW() + interval '1 day'),
          ('visitor-session', '{"passport":{"user":{"claims":{"sub":"visitor-invited"}}}}', NOW() + interval '1 day'),
-         ('expired-session', '{}', NOW() - interval '1 day')`,
+         ('expired-session', '{}', NOW() - interval '1 day')
+       ON CONFLICT (sid) DO NOTHING`,
     );
     // changes made to the kept rows themselves
     await pool.query("UPDATE practices SET name = 'Renamed By A Visitor' WHERE id = $1", [practiceId]);
@@ -250,7 +258,7 @@ run('nightly demo reset (real Postgres)', () => {
 
       const result = await runReset();
 
-      expect(result).toMatchObject({ outcome: 'completed', reason: null, accountsKept: 3 });
+      expect(result).toMatchObject({ outcome: 'completed', reason: null, accountsKept: 3, removedByThisCall: true });
       expect(result.removedTotal).toBeGreaterThan(20);
       expect(result.removed).toMatchObject({ practices: 1, sessions: 3 });
       expect(result.removed.users).toBe(3); // the invited colleague, the stray account, the seeded therapist
@@ -269,33 +277,43 @@ run('nightly demo reset (real Postgres)', () => {
       expect(practices[0]).toMatchObject({ id: result.practiceId, is_demo: true });
       expect(practices[0].id).not.toBe(oldPracticeId);
 
-      // Sign-in accounts: same rows, seeded values back, visitor changes cleared, bound to the new practice.
+      // Sign-in accounts: same rows, baseline back, visitor changes cleared, bound to the new practice.
       const account = await one("SELECT * FROM users WHERE id = 'demo-sign-in-0'");
       expect(account).toMatchObject({
         email: 'demo@therapybill.com', first_name: 'Demo', last_name: 'Admin', role: 'admin',
-        mfa_enabled: false, mfa_secret: null, failed_login_attempts: 0, lockout_until: null,
-        practice_id: result.practiceId, password_hash: 'synthetic-hash',
+        mfa_enabled: false, mfa_secret: null, mfa_backup_codes: null, failed_login_attempts: 0, lockout_until: null,
+        password_reset_token: null, sso_provider: null, last_login_at: null, practice_id: result.practiceId,
       });
+      // The password is the one demo sign-in creates the account with, not whatever was there.
+      const { verifyPassword } = await import('../services/passwordService');
+      const { DEMO_ACCOUNTS } = await import('../services/demoAccounts');
+      for (const row of await q('SELECT email, password_hash FROM users WHERE email = ANY($1::text[])', [reset.DEMO_SIGN_IN_ACCOUNTS.map((a) => a.email)])) {
+        expect(row.password_hash).not.toBe('synthetic-hash');
+        expect(await verifyPassword(DEMO_ACCOUNTS[row.email].password, row.password_hash)).toBe(true);
+      }
 
       // Kept tables untouched.
       expect((await one("SELECT count(*)::int AS n FROM cpt_codes WHERE description = 'Synthetic reference row'")).n).toBe(1);
       expect((await one('SELECT count(*)::int AS n FROM audit_log')).n).toBe(auditBefore);
 
+      // The ledger has this date, completed, written with the removal.
+      expect(await one('SELECT status, removed_rows, seeded_practice_ref, completed_at IS NOT NULL AS done FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate]))
+        .toEqual({ status: 'completed', removed_rows: result.removedTotal, seeded_practice_ref: result.practiceId, done: true });
+
       // Same data as a first seed: every table's row count and the practice's contents.
-      const after = await counts();
-      expect({ ...after, audit_log: 0 }).toEqual({ ...baseline, audit_log: 0 });
+      expect(norm(await counts())).toEqual(norm(baseline));
       expect(await fingerprint()).toBe(baselineFingerprint);
 
       // The start-up guard is satisfied by what is left.
       await expect(guard.assertDemoDatabase((text) => pool.query(text))).resolves.toBeUndefined();
     }, 240_000);
 
-    it('is repeatable: three more runs each complete and each end in the same seeded state', async () => {
+    it('is repeatable night after night: each new date completes and ends in the same seeded state', async () => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (attempt === 1) await addVisitorData();
         const result = await runReset();
         expect(result.outcome, result.reason ?? '').toBe('completed');
-        expect({ ...(await counts()), audit_log: 0 }).toEqual({ ...baseline, audit_log: 0 });
+        expect(norm(await counts())).toEqual(norm(baseline));
         expect(await fingerprint()).toBe(baselineFingerprint);
       }
     }, 240_000);
@@ -314,57 +332,229 @@ run('nightly demo reset (real Postgres)', () => {
     }, 240_000);
   });
 
-  describe('one at a time', () => {
-    it('five calls at once: one does the reset, four report that another is running, and the result is one clean seeded state', async () => {
-      await addVisitorData();
-      const results = await Promise.all(Array.from({ length: 5 }, () => runReset()));
-      expect(results.map((r) => r.outcome).sort()).toEqual([
-        'completed', 'skipped_already_running', 'skipped_already_running', 'skipped_already_running', 'skipped_already_running',
-      ]);
-      for (const skipped of results.filter((r) => r.outcome !== 'completed')) {
-        expect(skipped).toMatchObject({ removedTotal: 0, removed: {}, practiceId: null, reason: 'another reset is in progress' });
+  describe('at most once per Eastern calendar date', () => {
+    it('a second call on the same date removes nothing, even with new visitor data and even inside the window', async () => {
+      const night = nextNight();
+      expect((await runReset({ now: night })).outcome).toBe('completed');
+      const { visitorPatient } = await addVisitorData();
+      const before = await counts();
+
+      for (const minutes of [1, 30, 84]) {
+        const again = await runReset({ now: new Date(night.getTime() + minutes * 60_000) });
+        expect(again).toMatchObject({ outcome: 'already_completed', removedByThisCall: false, removedTotal: 0, removed: {} });
       }
-      expect({ ...(await counts()), audit_log: 0 }).toEqual({ ...baseline, audit_log: 0 });
+      expect(await counts()).toEqual(before);
+      expect((await one('SELECT count(*)::int AS n FROM patients WHERE id = $1', [visitorPatient])).n).toBe(1);
+      expect((await one('SELECT count(*)::int AS n FROM demo_reset_runs WHERE reset_date = $1::date', [night.toISOString().slice(0, 10)])).n).toBe(1);
+
+      // The next date is a new reset.
+      expect((await runReset()).outcome).toBe('completed');
+    }, 240_000);
+
+    it('five tasks at once: exactly one removes the data; the others find it recorded; one clean seeded state', async () => {
+      await addVisitorData();
+      const night = nextNight();
+      const results = await Promise.all(Array.from({ length: 5 }, () => runReset({ now: night })));
+      expect(results.map((r) => r.outcome).sort()).toEqual(['already_completed', 'already_completed', 'already_completed', 'already_completed', 'completed']);
+      expect(results.filter((r) => r.removedByThisCall)).toHaveLength(1);
+      for (const other of results.filter((r) => r.outcome !== 'completed')) {
+        expect(other).toMatchObject({ removedTotal: 0, removed: {}, practiceId: null });
+      }
+      expect(norm(await counts())).toEqual(norm(baseline));
       expect(await fingerprint()).toBe(baselineFingerprint);
     }, 240_000);
 
-    it('another task holds the lock: this call does nothing; when that task goes away (its connection closes) the next call runs', async () => {
+    it('a task restarted after the reset, the same morning, does not reset again', async () => {
+      const night = nextNight();
+      expect((await runReset({ now: night })).outcome).toBe('completed');
       await addVisitorData();
       const before = await counts();
+      // A "restart" has no memory: only the ledger says it was done.
+      const afterRestart = await runReset({ now: new Date(night.getTime() + 10 * 60_000) });
+      expect(afterRestart.outcome).toBe('already_completed');
+      expect(await counts()).toEqual(before);
+      expect((await runReset()).outcome).toBe('completed');
+    }, 240_000);
+
+    it('the date is the Eastern date, on both clock-change days and in summer', async () => {
+      // [instant, Eastern date, expected]
+      const cases: Array<[string, string, string]> = [
+        ['2027-03-14T07:10:00Z', '2027-03-14', 'completed'], // 03:10 EDT on the day clocks go forward
+        ['2027-03-14T08:10:00Z', '2027-03-14', 'already_completed'], // 04:10 EDT, same date
+        ['2027-07-01T07:05:00Z', '2027-07-01', 'completed'], // 03:05 EDT
+        ['2027-07-02T03:30:00Z', '2027-07-01', 'already_completed'], // 23:30 EDT is still 1 July in the east, 2 July in UTC
+        ['2027-11-07T05:30:00Z', '2027-11-07', 'missed_window'], // 01:30 EDT, the first pass of the repeated hour: 6 Nov has no record
+        ['2027-11-07T06:30:00Z', '2027-11-07', 'missed_window'], // 01:30 EST, the second pass
+        ['2027-11-07T08:10:00Z', '2027-11-07', 'completed'], // 03:10 EST on the day clocks go back
+      ];
+      for (const [instant, date, expected] of cases) {
+        const result = await runReset({ now: new Date(instant) });
+        expect(result.outcome, `${instant}: ${result.reason}`).toBe(expected);
+        if (expected !== 'missed_window') expect(result.resetDate).toBe(date);
+      }
+      expect((await q("SELECT to_char(reset_date, 'YYYY-MM-DD') AS d FROM demo_reset_runs WHERE reset_date >= '2027-03-01' ORDER BY 1")).map((r) => r.d))
+        .toEqual(['2027-03-14', '2027-07-01', '2027-11-07']);
+    }, 240_000);
+  });
+
+  describe('the catch-up window: 03:00 to 04:30 Eastern', () => {
+    // August 2027 is EDT: 03:00 Eastern is 07:00 UTC.
+    it('inside the window a late timer or a restart still does the reset', async () => {
+      for (const [instant, label] of [['2027-08-02T07:00:00Z', '03:00:00'], ['2027-08-03T07:45:00Z', '03:45'], ['2027-08-04T08:29:59Z', '04:29:59']]) {
+        const result = await runReset({ now: new Date(instant) });
+        expect(result.outcome, label).toBe('completed');
+      }
+    }, 240_000);
+
+    it('outside the window nothing is removed and the reset is reported as missed', async () => {
+      await addVisitorData();
+      const before = await counts();
+      for (const [instant, date] of [
+        ['2027-08-10T08:30:00Z', '2027-08-10'], // 04:30:00 exactly: the window has closed
+        ['2027-08-10T16:00:00Z', '2027-08-10'], // a midday restart
+        ['2027-08-11T02:59:59Z', '2027-08-10'], // 22:59 the same evening
+        ['2027-08-11T06:59:59Z', '2027-08-10'], // 02:59:59 the next morning: yesterday's never ran
+      ]) {
+        const result = await runReset({ now: new Date(instant) });
+        expect(result, instant).toMatchObject({ outcome: 'missed_window', resetDate: date, removedByThisCall: false, removedTotal: 0 });
+        expect(result.reason).toMatch(/nothing was removed/);
+      }
+      expect(await counts()).toEqual(before);
+      expect(await q("SELECT 1 FROM demo_reset_runs WHERE reset_date = '2027-08-10'")).toEqual([]);
+    }, 120_000);
+
+    it('before 03:00 with the previous date recorded, nothing is due', async () => {
+      expect((await runReset({ now: new Date('2027-08-20T07:05:00Z') })).outcome).toBe('completed');
+      const before = await counts();
+      const result = await runReset({ now: new Date('2027-08-21T06:00:00Z') }); // 02:00 on the 21st
+      expect(result).toMatchObject({ outcome: 'not_due', removedTotal: 0 });
+      expect(await counts()).toEqual(before);
+    }, 120_000);
+
+    it('a brand-new environment started in the daytime is not told it missed a reset, and removes nothing', async () => {
+      const saved = await q('SELECT * FROM demo_reset_runs');
+      await pool.query('TRUNCATE demo_reset_runs');
+      const before = await counts();
+      const result = await runReset({ now: new Date('2027-09-01T16:00:00Z') });
+      expect(result).toMatchObject({ outcome: 'not_due', removedTotal: 0 });
+      expect(await counts()).toEqual(before);
+      for (const row of saved) {
+        await pool.query(
+          'INSERT INTO demo_reset_runs (reset_date, status, removed_at, removed_rows, completed_at, seeded_practice_ref) VALUES ($1, $2, $3, $4, $5, $6)',
+          [row.reset_date, row.status, row.removed_at, row.removed_rows, row.completed_at, row.seeded_practice_ref],
+        );
+      }
+    }, 120_000);
+
+    it('without the ledger table nothing is removed', async () => {
+      await addVisitorData();
+      await pool.query('ALTER TABLE demo_reset_runs RENAME TO demo_reset_runs_hidden');
+      try {
+        const before = await counts();
+        const result = await runReset();
+        expect(result).toMatchObject({ outcome: 'refused', removedTotal: 0 });
+        expect(result.reason).toMatch(/ledger table is missing/);
+        expect(await counts()).toEqual(before);
+      } finally {
+        await pool.query('ALTER TABLE demo_reset_runs_hidden RENAME TO demo_reset_runs');
+      }
+    }, 120_000);
+  });
+
+  describe('the gate', () => {
+    it('another task holds it for the whole wait: this call does nothing; when that task goes away (its connection closes) the next call runs', async () => {
+      await addVisitorData();
+      const before = await counts();
+      const night = nextNight();
       const otherTask = new Client({ connectionString: dbUrl() });
       await otherTask.connect();
-      expect((await otherTask.query('SELECT pg_try_advisory_lock($1) AS locked', [reset.DEMO_RESET_LOCK_KEY])).rows[0].locked).toBe(true);
+      await otherTask.query('SELECT pg_advisory_lock($1)', [reset.DEMO_RESET_LOCK_KEY]);
 
-      const blocked = await runReset();
-      expect(blocked).toMatchObject({ outcome: 'skipped_already_running', removedTotal: 0 });
+      const blocked = await runReset({ now: night, lockTimeoutMs: 300 });
+      expect(blocked).toMatchObject({ outcome: 'skipped_busy', removedTotal: 0 });
       expect(await counts()).toEqual(before);
 
       await otherTask.end(); // the task stops or is replaced; no unlock is ever sent
-      const next = await runReset();
+      const next = await runReset({ now: night });
       expect(next.outcome, next.reason ?? '').toBe('completed');
       expect(await fingerprint()).toBe(baselineFingerprint);
+    }, 240_000);
+
+    it('a sign-in under way keeps the reset out, sign-ins share the gate, and a reset keeps sign-ins out', async () => {
+      await addVisitorData();
+      const before = await counts();
+      const night = nextNight();
+      let releaseSignIn!: () => void;
+      const signInRunning = new Promise<void>((resolve) => { releaseSignIn = resolve; });
+      let entered!: () => void;
+      const inside = new Promise<void>((resolve) => { entered = resolve; });
+      const signIn = reset.withDemoResetGate('shared', async () => { entered(); await signInRunning; return 'signed in'; });
+      await inside;
+
+      // A second sign-in is not held up by the first.
+      expect(await reset.withDemoResetGate('shared', async () => 'second', { waitMs: 300 })).toEqual({ ran: true, value: 'second' });
+      // The reset and the manual reset are.
+      expect((await runReset({ now: night, lockTimeoutMs: 300 })).outcome).toBe('skipped_busy');
+      expect(await reset.withDemoResetGate('exclusive', async () => 'manual', { waitMs: 300 })).toEqual({ ran: false });
+      expect(await counts()).toEqual(before);
+
+      releaseSignIn();
+      expect(await signIn).toEqual({ ran: true, value: 'signed in' });
+
+      // While a reset (or manual reset) holds it, a sign-in waits and then gives up.
+      let releaseReset!: () => void;
+      const resetRunning = new Promise<void>((resolve) => { releaseReset = resolve; });
+      let resetEntered!: () => void;
+      const resetInside = new Promise<void>((resolve) => { resetEntered = resolve; });
+      const manual = reset.withDemoResetGate('exclusive', async () => { resetEntered(); await resetRunning; });
+      await resetInside;
+      expect(await reset.withDemoResetGate('shared', async () => 'never', { waitMs: 300 })).toEqual({ ran: false });
+      expect((await runReset({ now: night, lockTimeoutMs: 300 })).outcome).toBe('skipped_busy');
+      releaseReset();
+      await manual;
+      expect((await runReset({ now: night })).outcome).toBe('completed');
     }, 240_000);
 
     it('a demo sign-in is seeding right now: the reset waits, and if it cannot get in it removes nothing and says so', async () => {
       await addVisitorData();
       const before = await counts();
+      const night = nextNight();
       const signIn = new Client({ connectionString: dbUrl() });
       await signIn.connect();
       await signIn.query('SELECT pg_advisory_lock($1)', [reset.DEMO_PRACTICE_LOCK_KEY]);
 
-      const result = await runReset({ lockTimeoutMs: 400 });
+      const result = await runReset({ now: night, lockTimeoutMs: 400 });
       expect(result.outcome).toBe('failed_nothing_removed');
-      expect(result.reason).toMatch(/rolled back/);
-      expect(result.reason).toMatch(/lock timeout/i);
-      expect(result).toMatchObject({ removedTotal: 0, removed: {} });
+      expect(result.reason).toBe('removal failed and was rolled back (code 55P03)');
+      expect(result).toMatchObject({ removedTotal: 0, removed: {}, removedByThisCall: false });
       expect(await counts()).toEqual(before);
 
       await signIn.end();
-      // The lock was given up by the failed call: the next one is not told "already running".
-      expect((await runReset()).outcome).toBe('completed');
+      // Nothing was recorded for the date, so the retry does the reset.
+      expect((await runReset({ now: night })).outcome).toBe('completed');
     }, 240_000);
 
-    it('the lock is released after every outcome', async () => {
+    it('a request writing under the practice when the reset starts is waited for, and its row goes with the rest', async () => {
+      const practiceId = await demoPracticeId();
+      const patient = await one('SELECT id FROM patients WHERE practice_id = $1 ORDER BY id LIMIT 1', [practiceId]);
+      const columns = (await q("SELECT column_name AS c FROM information_schema.columns WHERE table_name = 'patients' AND column_name <> 'id' ORDER BY ordinal_position")).map((r) => `"${r.c}"`).join(', ');
+      const inFlight = new Client({ connectionString: dbUrl() });
+      await inFlight.connect();
+      await inFlight.query('BEGIN');
+      await inFlight.query(`INSERT INTO patients (${columns}) SELECT ${columns} FROM patients WHERE id = $1`, [patient.id]);
+
+      const running = runReset(); // has to wait for that transaction
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect((await one("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")).n).toBeGreaterThan(0);
+      await inFlight.query('COMMIT');
+      await inFlight.end();
+
+      const result = await running;
+      expect(result.outcome, result.reason ?? '').toBe('completed');
+      expect(norm(await counts())).toEqual(norm(baseline));
+    }, 240_000);
+
+    it('the gate is given back after every outcome', async () => {
       const probe = new Client({ connectionString: dbUrl() });
       await probe.connect();
       const free = async () => {
@@ -372,11 +562,17 @@ run('nightly demo reset (real Postgres)', () => {
         if (locked) await probe.query('SELECT pg_advisory_unlock($1)', [reset.DEMO_RESET_LOCK_KEY]);
         return locked;
       };
-      await runReset({ env: demoEnv({ DEMO_DATABASE_HOST: 'other-host.invalid' }) }); // refused
+      const night = nextNight();
+      await runReset({ now: night, env: demoEnv({ DEMO_DATABASE_HOST: 'other-host.invalid' }) }); // refused
       expect(await free()).toBe(true);
-      await runReset({ reseed: async () => { throw new Error('synthetic'); } }); // failed after removal
+      await runReset({ now: new Date(night.getTime() + 6 * 3_600_000) }); // missed
       expect(await free()).toBe(true);
-      expect((await runReset()).outcome).toBe('completed');
+      const second = nextNight();
+      await runReset({ now: second, reseed: async () => { throw new Error('synthetic'); } }); // failed after removal
+      expect(await free()).toBe(true);
+      expect((await runReset({ now: second })).outcome).toBe('recovered');
+      expect(await free()).toBe(true);
+      expect((await runReset({ now: second })).outcome).toBe('already_completed');
       expect(await free()).toBe(true);
       await probe.end();
     }, 240_000);
@@ -384,7 +580,7 @@ run('nightly demo reset (real Postgres)', () => {
 
   describe('refusals: nothing is changed', () => {
     const expectUntouched = async (before: Record<string, number>, result: Awaited<ReturnType<typeof runReset>>) => {
-      expect(result).toMatchObject({ outcome: 'refused', removedTotal: 0, removed: {}, practiceId: null });
+      expect(result).toMatchObject({ outcome: 'refused', removedTotal: 0, removed: {}, practiceId: null, removedByThisCall: false });
       expect(await counts()).toEqual(before);
     };
 
@@ -394,7 +590,7 @@ run('nightly demo reset (real Postgres)', () => {
         const env = demoEnv();
         if (value === undefined) delete env.DEMO_ENVIRONMENT;
         else env.DEMO_ENVIRONMENT = value;
-        const result = await reset.runNightlyDemoReset({ env });
+        const result = await reset.runNightlyDemoReset({ env, now: nextNight() });
         await expectUntouched(before, result);
         expect(result.reason).toBe('the demo environment switch is off');
       }
@@ -425,15 +621,16 @@ run('nightly demo reset (real Postgres)', () => {
       await expectUntouched(before, result);
     });
 
-    it('a practice that is not a demo practice exists: refused, that practice and its data are left exactly as they are, and the start-up guard still refuses too', async () => {
+    it('a practice that is not a demo practice exists: refused, that practice and its data are left exactly as they are, nothing is recorded, and the start-up guard still refuses too', async () => {
       await addVisitorData();
       const real = await cloneRow('practices', await demoPracticeId(), { name: 'Not A Demo Practice', is_demo: false, npi: '0000000088' });
       const patient = await one('SELECT id FROM patients ORDER BY id LIMIT 1');
       const realPatient = await cloneRow('patients', patient.id, { practice_id: real, last_name: 'RealPractice' });
       await pool.query("INSERT INTO users (id, email, role, practice_id) VALUES ('real-practice-user', 'owner@synthetic.test', 'admin', $1)", [real]);
       const before = await counts();
+      const night = nextNight();
 
-      const result = await runReset();
+      const result = await runReset({ now: night });
 
       await expectUntouched(before, result);
       expect(result.reason).toMatch(/holds a practice that is not a demo practice/);
@@ -443,14 +640,14 @@ run('nightly demo reset (real Postgres)', () => {
       await expect(guard.assertDemoDatabase((text) => pool.query(text))).rejects.toThrow(/not a demo practice/);
 
       // Calling again does not wear it down.
-      await expectUntouched(before, await runReset());
+      await expectUntouched(before, await runReset({ now: night }));
       await expect(guard.assertDemoDatabase((text) => pool.query(text))).rejects.toThrow(/not a demo practice/);
 
       // (Remove the fixture by hand, as an operator would have to.)
       await pool.query("DELETE FROM users WHERE id = 'real-practice-user'");
       await pool.query('DELETE FROM patients WHERE id = $1', [realPatient]);
       await pool.query('DELETE FROM practices WHERE id = $1', [real]);
-      expect((await runReset()).outcome).toBe('completed');
+      expect((await runReset({ now: night })).outcome).toBe('completed');
     }, 240_000);
 
     it('a demo practice whose marker was cleared is treated the same way: nothing is removed', async () => {
@@ -463,8 +660,8 @@ run('nightly demo reset (real Postgres)', () => {
     }, 120_000);
   });
 
-  describe('failures are reported as failures', () => {
-    it('a delete fails part-way: everything is rolled back, nothing is removed, and the result says so', async () => {
+  describe('failures, and what the next call does about them', () => {
+    it('a delete fails part-way: everything is rolled back, the ledger has no record, and the result names only codes and tables', async () => {
       await addVisitorData();
       const patient = await one('SELECT id FROM patients ORDER BY id LIMIT 1');
       // Something the delete list does not know about, pointing at a patient.
@@ -472,69 +669,189 @@ run('nightly demo reset (real Postgres)', () => {
       await pool.query('INSERT INTO zz_unlisted_blocker (patient_id) VALUES ($1)', [patient.id]);
       const before = await counts();
       const fingerprintBefore = await fingerprint();
+      const night = nextNight();
 
-      const result = await runReset();
+      const result = await runReset({ now: night });
 
       expect(result.outcome).toBe('failed_nothing_removed');
-      expect(result.reason).toMatch(/removal failed and was rolled back/);
-      expect(result.reason).toMatch(/zz_unlisted_blocker/);
-      expect(result).toMatchObject({ removedTotal: 0, removed: {}, practiceId: null, accountsKept: 0 });
+      expect(result.reason).toBe('removal failed and was rolled back (code 23503, table zz_unlisted_blocker, constraint zz_unlisted_blocker_patient_id_fkey)');
+      expect(result).toMatchObject({ removedTotal: 0, removed: {}, practiceId: null, accountsKept: 0, removedByThisCall: false });
       // Dozens of earlier deletes had already run inside the transaction; none of them stuck.
       expect(await counts()).toEqual(before);
       expect(await fingerprint()).toBe(fingerprintBefore);
       expect((await one('SELECT count(*)::int AS n FROM sessions')).n).toBe(3);
+      expect(await q('SELECT 1 FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual([]);
 
       await pool.query('DROP TABLE zz_unlisted_blocker');
-      expect((await runReset()).outcome).toBe('completed');
+      // Still inside the window: the retry does the reset.
+      expect((await runReset({ now: new Date(night.getTime() + 5 * 60_000) })).outcome).toBe('completed');
     }, 240_000);
 
-    it('seeding fails after the data is gone: reported as a failure with what was removed; the database is empty of practices, which the guard accepts; the next run recovers', async () => {
+    it('seeding fails after the removal committed: reported as a failure; the retry seeds and removes nothing, at any time of day', async () => {
       await addVisitorData();
-      const result = await runReset({ reseed: async () => { throw new Error('synthetic seed failure'); } });
+      const night = nextNight();
+      const result = await runReset({ now: night, reseed: async () => { throw new Error('synthetic seed failure with a name in it: Jane Example'); } });
 
       expect(result.outcome).toBe('failed_after_removal');
-      expect(result.reason).toBe('data was removed but seeding failed: synthetic seed failure');
+      expect(result.reason).toBe('data was removed but seeding failed (Error)'); // nothing from the error's text
       expect(result.removedTotal).toBeGreaterThan(20);
-      expect(result.removed.practices).toBe(1);
-      expect(result.practiceId).toBeNull();
+      expect(result).toMatchObject({ removedByThisCall: true, practiceId: null });
+      expect(await one('SELECT status, recovery_attempts, last_failure FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate]))
+        .toEqual({ status: 'removed', recovery_attempts: 1, last_failure: 'seed_failed' });
 
       expect((await one('SELECT count(*)::int AS n FROM practices')).n).toBe(0);
-      expect((await one('SELECT count(*)::int AS n FROM patients')).n).toBe(0);
       // Sign-in accounts are still there, bound to nothing, so a demo sign-in can seed and re-bind them.
       expect(await q('SELECT practice_id FROM users ORDER BY id')).toEqual([{ practice_id: null }, { practice_id: null }, { practice_id: null }]);
       await expect(guard.assertDemoDatabase((text) => pool.query(text))).resolves.toBeUndefined();
 
-      const recovered = await runReset();
-      expect(recovered.outcome, recovered.reason ?? '').toBe('completed');
-      expect({ ...(await counts()), audit_log: 0 }).toEqual({ ...baseline, audit_log: 0 });
+      // Meanwhile a visitor signs in (which seeds) and enters something.
+      const practice = await ensureDemoPractice();
+      await pool.query('UPDATE users SET practice_id = $1', [practice.id]);
+      const kept = await cloneRow('patients', (await one('SELECT id FROM patients ORDER BY id LIMIT 1')).id, { last_name: 'EnteredAfterRemoval' });
+      await pool.query("INSERT INTO sessions (sid, sess, expire) VALUES ('after-removal', '{}', NOW() + interval '1 day')");
+
+      // The next run, hours outside the window: finishes the job, removes nothing.
+      const recovered = await runReset({ now: new Date(night.getTime() + 9 * 3_600_000) });
+      expect(recovered).toMatchObject({ outcome: 'recovered', removedByThisCall: false, removedTotal: 0, removed: {}, practiceId: practice.id });
+      expect((await one('SELECT count(*)::int AS n FROM patients WHERE id = $1', [kept])).n).toBe(1);
+      expect((await one("SELECT count(*)::int AS n FROM sessions WHERE sid = 'after-removal'")).n).toBe(1);
+      expect(await one('SELECT status, last_failure FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual({ status: 'completed', last_failure: null });
+
+      // And once more: nothing left to do, nothing removed.
+      expect((await runReset({ now: new Date(night.getTime() + 10 * 3_600_000) })).outcome).toBe('already_completed');
+      expect((await one('SELECT count(*)::int AS n FROM patients WHERE id = $1', [kept])).n).toBe(1);
+      expect((await runReset()).outcome).toBe('completed'); // the next night
       expect(await fingerprint()).toBe(baselineFingerprint);
     }, 240_000);
 
-    it('seeding returns but leaves an incomplete practice: the final check fails the reset; it is not called complete', async () => {
+    it('the process dies between the commit and the seeding: a new process resumes from the ledger without removing again', async () => {
+      await addVisitorData();
+      const night = nextNight();
+      // The seeding step kills the reset's own database connection, as a dying task would.
       const result = await runReset({
+        now: night,
+        reseed: async () => {
+          await pool.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%demo_reset_runs SET removed_rows%'");
+          throw new Error('task stopped');
+        },
+      });
+      expect(result.outcome).toBe('failed_after_removal');
+      expect(await one('SELECT status FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual({ status: 'removed' });
+      expect((await one('SELECT count(*)::int AS n FROM practices')).n).toBe(0);
+
+      const resumed = await runReset({ now: new Date(night.getTime() + 60_000) });
+      expect(resumed).toMatchObject({ outcome: 'recovered', removedByThisCall: false, removedTotal: 0 });
+      expect(norm(await counts())).toEqual(norm(baseline));
+      expect(await fingerprint()).toBe(baselineFingerprint);
+    }, 240_000);
+
+    it('seeding returns but leaves an incomplete practice: the check fails the reset; the next call finishes it', async () => {
+      const night = nextNight();
+      const result = await runReset({
+        now: night,
         reseed: async () => {
           const row = await one("INSERT INTO practices (name, is_demo) VALUES ('Half Seeded', true) RETURNING id");
           return { id: row.id };
         },
       });
       expect(result.outcome).toBe('failed_after_removal');
-      expect(result.reason).toMatch(/did not pass its check \(practices=1, seeded=1, patients=0, claims=0\)/);
+      expect(result.reason).toBe('data was removed but the seeded practice did not pass its check (practices=1, seeded=1, patients=0, claims=0)');
       expect(result.practiceId).toBeNull();
+      expect(await one('SELECT status, last_failure FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual({ status: 'removed', last_failure: 'check_failed' });
 
-      // The real seeding routine sees an empty demo practice and fills it; the next reset is clean.
-      const recovered = await runReset();
-      expect(recovered.outcome, recovered.reason ?? '').toBe('completed');
+      const recovered = await runReset({ now: night });
+      expect(recovered.outcome, recovered.reason ?? '').toBe('recovered');
+      // The real seeding routine filled the practice the fake one left; it now passes the check.
+      expect(await one('SELECT status FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual({ status: 'completed' });
+      expect((await one('SELECT count(*)::int AS n FROM patients')).n).toBe(baseline.patients);
+      // The next night returns the seeded practice itself.
+      expect((await runReset()).outcome).toBe('completed');
       expect(await fingerprint()).toBe(baselineFingerprint);
     }, 240_000);
 
+    it('an unfinished reset from an earlier date is finished first; then today, inside the window, is reset as usual', async () => {
+      const first = nextNight();
+      expect((await runReset({ now: first, reseed: async () => { throw new Error('synthetic'); } })).outcome).toBe('failed_after_removal');
+      const second = nextNight();
+      const result = await runReset({ now: second });
+      expect(result.outcome, result.reason ?? '').toBe('completed');
+      expect((await q("SELECT status FROM demo_reset_runs WHERE reset_date IN ($1::date, $2::date) ORDER BY reset_date", [first.toISOString().slice(0, 10), second.toISOString().slice(0, 10)])).map((r) => r.status))
+        .toEqual(['completed', 'completed']);
+      expect(await fingerprint()).toBe(baselineFingerprint);
+    }, 240_000);
+
+    describe('a commit whose outcome is not known', () => {
+      it('the commit took effect but reported an error: the ledger says removed, so nothing is removed again and seeding is resumed', async () => {
+        await addVisitorData();
+        const night = nextNight();
+        const result = await runReset({
+          now: night,
+          commit: async (client) => {
+            await client.query('COMMIT');
+            throw new Error('connection lost after commit');
+          },
+        });
+        expect(result.outcome).toBe('failed_after_removal');
+        expect(result.reason).toMatch(/the ledger shows the removal committed/);
+        expect(await one('SELECT status FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual({ status: 'removed' });
+        expect((await one('SELECT count(*)::int AS n FROM practices')).n).toBe(0);
+
+        const next = await runReset({ now: new Date(night.getTime() + 5 * 60_000) });
+        expect(next).toMatchObject({ outcome: 'recovered', removedByThisCall: false, removedTotal: 0 });
+        expect(await fingerprint()).toBe(baselineFingerprint);
+      }, 240_000);
+
+      it('the commit never took effect (the connection died first): the ledger has no record, nothing was removed, and the retry does the reset once', async () => {
+        await addVisitorData();
+        const before = await counts();
+        const night = nextNight();
+        const result = await runReset({
+          now: night,
+          commit: async (client) => {
+            await pool.query('SELECT pg_terminate_backend($1)', [(client as any).processID]);
+            await client.query('COMMIT');
+          },
+        });
+        expect(result.outcome).toBe('failed_nothing_removed');
+        expect(result.reason).toMatch(/the removal did not commit .*nothing was removed/);
+        expect(await counts()).toEqual(before);
+        expect(await q('SELECT 1 FROM demo_reset_runs WHERE reset_date = $1::date', [result.resetDate])).toEqual([]);
+
+        expect((await runReset({ now: night })).outcome).toBe('completed');
+        expect((await runReset({ now: night })).outcome).toBe('already_completed');
+      }, 240_000);
+
+      it('the ledger cannot be read either: reported as unknown, nothing more is attempted, and the next call settles it from the ledger', async () => {
+        await addVisitorData();
+        const night = nextNight();
+        const result = await runReset({
+          now: night,
+          commit: async (client) => {
+            await client.query('COMMIT');
+            await pool.query('ALTER TABLE demo_reset_runs RENAME TO demo_reset_runs_hidden');
+            throw new Error('connection lost after commit');
+          },
+        });
+        expect(result.outcome).toBe('failed_unknown');
+        expect(result.reason).toMatch(/outcome is unknown .*code 42P01/);
+        await pool.query('ALTER TABLE demo_reset_runs_hidden RENAME TO demo_reset_runs');
+
+        const next = await runReset({ now: night });
+        expect(next).toMatchObject({ outcome: 'recovered', removedByThisCall: false });
+        expect(await fingerprint()).toBe(baselineFingerprint);
+      }, 240_000);
+    });
+
     it('a demo sign-in arriving after a failed seed repairs the database on its own', async () => {
-      await runReset({ reseed: async () => { throw new Error('synthetic seed failure'); } });
+      const night = nextNight();
+      await runReset({ now: night, reseed: async () => { throw new Error('synthetic seed failure'); } });
       expect((await one('SELECT count(*)::int AS n FROM practices')).n).toBe(0);
 
       const practice = await ensureDemoPractice(); // what POST /api/demo-login calls first
       await pool.query('UPDATE users SET practice_id = $1 WHERE practice_id IS NULL', [practice.id]); // and then re-binds its account
-      expect({ ...(await counts()), audit_log: 0 }).toEqual({ ...baseline, audit_log: 0 });
+      expect(norm(await counts())).toEqual(norm(baseline));
       expect(await fingerprint()).toBe(baselineFingerprint);
+      expect((await runReset({ now: night })).outcome).toBe('recovered'); // the ledger is brought up to date
     }, 240_000);
   });
 });
