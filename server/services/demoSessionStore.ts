@@ -125,23 +125,21 @@ export class DemoSignInFence {
 }
 
 /**
- * Wrap the session middleware so that every request carries the reset epoch
- * of the moment it arrived. Sessions it stores are stamped with that, not
- * with whatever the epoch is by the time they are written.
+ * Middleware placed ahead of the session middleware: notes on each request
+ * the reset epoch of the moment it arrived. Sessions the request stores are
+ * stamped with that, not with whatever the epoch is by the time they are
+ * written.
  */
-export function withDemoRequestEpoch(
-  sessionMiddleware: RequestHandler,
-  readEpoch: () => Promise<number> = readDemoResetEpoch,
-): RequestHandler {
-  return (req, res, next) => {
+export function noteDemoRequestEpoch(readEpoch: () => Promise<number> = readDemoResetEpoch): RequestHandler {
+  return (req, _res, next) => {
     readEpoch().then(
       (epoch) => {
         (req as unknown as Carrier)[REQUEST_EPOCH] = epoch;
-        sessionMiddleware(req, res, next);
+        next();
       },
-      // Unreadable: carry nothing. The store guard reads it for itself and
+      // Unreadable: note nothing. The store guard reads it for itself and
       // fails the request if a session is involved, as it always has.
-      () => sessionMiddleware(req, res, next),
+      () => next(),
     );
   };
 }
