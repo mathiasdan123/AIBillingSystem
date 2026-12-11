@@ -1049,6 +1049,18 @@ async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; ep
       });
       logger.info('Demo user created', { email: requestedEmail, practiceId: demoPractice.id });
     }
+    // Demo environment: the session mark names the account as it is stored
+    // now, read back by its address, and only if that is the account being
+    // signed in, on the sample practice. Otherwise there is no sign-in.
+    let markedAccountId: string | null = null;
+    if (fence) {
+      const stored = await storage.getUserByEmail(requestedEmail);
+      if (!stored || stored.id !== user.id || stored.practiceId !== demoPractice.id) {
+        logger.error('Demo login: stored account does not match the sign-in');
+        return res.status(500).json({ message: 'Demo login failed', detail: 'account' });
+      }
+      markedAccountId = stored.id;
+    }
     // Log in the demo user directly via session
     const userObj = { claims: { sub: user.id } };
     // Demo environment: this sign-in lost the reset gate while it was
@@ -1072,7 +1084,7 @@ async function demoLogin(req: any, res: Response, fence?: { revoked: boolean; ep
       // cannot be written there is no sign-in.
       if (fence) {
         try {
-          mintDemoSessionMark(req, { userId: user!.id, practiceId: demoPractice.id, epoch: fence.epoch });
+          mintDemoSessionMark(req, { userId: markedAccountId!, practiceId: demoPractice.id, epoch: fence.epoch });
         } catch (error) {
           logger.error('Demo login: session could not be marked', { error: error instanceof Error ? error.message : String(error) });
           req.session = null;

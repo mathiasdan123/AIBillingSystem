@@ -600,6 +600,24 @@ run('demo sign-in accounts in the demo environment (real Postgres, real session 
       expect((await get('/api/patients', cookie)).status).toBe(200);
     }, 120_000);
 
+    it('the sign-in itself refuses when the stored account read back is not the one being signed in', async () => {
+      const real = storageModule.storage.getUserByEmail.bind(storageModule.storage);
+      const sessions = await sessionCount();
+      for (const change of [(u: any) => ({ ...u, practiceId: u.practiceId + 1 }), (u: any) => ({ ...u, id: `${u.id}x` }), () => undefined]) {
+        let calls = 0;
+        const spy = vi.spyOn(storageModule.storage, 'getUserByEmail').mockImplementation(async (email: string) => {
+          const found = await real(email);
+          return ++calls >= 2 ? (change(found) as any) : found;
+        });
+        const res = await post('/api/demo-login');
+        spy.mockRestore();
+        expect(res.status).toBe(500);
+        expect(res.headers['set-cookie']).toBeUndefined();
+      }
+      expect(await sessionCount()).toBe(sessions);
+      expect((await signIn()).res.status).toBe(200);
+    }, 120_000);
+
     it('with the demo sign-in switched off, an existing session is refused and the sign-in answers 404', async () => {
       const { cookie } = await signIn();
       process.env.DEMO_LOGIN_ENABLED = 'false';
