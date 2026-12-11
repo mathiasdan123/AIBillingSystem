@@ -6,6 +6,18 @@ name: Deploy to Production
 # Auth: GitHub OIDC → IAM role `therapybill-github-deploy` (trust scoped to refs/heads/main).
 # Production gate: `environment: production` — configure required reviewers in repo settings
 # if you want a human in the loop before the ECS step.
+#
+# Demo stage (off unless the repository variable DEMO_DEPLOY_ENABLED is exactly "true"):
+#   off / unset -> verify, then the production job below, which builds and deploys
+#                  exactly as it did before the demo stage existed. `build` and
+#                  `deploy-demo` are skipped.
+#   on          -> verify, build ONCE, then on the demo environment: guarded schema
+#                  push, rollout, smoke test. Only if all of that passes does the
+#                  production job start, and it deploys the image that was just
+#                  exercised (checked by digest) instead of building again.
+#   skip_demo   -> manual runs only. Production deploys without the demo stage and
+#                  the run records that the bypass was used.
+# See docs/demo-deploy-stage.md.
 
 on:
   push:
@@ -16,6 +28,11 @@ on:
         description: "Commit SHA to deploy (defaults to current main HEAD)"
         required: false
         default: ""
+      skip_demo:
+        description: "Break-glass: deploy production WITHOUT the demo stage (recorded in the run)"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: deploy-production
@@ -34,6 +51,17 @@ env:
   ECS_CLUSTER: therapybill-cluster
   ECS_SERVICE: therapybill-service
   ROLE_ARN: arn:aws:iam::773320320189:role/therapybill-github-deploy
+  # Demo stage only. Nothing below is read while the stage is off.
+  ECR_REPOSITORY: therapybill-app
+  IMAGE_TAG: latest
+  IMAGE_URI: 773320320189.dkr.ecr.us-east-1.amazonaws.com/therapybill-app:latest
+  DEMO_ECS_SERVICE: therapybill-demo-service
+  DEMO_TASK_FAMILY: therapybill-demo-app
+  DEMO_EXECUTION_ROLE: therapybill-demo-ecs-execution-role
+  DEMO_TASK_ROLE: therapybill-demo-ecs-task-role
+  DEMO_SECRET_PREFIX: therapybill-demo/
+  DEMO_URL: https://demo.therapybillai.com
+  PROD_URL: https://app.therapybillai.com
 
 jobs:
   # CI must pass before we deploy. We re-run the same checks the ci.yml workflow runs
@@ -52,8 +80,119 @@ jobs:
       - run: npm run check
       - run: npm test
 
+  # Decides whether the demo stage runs. No AWS access, no network.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      demo: ${{ steps.plan.outputs.demo }}
+      demo_enabled: ${{ steps.plan.outputs.demo_enabled }}
+      skip_demo_used: ${{ steps.plan.outputs.skip_demo_used }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.sha || github.sha }}
+          fetch-depth: 1
+      - name: Decide whether the demo stage runs
+        id: plan
+        env:
+          DEMO_DEPLOY_ENABLED: ${{ vars.DEMO_DEPLOY_ENABLED }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_DEMO: ${{ github.event.inputs.skip_demo }}
+          ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash scripts/deploy/plan.sh
+
+  # Demo stage only: build the image once for the whole run.
+  build:
+    needs: [verify, plan]
+    if: needs.plan.outputs.demo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Resolve target SHA
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-deploy-build-${{ github.run_id }}
+
+      - name: Build the image once and record its digest
+        id: build
+        env:
+          TARGET_SHA: ${{ steps.sha.outputs.sha }}
+        run: bash scripts/deploy/build-image.sh
+
+  # Demo stage only: the image just built goes to the demo environment first.
+  # Any failure here leaves production untouched.
+  deploy-demo:
+    needs: [plan, build]
+    if: needs.plan.outputs.demo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Confirm the checkout is the commit that was built
+        run: |
+          if [ "$(git rev-parse HEAD)" != "${{ needs.build.outputs.sha }}" ]; then
+            echo "::error::This job checked out a different commit from the one that was built."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-deploy-demo-${{ github.run_id }}
+
+      - name: Guarded schema push on the demo database
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          PROD_ECS_SERVICE: ${{ env.ECS_SERVICE }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash scripts/deploy/demo-migrate.sh
+
+      - name: Roll the demo service and confirm its image
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          PROD_ECS_SERVICE: ${{ env.ECS_SERVICE }}
+        run: bash scripts/deploy/demo-rollout.sh
+
+      - name: Demo smoke test
+        env:
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+        run: bash scripts/deploy/demo-smoke.sh
+
+  # Production. With the demo stage off this is the whole deploy, as before.
+  # With it on, this starts only after `build` and `deploy-demo` both
+  # succeeded, skips its own build, and deploys the image they verified.
+  # A failed, cancelled or missing demo stage never satisfies this condition.
   deploy:
-    needs: verify
+    needs: [verify, plan, build, deploy-demo]
+    if: >-
+      ${{ !cancelled() && needs.verify.result == 'success' && needs.plan.result == 'success' && (
+        (needs.plan.outputs.demo == 'false' && needs.build.result == 'skipped' && needs.deploy-demo.result == 'skipped') ||
+        (needs.plan.outputs.demo == 'true' && needs.build.result == 'success' && needs.deploy-demo.result == 'success')
+      ) }}
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
@@ -75,7 +214,21 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: github-deploy-${{ github.run_id }}
 
+      - name: Record manual bypass of the demo stage
+        if: needs.plan.outputs.skip_demo_used == 'true'
+        run: |
+          echo "::warning title=Demo stage bypassed::MANUAL BYPASS: skip_demo was used by ${{ github.actor }} in run ${{ github.run_id }}. Production is deploying without the demo stage."
+
+      - name: Confirm this is the commit the demo stage verified
+        if: needs.plan.outputs.demo == 'true'
+        run: |
+          if [ "${{ steps.sha.outputs.sha }}" != "${{ needs.build.outputs.sha }}" ]; then
+            echo "::error::Production resolved a different commit from the one the demo stage verified."
+            exit 1
+          fi
+
       - name: Build source.zip with embedded SHA
+        if: needs.plan.outputs.demo != 'true'
         run: |
           # Embed the deployed commit SHA so /api/health can report it.
           echo "${{ steps.sha.outputs.sha }}" > .release-sha
@@ -85,9 +238,11 @@ jobs:
           ls -lh /tmp/source.zip
 
       - name: Upload to S3
+        if: needs.plan.outputs.demo != 'true'
         run: aws s3 cp /tmp/source.zip "s3://${{ env.S3_BUCKET }}/${{ env.S3_KEY }}"
 
       - name: Trigger CodeBuild and wait
+        if: needs.plan.outputs.demo != 'true'
         id: build
         run: |
           BUILD_ID=$(aws codebuild start-build \
@@ -107,6 +262,15 @@ jobs:
               *) echo "Unexpected status: $STATUS"; exit 1 ;;
             esac
           done
+
+      # Demo stage on: nothing was built in this job. Before anything touches
+      # production, confirm the tag production pulls still points at the image
+      # the demo stage built and exercised.
+      - name: Confirm the verified image is still the one production will pull
+        if: needs.plan.outputs.demo == 'true'
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: bash scripts/deploy/verify-image.sh registry
 
       # Run pending schema migrations BEFORE rolling the app forward.
       #
@@ -246,6 +410,12 @@ jobs:
           aws ecs wait services-stable \
             --cluster "${{ env.ECS_CLUSTER }}" \
             --services "${{ env.ECS_SERVICE }}"
+
+      - name: Confirm production runs the image the demo stage verified
+        if: needs.plan.outputs.demo == 'true'
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: bash scripts/deploy/verify-image.sh service "${{ env.ECS_CLUSTER }}" "${{ env.ECS_SERVICE }}"
 
       - name: Smoke test + verify deployed SHA
         run: |

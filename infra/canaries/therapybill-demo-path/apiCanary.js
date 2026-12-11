@@ -19,7 +19,16 @@ const https = require('https');
 const synthetics = require('Synthetics');
 const log = require('SyntheticsLogger');
 
-const HOST = 'app.therapybillai.com';
+// Target host. Unset, the canary checks the same host it always has. The
+// move to the demo environment's own host is made by setting the canary's
+// CANARY_TARGET_HOST environment variable, not by editing this file. Only
+// these two hosts are accepted.
+const DEFAULT_HOST = 'app.therapybillai.com';
+const ALLOWED_HOSTS = [DEFAULT_HOST, 'demo.therapybillai.com'];
+const HOST = (process.env.CANARY_TARGET_HOST || '').trim() || DEFAULT_HOST;
+if (!ALLOWED_HOSTS.includes(HOST)) {
+  throw new Error('CANARY_TARGET_HOST is not one of the hosts this canary may check');
+}
 
 // The demo practice seeds 6 canonical patients and may carry QA fixture
 // patients on top (see DEMO_FIXTURE_PATIENTS in server/services/demoPractice.ts

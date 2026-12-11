@@ -15,6 +15,9 @@ on:
 
 env:
   PROD_URL: https://app.therapybillai.com
+  # Used only by the demo job below, which is off until the repository
+  # variable DEMO_HEALTH_CHECK_ENABLED is "true".
+  DEMO_URL: https://demo.therapybillai.com
 
 permissions:
   issues: write
@@ -177,5 +180,59 @@ jobs:
                 title: title,
                 body: body,
                 labels: ['production-alert', 'bug']
+              });
+            }
+
+  # Staged for the demo environment. Does not run until the repository
+  # variable DEMO_HEALTH_CHECK_ENABLED is "true"; until then the job above is
+  # the only check and is unchanged. Signs in with the demo's sample account
+  # and reads the patient list. Makes no AI request.
+  demo-health-check:
+    if: vars.DEMO_HEALTH_CHECK_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Demo environment health
+        env:
+          SMOKE_MODE: monitor
+        run: bash scripts/deploy/demo-smoke.sh
+
+      - name: Create Issue on Failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const stamp = new Date().toISOString();
+            const body = `## Demo environment health check failed
+
+            **Time:** ${stamp}
+            **URL:** ${process.env.DEMO_URL}
+
+            See the [workflow run](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}).
+            `;
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'demo-alert'
+            });
+            if (issues.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issues.data[0].number,
+                body: `### Demo health check failed again — ${stamp}\n\n${body}`
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `Demo environment health check failed - ${stamp.split('T')[0]}`,
+                body: body,
+                labels: ['demo-alert']
               });
             }
