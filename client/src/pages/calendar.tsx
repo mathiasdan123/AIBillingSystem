@@ -15,7 +15,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { apiRequest } from "@/lib/queryClient";
 import { useLocation } from "wouter";
-import { ChevronLeft, ChevronRight, Plus, Clock, User, Mail, XCircle, CalendarX, ClipboardList, Repeat, Building2, Check, ChevronsUpDown, ShieldCheck, Loader2, LogIn, LogOut, CalendarCheck, DollarSign, FileText } from "lucide-react";
+import { ChevronLeft, CalendarClock, ChevronRight, Plus, Clock, User, Mail, XCircle, CalendarX, ClipboardList, Repeat, Building2, Check, ChevronsUpDown, ShieldCheck, Loader2, LogIn, LogOut, CalendarCheck, DollarSign, FileText } from "lucide-react";
 import type { Appointment } from "@shared/schema";
 import AppointmentRequestQueue from "@/components/AppointmentRequestQueue";
 import { blockHeightPx, weekNameLines } from "@/lib/calendarBlock";
@@ -100,6 +100,11 @@ export default function CalendarPage() {
   const [patientSearchOpen, setPatientSearchOpen] = useState(false);
   const [patientSearch, setPatientSearch] = useState("");
   const [showSeriesActionDialog, setShowSeriesActionDialog] = useState(false);
+  // Reschedule: move one appointment to a new date/time, keeping its length.
+  const [showRescheduleDialog, setShowRescheduleDialog] = useState(false);
+  const [rescheduleDate, setRescheduleDate] = useState("");
+  const [rescheduleTime, setRescheduleTime] = useState("");
+  const [rescheduleOverlap, setRescheduleOverlap] = useState(false);
   // Appointment-actions dialog opened when the user clicks an appointment cell.
   // Wraps the existing per-cell buttons (Check In, Check Out, Cancel) in one
   // discoverable place — solves the original reviewer complaint that the small
@@ -332,6 +337,51 @@ export default function CalendarPage() {
       toast({ title: "Error", description: err.message, variant: "destructive" });
     },
   });
+
+  const openRescheduleDialog = (apt: Appointment) => {
+    const start = new Date(apt.startTime);
+    setSelectedAppointment(apt);
+    setRescheduleDate(toLocalDateInput(start));
+    setRescheduleTime(`${String(start.getHours()).padStart(2, "0")}:${String(start.getMinutes()).padStart(2, "0")}`);
+    setRescheduleOverlap(false);
+    setShowRescheduleDialog(true);
+  };
+
+  const rescheduleMutation = useMutation({
+    mutationFn: async ({ id, startTime, confirmOverlap }: { id: number; startTime: string; confirmOverlap: boolean }) => {
+      const res = await apiRequest("POST", `/api/appointments/${id}/reschedule`, { startTime, confirmOverlap });
+      return res.json();
+    },
+    onSuccess: (data: any) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/appointments"] });
+      setShowRescheduleDialog(false);
+      setSelectedAppointment(null);
+      setRescheduleOverlap(false);
+      const when = data?.startTime ? new Date(data.startTime) : null;
+      toast({
+        title: "Appointment Rescheduled",
+        description: when ? `Moved to ${when.toLocaleDateString()} at ${formatTime(when)}.` : "The appointment has been moved.",
+      });
+    },
+    onError: (err: Error) => {
+      // The therapist is already booked then: ask instead of failing.
+      if (/appointment_overlap/.test(err.message)) {
+        setRescheduleOverlap(true);
+        return;
+      }
+      // apiRequest errors read "400: {json}"; show the server's own sentence.
+      let description = err.message;
+      try { description = JSON.parse(err.message.replace(/^\d+:\s*/, "")).message || description; } catch { /* keep as is */ }
+      toast({ title: "Could not reschedule", description, variant: "destructive" });
+    },
+  });
+
+  const submitReschedule = () => {
+    if (!selectedAppointment || !rescheduleDate || !rescheduleTime) return;
+    const start = new Date(`${rescheduleDate}T${rescheduleTime}:00`);
+    if (Number.isNaN(start.getTime())) return;
+    rescheduleMutation.mutate({ id: selectedAppointment.id, startTime: start.toISOString(), confirmOverlap: rescheduleOverlap });
+  };
 
   // Batch eligibility check mutation
   const batchEligibilityMutation = useMutation({
@@ -1834,6 +1884,16 @@ export default function CalendarPage() {
                         <FileText className="w-4 h-4 mr-2" />Write Session Note
                       </Button>
                     )}
+                    {canCheckIn && !a.sessionStartedAt && selectedAppointment.status !== 'completed' && (
+                      <Button
+                        variant="outline"
+                        className="w-full"
+                        onClick={() => { setShowApptActionsDialog(false); openRescheduleDialog(selectedAppointment); }}
+                        data-testid="button-actions-reschedule"
+                      >
+                        <CalendarClock className="w-4 h-4 mr-2" />Reschedule
+                      </Button>
+                    )}
                     {!isCancelled && !a.checkedOutAt && (
                       <Button
                         variant="outline"
@@ -1850,6 +1910,54 @@ export default function CalendarPage() {
             </div>
             <DialogFooter>
               <Button variant="ghost" onClick={() => setShowApptActionsDialog(false)}>Close</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Reschedule Appointment Dialog */}
+        <Dialog open={showRescheduleDialog} onOpenChange={(open) => { setShowRescheduleDialog(open); if (!open) setRescheduleOverlap(false); }}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Reschedule Appointment</DialogTitle>
+              <DialogDescription>
+                {selectedAppointment && (() => {
+                  const patient = patients.find((p: any) => p.id === selectedAppointment.patientId);
+                  const who = patient ? `${(patient as any).firstName} ${(patient as any).lastName}` : (selectedAppointment.title || "Appointment");
+                  return <>{who} · currently {new Date(selectedAppointment.startTime).toLocaleDateString()} at {formatTime(selectedAppointment.startTime)}. The length stays the same.</>;
+                })()}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid grid-cols-2 gap-3 py-2">
+              <div className="space-y-1">
+                <Label htmlFor="reschedule-date">New date</Label>
+                <Input id="reschedule-date" type="date" value={rescheduleDate}
+                  onChange={(e) => { setRescheduleDate(e.target.value); setRescheduleOverlap(false); }}
+                  data-testid="input-reschedule-date" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="reschedule-time">New time</Label>
+                <Input id="reschedule-time" type="time" value={rescheduleTime}
+                  onChange={(e) => { setRescheduleTime(e.target.value); setRescheduleOverlap(false); }}
+                  data-testid="input-reschedule-time" />
+              </div>
+            </div>
+            {selectedAppointment && (selectedAppointment as any).seriesId && (
+              <p className="text-sm text-muted-foreground">Only this visit moves. The rest of the recurring series keeps its times.</p>
+            )}
+            {rescheduleOverlap && (
+              <p className="text-sm text-amber-700" role="alert" data-testid="text-reschedule-overlap">
+                This therapist already has an appointment at that time. Pick another time, or book it anyway.
+              </p>
+            )}
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => setShowRescheduleDialog(false)}>Keep current time</Button>
+              <Button
+                onClick={submitReschedule}
+                disabled={!rescheduleDate || !rescheduleTime || rescheduleMutation.isPending}
+                data-testid="button-confirm-reschedule"
+              >
+                {rescheduleMutation.isPending ? 'Saving…' : rescheduleOverlap ? 'Book anyway' : 'Reschedule'}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
