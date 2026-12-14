@@ -22,6 +22,8 @@ import { z } from 'zod';
 // pdf-parse imported dynamically to avoid pdfjs-dist DOMMatrix crash at startup in Node.js
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { refuseDemoCatalogEdit } from '../services/demoCatalog';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import { callerUserId } from '../utils/callerUser';
 import logger from '../services/logger';
 import { StediAdapter } from '../payer-integrations/adapters/payers/StediAdapter';
@@ -194,6 +196,15 @@ router.post('/insurances', isAuthenticated, requireFinancialRole, async (req: an
     }
     if (!/^[A-Za-z0-9._-]{2,40}$/.test(payerCode)) {
       return res.status(400).json({ message: 'That payer ID does not look valid' });
+    }
+
+    // Demo environment: the shared payer list is read-only. A payer already
+    // on the list is returned as it is; anything else is explained, and no
+    // write is attempted.
+    if (isDemoEnvironment()) {
+      const listed = (await storage.getInsurances()).find((entry: any) => entry.payerCode === payerCode);
+      if (listed) return res.status(200).json({ ...listed, created: false });
+      if (refuseDemoCatalogEdit(res, 'payer')) return;
     }
 
     const { insurance, created } = await storage.findOrCreateInsurance({ name, payerCode });

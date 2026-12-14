@@ -27,11 +27,19 @@ With the stage on:
    - checks that the demo service runs the demo task definition, with the
      demo roles, demo-only secrets, its own security group, and an image
      from the candidate repository; if any check fails nothing is started;
-   - registers a new revision of the **demo** task definition that names the
-     image by digest, so the tasks that follow cannot pull anything else;
-   - runs the guarded schema push (`npm run db:push:demo`) on that revision;
-     its first command is the application's own check that the database is
-     the demo's;
+   - checks the separate **demo migration** task definition: its own
+     execution role, no task role, the same database host, and exactly one
+     secret, the migration login's connection string
+     (`therapybill-demo/migration-database-url`). It refuses if the
+     application task definition names that secret;
+   - registers a new revision of the **demo** task definition and of the
+     **demo migration** task definition, each naming the image by digest, so
+     the tasks that follow cannot pull anything else;
+   - runs the guarded migration (`npm run db:migrate:demo`) on the pinned
+     migration revision. Its first command is the application's own check
+     that the database is the demo's; then the schema push; then reference
+     data and the application login's privileges. Each part runs only if the
+     one before it succeeded;
    - points the demo service at that revision and confirms what it runs;
    - smoke-tests the demo address with read-only requests: healthy, reports
      the commit being deployed, reports itself as the demo environment, no
@@ -54,6 +62,78 @@ already had. A failed, cancelled or stale demo stage promotes nothing.
 
 The production task definition is not registered, replaced or selected by
 revision at any point.
+
+## Two database logins
+
+The demo database is reached with two logins.
+
+| | Migration login | Application login |
+|---|---|---|
+| Used by | the one-off migration task only | the demo service |
+| Task definition | `therapybill-demo-migrate` | `therapybill-demo-app` |
+| Connection string | secret `therapybill-demo/migration-database-url` | the application's existing `DATABASE_URL` secret |
+| Can | own and change the schema, load reference data, grant | only what `server/services/demoRuntimeGrants.ts` lists for each table |
+| Cannot | | write reference data (CPT, ICD-10, insurers, payer crosswalk); create, alter, drop or truncate anything; create temporary tables; own anything |
+
+The application creates no schema and no reference data in the demo
+environment. At startup it checks that the required tables and reference
+data exist and that its own login cannot change the schema, and stops if
+either is not so. A migration that fails exits non-zero, which stops the
+demo rollout and everything after it.
+
+The application's access is an explicit list, one line per table, of what
+the code does to that table; a test fails when the code and the list
+disagree. Reference data (procedure codes, diagnosis codes, the payer list,
+the payer crosswalk) is read-only. A demo visitor can reach two actions that
+would add to it, a new diagnosis code and a new payer; both, and the payer
+directory search, answer with a plain "this is a demo" explanation and
+attempt no write and no outside request. The payer crosswalk screens are for
+administrators, which the demo's accounts are not.
+
+The migration keeps a one-row record in `demo_ops.migration_state`. Its
+first step marks it "in progress", withdrawing any earlier success; its
+last step marks it "complete", only after reading back the schema, the
+reference data and the grants. The application refuses to start unless the
+record says complete, was written for the schema and access list this build
+expects, and the tables and columns have not changed since. An interrupted
+migration therefore leaves the demo unable to start new tasks until a
+migration finishes.
+
+The two logins themselves are created once, by hand, when the database is
+set up; no password passes through the migration or the pipeline. The
+migration task is told the application login's **name** in
+`DEMO_RUNTIME_DATABASE_ROLE` so it can grant to it.
+
+Production is unchanged: one login, and the application seeds at startup as
+before.
+
+## Rollout rule: no demo traffic during a migration
+
+The migration changes the database that running demo tasks are using, and
+its first step withdraws the record that the database is ready. So:
+
+1. **Before the migration starts, take demo traffic off** (no task serving
+   visitors). Do not assume a task from the previous build is safe to keep
+   serving while the migration runs: the schema and the application login's
+   privileges are being changed underneath it, and it was checked against
+   the old ones, once, when it started.
+2. **If the migration fails or is interrupted, traffic stays off.** The
+   record says "in progress", new tasks refuse to start, and an older task
+   that happens to still be running has not been re-checked. Do not route
+   visitors to it.
+3. **Traffic comes back only after all three:** a clean retry of the
+   migration has finished (exit 0), the intended build has started and
+   passed its own startup checks, and it reports healthy on the commit
+   being deployed.
+
+This is a rule for whoever operates the rollout. The pipeline in this
+repository does not yet hold or restore demo traffic by itself: today it
+runs the migration while the demo service's existing tasks keep running,
+then rolls the service. Until that is automated, holding traffic is a
+manual step, and the demo stage should stay off (`DEMO_DEPLOY_ENABLED`
+unset) unless someone is doing it.
+
+Production is not affected by any of this.
 
 ## Roles
 

@@ -7,6 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Loader2, Plus, Search } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
 import { useToast } from '@/hooks/use-toast';
+import { demoReadOnlyMessage } from '@/lib/apiError';
 
 interface PayerSearchResult {
   payerId: string;
@@ -64,6 +65,11 @@ export default function AddPayerDialog({ open, onOpenChange, initialQuery = '', 
       onOpenChange(false);
     },
     onError: (err: any) => {
+      const demo = demoReadOnlyMessage(err);
+      if (demo) {
+        toast({ title: 'Not available in the demo', description: demo });
+        return;
+      }
       toast({
         title: 'Could not add payer',
         description: err?.message ?? 'Please try again.',
@@ -115,7 +121,13 @@ export default function AddPayerDialog({ open, onOpenChange, initialQuery = '', 
             </div>
           )}
 
-          {error && !isFetching && (
+          {error && !isFetching && demoReadOnlyMessage(error) && (
+            <p className="text-sm text-muted-foreground" data-testid="text-demo-payer-search">
+              {demoReadOnlyMessage(error)}
+            </p>
+          )}
+
+          {error && !isFetching && !demoReadOnlyMessage(error) && (
             <p className="text-sm text-amber-700">
               Payer search is unavailable right now. This needs the clearinghouse connection — try
               again shortly.

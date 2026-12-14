@@ -21,6 +21,8 @@ on:
       - package-lock.json
       - scripts/build-server.mjs
       - server/demoMigrationGuard.ts
+      - server/demoMigrate.ts
+      - server/seeds.ts
       - server/services/demoEnvironment.ts
       - .github/workflows/demo-migration-image.yml
   workflow_dispatch:
@@ -138,3 +140,88 @@ jobs:
             echo "::endgroup::"
           done
           echo "Packaged command verified in both images."
+
+      # The whole demo migration, as the migration task runs it, in the
+      # application image: a migration login that owns the schema and a
+      # second, limited login for the application. Throwaway logins on the
+      # job's own PostgreSQL; nothing here is a real credential.
+      - name: Run the full demo migration in the application image with two logins
+        run: |
+          set -euo pipefail
+          PSQL="psql -h localhost -U postgres -v ON_ERROR_STOP=1 -At"
+          image="tb-demo-push:production"
+          $PSQL -d postgres -c "CREATE ROLE ci_demo_migrator LOGIN PASSWORD 'ci-only-migrator'" \
+                            -c "CREATE ROLE ci_demo_app LOGIN PASSWORD 'ci-only-app'" \
+                            -c "CREATE DATABASE migrate_ok OWNER ci_demo_migrator" \
+                            -c "CREATE DATABASE migrate_stop OWNER ci_demo_migrator"
+          demo_env=(
+            -e DEMO_ENVIRONMENT=true
+            -e DEMO_DATABASE_HOST=localhost
+            -e AI_PROVIDER=bedrock
+            -e APP_URL=https://demo.example.test
+            -e ALLOWED_ORIGINS=https://demo.example.test
+            -e DEMO_LOGIN_ENABLED=false
+            -e NODE_ENV=production
+            -e SESSION_SECRET=ci-only-session-secret-0123456789abcdef
+            -e PHI_ENCRYPTION_KEY=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+          )
+          as_migrator="postgresql://ci_demo_migrator:ci-only-migrator@localhost:5432"
+          as_app="postgresql://ci_demo_app:ci-only-app@localhost:5432"
+
+          docker run --rm "$image" sh -c 'ls -l dist/demoMigrate.js dist/demoMigrationGuard.js'
+
+          echo "::group::first run and repeat run"
+          for attempt in first repeat; do
+            docker run --rm --network host "${demo_env[@]}" -e DEMO_RUNTIME_DATABASE_ROLE=ci_demo_app \
+              -e DATABASE_URL="${as_migrator}/migrate_ok" "$image" npm run db:migrate:demo
+          done
+          for table in cpt_codes icd10_codes insurances payer_crosswalk; do
+            test "$($PSQL -d migrate_ok -c "SELECT count(*) > 0 FROM ${table}")" = "t"
+          done
+          test "$($PSQL -d migrate_ok -c "SELECT count(DISTINCT tableowner) FROM pg_tables WHERE schemaname IN ('public','demo_ops')")" = "1"
+          test "$($PSQL -d migrate_ok -c "SELECT string_agg(extname, ',') FROM pg_extension")" = "plpgsql"
+          echo "::endgroup::"
+
+          echo "::group::the application login cannot change the schema"
+          for statement in \
+            "CREATE TABLE public.ci_probe (id int)" \
+            "ALTER TABLE patients ADD COLUMN ci_probe text" \
+            "DROP TABLE patients CASCADE" \
+            "TRUNCATE patients CASCADE" \
+            "CREATE SCHEMA ci_probe" \
+            "CREATE TABLE demo_ops.ci_probe (id int)"; do
+            if psql "${as_app}/migrate_ok" -v ON_ERROR_STOP=1 -c "$statement"; then
+              echo "The application login ran: $statement"; exit 1
+            fi
+          done
+          psql "${as_app}/migrate_ok" -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM patients"
+          echo "::endgroup::"
+
+          echo "::group::the application starts with the limited login and refuses the migration login"
+          cid=$(docker run -d --network host "${demo_env[@]}" -e PORT=5055 -e DISABLE_SCHEDULER=1 \
+            -e DATABASE_URL="${as_app}/migrate_ok" "$image")
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -fsS http://localhost:5055/api/health >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs "$cid" 2>&1 | grep -E "Demo environment|FATAL" || true
+          docker rm -f "$cid" >/dev/null
+          test -n "$ok"
+          # Exit 1 is the application's own refusal; a timeout (124) would mean it started.
+          code=0
+          docker run --rm --network host "${demo_env[@]}" -e PORT=5056 -e DISABLE_SCHEDULER=1 \
+            -e DATABASE_URL="${as_migrator}/migrate_ok" "$image" timeout 60 node dist/index.js || code=$?
+          if [ "$code" != "1" ]; then
+            echo "The application did not refuse the migration login (exit ${code})"; exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::a failed migration exits non-zero and grants nothing"
+          if docker run --rm --network host "${demo_env[@]}" -e DEMO_RUNTIME_DATABASE_ROLE=ci_no_such_login \
+            -e DATABASE_URL="${as_migrator}/migrate_stop" "$image" npm run db:migrate:demo; then
+            echo "The migration succeeded without an application login"; exit 1
+          fi
+          test "$($PSQL -d migrate_stop -c "SELECT has_table_privilege('ci_demo_app', 'patients', 'SELECT')")" = "f"
+          echo "::endgroup::"
+          echo "Full demo migration verified in the application image."

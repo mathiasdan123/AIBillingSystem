@@ -145,7 +145,7 @@
           "ecs:RunTask"
         ],
         "Resource": [
-          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"
+          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-migrate:*"
         ],
         "Condition": {
           "ArnEquals": {
@@ -171,7 +171,8 @@
         ],
         "Resource": [
           "arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role",
-          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role",
+          "arn:aws:iam::773320320189:role/therapybill-demo-migrate-execution-role"
         ],
         "Condition": {
           "StringEquals": {
@@ -187,7 +188,8 @@
         ],
         "NotResource": [
           "arn:aws:iam::773320320189:role/therapybill-demo-ecs-execution-role",
-          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role"
+          "arn:aws:iam::773320320189:role/therapybill-demo-ecs-task-role",
+          "arn:aws:iam::773320320189:role/therapybill-demo-migrate-execution-role"
         ]
       },
       {
@@ -211,7 +213,7 @@
           "ecs:StartTask"
         ],
         "NotResource": [
-          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-app:*"
+          "arn:aws:ecs:us-east-1:773320320189:task-definition/therapybill-demo-migrate:*"
         ]
       },
       {

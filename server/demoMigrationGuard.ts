@@ -40,6 +40,7 @@ import {
   databaseHostOf,
   demoEnvironmentConfigProblems,
   isDemoEnvironment,
+  markDemoMigrationStarted,
   provisionDemoAiUsage,
   provisionDemoResetLedger,
 } from './services/demoEnvironment';
@@ -74,6 +75,14 @@ export async function runDemoMigrationGuard(env: NodeJS.ProcessEnv = process.env
       await provisionDemoAiUsage((text) => client.query(text));
     } catch {
       return ['Demo environment: the AI budget table could not be created, so the schema push must not run'];
+    }
+    // From here the database is about to be changed. Any earlier record of
+    // a finished migration is withdrawn now; only the last step of this
+    // migration can put one back.
+    try {
+      await markDemoMigrationStarted((text) => client.query(text));
+    } catch {
+      return ['Demo environment: the migration could not be recorded as started, so the schema push must not run'];
     }
   } catch (error) {
     const message = error instanceof Error && error.message.startsWith('Demo environment:')

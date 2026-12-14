@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/command";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { demoReadOnlyMessage } from "@/lib/apiError";
 import { Check, ChevronsUpDown, Plus } from "lucide-react";
 
 interface Icd10Code {
@@ -66,6 +67,11 @@ export function Icd10Combobox({ codes, value, onChange, placeholder, testId, cla
       toast({ title: `${created.code} added to your diagnosis list` });
     },
     onError: (error: any) => {
+      const demo = demoReadOnlyMessage(error);
+      if (demo) {
+        toast({ title: "Not available in the demo", description: demo });
+        return;
+      }
       toast({
         title: "Couldn't add that code",
         description: String(error?.message ?? "").replace(/^\d{3}:\s*/, "") || "Check the format (e.g. F84.0).",

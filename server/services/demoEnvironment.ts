@@ -362,3 +362,122 @@ const DEMO_AI_USAGE_DDL: ReadonlyArray<string> = [
 export async function provisionDemoAiUsage(query: (text: string) => Promise<unknown>): Promise<void> {
   for (const statement of DEMO_AI_USAGE_DDL) await query(statement);
 }
+
+// ---------------------------------------------------------------------------
+// Two database logins: one for migrations, one for the running application
+// ---------------------------------------------------------------------------
+//
+// The demo database is reached with two different logins.
+//
+//   - The MIGRATION login owns the schema. Only the demo migration task has
+//     it (its DATABASE_URL comes from the secret named
+//     therapybill-demo/migration-database-url). It runs the schema push,
+//     the demo-only tables above, the reference data, and the grants below.
+//   - The RUNTIME login is what the application task connects with. It owns
+//     nothing and cannot create, alter or drop anything: it reads and
+//     writes rows, and that is all. Its name (not its password) is given to
+//     the migration task in DEMO_RUNTIME_DATABASE_ROLE so the grants can be
+//     made.
+//
+// Neither login is created here: creating a login needs a password, and no
+// password passes through this code. That is a one-time step for whoever
+// sets the database up.
+
+/** The planned secret that holds the migration login's connection string. Name only. */
+export const DEMO_MIGRATION_DATABASE_SECRET_NAME = 'therapybill-demo/migration-database-url';
+/** Names the runtime login for the migration task. A role name, never a credential. */
+export const DEMO_RUNTIME_ROLE_ENV_VAR = 'DEMO_RUNTIME_DATABASE_ROLE';
+
+/** A plain lower-case role name, safe to place in a statement. Null when it is anything else. */
+export function demoRuntimeRoleName(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = String(env[DEMO_RUNTIME_ROLE_ENV_VAR] ?? '').trim();
+  return /^[a-z_][a-z0-9_]{0,62}$/.test(raw) ? raw : null;
+}
+
+/** Reference tables the application needs rows in before it can serve. */
+export const DEMO_REQUIRED_REFERENCE_TABLES: ReadonlyArray<string> = [
+  'cpt_codes',
+  'icd10_codes',
+  'insurances',
+  'payer_crosswalk',
+];
+
+/** Relations that must exist before the application starts. */
+export const DEMO_REQUIRED_RELATIONS: ReadonlyArray<string> = [
+  'public.practices',
+  'public.users',
+  'public.sessions',
+  ...DEMO_REQUIRED_REFERENCE_TABLES.map((table) => `public.${table}`),
+  DEMO_RESET_LEDGER_TABLE,
+  DEMO_AI_USAGE_TABLE,
+  'demo_ops.migration_state',
+];
+
+type RowsQuery = (text: string) => Promise<{ rows: Array<Record<string, unknown>> }>;
+
+/**
+ * What is missing from the demo database: schema first, then reference
+ * data. Reads only. An empty list means nothing is missing. A check that
+ * cannot be made is reported as a problem, never as "fine".
+ */
+export async function demoRequiredDataProblems(query: RowsQuery): Promise<string[]> {
+  const problems: string[] = [];
+  try {
+    for (const relation of DEMO_REQUIRED_RELATIONS) {
+      const { rows } = await query(`SELECT to_regclass('${relation}') IS NOT NULL AS present`);
+      if (rows?.[0]?.present !== true) problems.push(`required table ${relation} is missing`);
+    }
+    if (problems.length > 0) return problems;
+    for (const table of DEMO_REQUIRED_REFERENCE_TABLES) {
+      const { rows } = await query(`SELECT EXISTS (SELECT 1 FROM public.${table}) AS present`);
+      if (rows?.[0]?.present !== true) problems.push(`required reference data is missing: ${table} has no rows`);
+    }
+  } catch {
+    problems.push('the required schema and reference data could not be checked');
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Migration state: the record that the migration finished
+// ---------------------------------------------------------------------------
+//
+// One row. The pre-migration check sets it to 'in_progress' before anything
+// is changed, which withdraws any earlier 'complete'. The last step of the
+// migration sets it to 'complete', and only after it has read back the
+// schema, the reference data and the application login's privileges. So a
+// migration that stops part-way leaves 'in_progress', and the application
+// refuses to start on it. The application can read this table and nothing
+// else: it cannot mark a migration complete.
+
+export const DEMO_MIGRATION_STATE_TABLE = `${DEMO_RESET_LEDGER_SCHEMA}.migration_state`;
+
+export const DEMO_MIGRATION_STATE_DDL: ReadonlyArray<string> = [
+  `CREATE SCHEMA IF NOT EXISTS ${DEMO_RESET_LEDGER_SCHEMA}`,
+  `CREATE TABLE IF NOT EXISTS ${DEMO_MIGRATION_STATE_TABLE} (
+     only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+     status text NOT NULL CHECK (status IN ('in_progress', 'complete')),
+     run_id uuid NOT NULL,
+     fingerprint text,
+     catalog_digest text,
+     started_at timestamptz NOT NULL DEFAULT now(),
+     completed_at timestamptz,
+     CHECK ((status = 'complete') = (fingerprint IS NOT NULL AND catalog_digest IS NOT NULL AND completed_at IS NOT NULL))
+   )`,
+];
+
+/**
+ * Called by the pre-migration check, before the schema push: creates the
+ * state table if needed and records that a migration is in progress, under
+ * a new run id. Whatever was recorded before is gone from this moment.
+ */
+export async function markDemoMigrationStarted(query: (text: string) => Promise<unknown>): Promise<void> {
+  for (const statement of DEMO_MIGRATION_STATE_DDL) await query(statement);
+  await query(
+    `INSERT INTO ${DEMO_MIGRATION_STATE_TABLE} (only_row, status, run_id)
+     VALUES (true, 'in_progress', gen_random_uuid())
+     ON CONFLICT (only_row) DO UPDATE
+       SET status = 'in_progress', run_id = EXCLUDED.run_id, fingerprint = NULL,
+           catalog_digest = NULL, started_at = now(), completed_at = NULL`,
+  );
+}

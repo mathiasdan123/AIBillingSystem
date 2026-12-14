@@ -62,7 +62,9 @@ export function getSession() {
   const pgStore = connectPg(session);
   const sessionStore = new pgStore({
     conString: getCleanConnectionString(),
-    createTableIfMissing: true,
+    // Demo environment: the application's login cannot create tables; the
+    // sessions table comes from the schema push and startup checks for it.
+    createTableIfMissing: !isDemoEnvironment(),
     ttl: sessionTtl / 1000, // connect-pg-simple expects seconds
     tableName: "sessions",
   });

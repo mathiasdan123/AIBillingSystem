@@ -26,6 +26,7 @@ import { db } from '../db';
 import { practicePayerMap, patients, payerEnrollments } from '@shared/schema';
 import { and, eq, ne } from 'drizzle-orm';
 import { resolveDistinctPayers, normalizePayerName } from '../services/payerMappingService';
+import { refuseDemoCatalogEdit } from '../services/demoCatalog';
 import { searchPayers } from '../services/stediService';
 import { decryptField } from '../services/phiEncryptionService';
 
@@ -184,6 +185,8 @@ router.get('/search', isAuthenticated, async (req: any, res: Response) => {
     if (practiceId === null) return;
     const q = String(req.query.q || '').trim();
     if (!q) return res.status(400).json({ message: 'q query param required' });
+    // Demo environment: no request leaves for a clearinghouse. Explained instead.
+    if (refuseDemoCatalogEdit(res, 'payerSearch')) return;
     const results = await searchPayers(q, { practiceId, pageSize: 10 });
     res.json({ results });
   } catch (error) {

@@ -73,6 +73,11 @@ env:
   DEMO_EXECUTION_ROLE: therapybill-demo-ecs-execution-role
   DEMO_TASK_ROLE: therapybill-demo-ecs-task-role
   DEMO_SECRET_PREFIX: therapybill-demo/
+  # Demo migrations run as their own task definition, under their own
+  # execution role, with their own database login. Names only.
+  DEMO_MIGRATION_TASK_FAMILY: therapybill-demo-migrate
+  DEMO_MIGRATION_EXECUTION_ROLE: therapybill-demo-migrate-execution-role
+  DEMO_MIGRATION_SECRET_NAME: therapybill-demo/migration-database-url
   DEMO_URL: https://demo.therapybillai.com
   PROD_URL: https://app.therapybillai.com
 

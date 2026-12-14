@@ -1035,6 +1035,231 @@ async function seedBenchmarkInsuranceRates(db: any) {
   }
 }
 
+// The insurers and payer crosswalk a new database starts with. Used by the
+// first-run seeding below and by seedMissingReferenceData.
+const INSURANCE_SEED = [
+      {
+        name: "Medicare",
+        payerCode: "00100",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "Medicaid",
+        payerCode: "00200",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "Blue Cross Blue Shield",
+        payerCode: "00300",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "Aetna",
+        payerCode: "00400",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "Cigna",
+        payerCode: "00500",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "UnitedHealth",
+        payerCode: "00600",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+      {
+        name: "Humana",
+        payerCode: "00700",
+        eligibilityApiConfig: {},
+        claimSubmissionConfig: {},
+      },
+    ];
+
+const PAYER_CROSSWALK_SEED = [
+        // Aetna sub-plans
+        {
+          parentPayerName: "Aetna",
+          subPlanName: "Aetna Better Health",
+          subPlanKeywords: ["better health", "medicaid", "aetna medicaid"],
+          tradingPartnerId: "AETNABH",
+          stediPayerId: "AETBH01",
+          notes: "Aetna Medicaid managed care plan",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Aetna",
+          subPlanName: "Aetna CVS Health",
+          subPlanKeywords: ["cvs health", "cvs", "aetna cvs"],
+          tradingPartnerId: "60054",
+          stediPayerId: "60054",
+          notes: "Aetna CVS Health commercial plans",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Aetna",
+          subPlanName: "Aetna Student Health",
+          subPlanKeywords: ["student health", "student"],
+          tradingPartnerId: "46299",
+          stediPayerId: "46299",
+          notes: "Aetna Student Health plans",
+          isActive: true,
+        },
+        // BCBS state-specific plans
+        // Anthem is state-specific in Stedi's registry; canonical rows (NY
+        // fallback + one per state) live in server/data/anthemCrosswalk.ts,
+        // shared with scripts/repair-anthem-crosswalk-payer-id.ts.
+        ...ANTHEM_CROSSWALK_ROWS,
+        {
+          parentPayerName: "Blue Cross Blue Shield",
+          subPlanName: "Premera Blue Cross",
+          subPlanKeywords: ["premera", "premera blue cross"],
+          tradingPartnerId: "00402",
+          stediPayerId: "00402",
+          state: "WA",
+          notes: "Premera Blue Cross - Washington and Alaska",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Blue Cross Blue Shield",
+          subPlanName: "Highmark BCBS",
+          subPlanKeywords: ["highmark", "highmark bcbs"],
+          tradingPartnerId: "65391",
+          stediPayerId: "65391",
+          state: "PA",
+          notes: "Highmark BCBS - Pennsylvania, West Virginia, Delaware",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Blue Cross Blue Shield",
+          subPlanName: "Horizon BCBS New Jersey",
+          subPlanKeywords: ["horizon", "horizon bcbs", "horizon blue cross"],
+          tradingPartnerId: "22099",
+          stediPayerId: "22099",
+          state: "NJ",
+          notes: "Horizon BCBS of New Jersey",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Blue Cross Blue Shield",
+          subPlanName: "Independence Blue Cross",
+          subPlanKeywords: ["independence", "independence blue cross", "ibc"],
+          tradingPartnerId: "23228",
+          stediPayerId: "23228",
+          state: "PA",
+          notes: "Independence Blue Cross - Southeast Pennsylvania",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Blue Cross Blue Shield",
+          subPlanName: "CareFirst BCBS",
+          subPlanKeywords: ["carefirst", "carefirst bcbs"],
+          tradingPartnerId: "47171",
+          stediPayerId: "47171",
+          state: "MD",
+          notes: "CareFirst BCBS - Maryland, DC, Northern Virginia",
+          isActive: true,
+        },
+        // UnitedHealthcare sub-plans
+        {
+          parentPayerName: "UnitedHealth",
+          subPlanName: "UHC Community Plan",
+          subPlanKeywords: ["community plan", "uhc medicaid", "united medicaid", "community"],
+          tradingPartnerId: "87726",
+          stediPayerId: "87726",
+          notes: "UnitedHealthcare Medicaid managed care",
+          isActive: true,
+        },
+        {
+          parentPayerName: "UnitedHealth",
+          subPlanName: "UHC Oxford",
+          subPlanKeywords: ["oxford", "uhc oxford", "oxford health"],
+          tradingPartnerId: "06111",
+          stediPayerId: "06111",
+          notes: "Oxford Health Plans (UHC subsidiary) - NY, NJ, CT",
+          isActive: true,
+        },
+        {
+          parentPayerName: "UnitedHealth",
+          subPlanName: "UHC Optum",
+          subPlanKeywords: ["optum", "optumhealth", "optum behavioral"],
+          tradingPartnerId: "87726",
+          stediPayerId: "87726",
+          notes: "OptumHealth Behavioral Solutions",
+          isActive: true,
+        },
+        // Cigna sub-plans
+        {
+          parentPayerName: "Cigna",
+          subPlanName: "Evernorth (Cigna)",
+          subPlanKeywords: ["evernorth", "cigna evernorth"],
+          tradingPartnerId: "62308",
+          stediPayerId: "62308",
+          notes: "Evernorth Health Services (Cigna subsidiary)",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Cigna",
+          subPlanName: "Cigna Behavioral Health",
+          subPlanKeywords: ["behavioral health", "cigna behavioral"],
+          tradingPartnerId: "62308",
+          stediPayerId: "62308",
+          notes: "Cigna Behavioral Health / EAP",
+          isActive: true,
+        },
+        // Humana sub-plans
+        {
+          parentPayerName: "Humana",
+          subPlanName: "Humana Military (TRICARE)",
+          subPlanKeywords: ["military", "tricare", "humana military"],
+          tradingPartnerId: "99726",
+          stediPayerId: "99726",
+          notes: "Humana Military Healthcare Services (TRICARE)",
+          isActive: true,
+        },
+        // Medicare sub-plans
+        {
+          parentPayerName: "Medicare",
+          subPlanName: "Medicare Advantage (Aetna)",
+          subPlanKeywords: ["medicare advantage", "aetna medicare", "ma aetna"],
+          tradingPartnerId: "60054",
+          stediPayerId: "60054",
+          notes: "Medicare Advantage plans administered by Aetna",
+          isActive: true,
+        },
+        {
+          parentPayerName: "Medicare",
+          subPlanName: "Medicare Advantage (UHC)",
+          subPlanKeywords: ["medicare advantage uhc", "uhc medicare", "ma uhc"],
+          tradingPartnerId: "87726",
+          stediPayerId: "87726",
+          notes: "Medicare Advantage plans administered by UnitedHealthcare",
+          isActive: true,
+        },
+      ];
+
+/**
+ * Demo migration only. seedDatabase() skips its first-run block as soon as
+ * the CPT catalog has rows, and an earlier step in the same function fills
+ * that catalog, so on a new database the insurers and the payer crosswalk
+ * are never added. This adds each of the two lists when, and only when, its
+ * table is empty. It changes nothing in a table that has rows. Errors are
+ * not caught: the caller stops on them.
+ */
+export async function seedMissingReferenceData(): Promise<void> {
+  const db = await getDb();
+  const empty = async (table: string) =>
+    (await db.execute(sql.raw(`SELECT NOT EXISTS (SELECT 1 FROM ${table}) AS empty`))).rows[0]?.empty === true;
+  if (await empty('insurances')) await db.insert(insurances).values(INSURANCE_SEED);
+  if (await empty('payer_crosswalk')) await db.insert(payerCrosswalk).values(PAYER_CROSSWALK_SEED);
+}
+
 export async function seedDatabase(options?: { force?: boolean }) {
   const isProduction = process.env.NODE_ENV === 'production';
 
@@ -1424,50 +1649,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     ]);
 
     // Seed Insurance Companies
-    await db.insert(insurances).values([
-      {
-        name: "Medicare",
-        payerCode: "00100",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "Medicaid",
-        payerCode: "00200",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "Blue Cross Blue Shield",
-        payerCode: "00300",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "Aetna",
-        payerCode: "00400",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "Cigna",
-        payerCode: "00500",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "UnitedHealth",
-        payerCode: "00600",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-      {
-        name: "Humana",
-        payerCode: "00700",
-        eligibilityApiConfig: {},
-        claimSubmissionConfig: {},
-      },
-    ]);
+    await db.insert(insurances).values(INSURANCE_SEED);
 
     console.log("Reference data seeded successfully (CPT codes, ICD-10 codes, insurances)");
 
@@ -1475,167 +1657,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     const crosswalkCount = await db.execute(sql`SELECT COUNT(*) as count FROM payer_crosswalk`);
     if (parseInt(crosswalkCount.rows[0]?.count || '0', 10) === 0) {
       console.log("Seeding payer crosswalk data...");
-      await db.insert(payerCrosswalk).values([
-        // Aetna sub-plans
-        {
-          parentPayerName: "Aetna",
-          subPlanName: "Aetna Better Health",
-          subPlanKeywords: ["better health", "medicaid", "aetna medicaid"],
-          tradingPartnerId: "AETNABH",
-          stediPayerId: "AETBH01",
-          notes: "Aetna Medicaid managed care plan",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Aetna",
-          subPlanName: "Aetna CVS Health",
-          subPlanKeywords: ["cvs health", "cvs", "aetna cvs"],
-          tradingPartnerId: "60054",
-          stediPayerId: "60054",
-          notes: "Aetna CVS Health commercial plans",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Aetna",
-          subPlanName: "Aetna Student Health",
-          subPlanKeywords: ["student health", "student"],
-          tradingPartnerId: "46299",
-          stediPayerId: "46299",
-          notes: "Aetna Student Health plans",
-          isActive: true,
-        },
-        // BCBS state-specific plans
-        // Anthem is state-specific in Stedi's registry; canonical rows (NY
-        // fallback + one per state) live in server/data/anthemCrosswalk.ts,
-        // shared with scripts/repair-anthem-crosswalk-payer-id.ts.
-        ...ANTHEM_CROSSWALK_ROWS,
-        {
-          parentPayerName: "Blue Cross Blue Shield",
-          subPlanName: "Premera Blue Cross",
-          subPlanKeywords: ["premera", "premera blue cross"],
-          tradingPartnerId: "00402",
-          stediPayerId: "00402",
-          state: "WA",
-          notes: "Premera Blue Cross - Washington and Alaska",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Blue Cross Blue Shield",
-          subPlanName: "Highmark BCBS",
-          subPlanKeywords: ["highmark", "highmark bcbs"],
-          tradingPartnerId: "65391",
-          stediPayerId: "65391",
-          state: "PA",
-          notes: "Highmark BCBS - Pennsylvania, West Virginia, Delaware",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Blue Cross Blue Shield",
-          subPlanName: "Horizon BCBS New Jersey",
-          subPlanKeywords: ["horizon", "horizon bcbs", "horizon blue cross"],
-          tradingPartnerId: "22099",
-          stediPayerId: "22099",
-          state: "NJ",
-          notes: "Horizon BCBS of New Jersey",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Blue Cross Blue Shield",
-          subPlanName: "Independence Blue Cross",
-          subPlanKeywords: ["independence", "independence blue cross", "ibc"],
-          tradingPartnerId: "23228",
-          stediPayerId: "23228",
-          state: "PA",
-          notes: "Independence Blue Cross - Southeast Pennsylvania",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Blue Cross Blue Shield",
-          subPlanName: "CareFirst BCBS",
-          subPlanKeywords: ["carefirst", "carefirst bcbs"],
-          tradingPartnerId: "47171",
-          stediPayerId: "47171",
-          state: "MD",
-          notes: "CareFirst BCBS - Maryland, DC, Northern Virginia",
-          isActive: true,
-        },
-        // UnitedHealthcare sub-plans
-        {
-          parentPayerName: "UnitedHealth",
-          subPlanName: "UHC Community Plan",
-          subPlanKeywords: ["community plan", "uhc medicaid", "united medicaid", "community"],
-          tradingPartnerId: "87726",
-          stediPayerId: "87726",
-          notes: "UnitedHealthcare Medicaid managed care",
-          isActive: true,
-        },
-        {
-          parentPayerName: "UnitedHealth",
-          subPlanName: "UHC Oxford",
-          subPlanKeywords: ["oxford", "uhc oxford", "oxford health"],
-          tradingPartnerId: "06111",
-          stediPayerId: "06111",
-          notes: "Oxford Health Plans (UHC subsidiary) - NY, NJ, CT",
-          isActive: true,
-        },
-        {
-          parentPayerName: "UnitedHealth",
-          subPlanName: "UHC Optum",
-          subPlanKeywords: ["optum", "optumhealth", "optum behavioral"],
-          tradingPartnerId: "87726",
-          stediPayerId: "87726",
-          notes: "OptumHealth Behavioral Solutions",
-          isActive: true,
-        },
-        // Cigna sub-plans
-        {
-          parentPayerName: "Cigna",
-          subPlanName: "Evernorth (Cigna)",
-          subPlanKeywords: ["evernorth", "cigna evernorth"],
-          tradingPartnerId: "62308",
-          stediPayerId: "62308",
-          notes: "Evernorth Health Services (Cigna subsidiary)",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Cigna",
-          subPlanName: "Cigna Behavioral Health",
-          subPlanKeywords: ["behavioral health", "cigna behavioral"],
-          tradingPartnerId: "62308",
-          stediPayerId: "62308",
-          notes: "Cigna Behavioral Health / EAP",
-          isActive: true,
-        },
-        // Humana sub-plans
-        {
-          parentPayerName: "Humana",
-          subPlanName: "Humana Military (TRICARE)",
-          subPlanKeywords: ["military", "tricare", "humana military"],
-          tradingPartnerId: "99726",
-          stediPayerId: "99726",
-          notes: "Humana Military Healthcare Services (TRICARE)",
-          isActive: true,
-        },
-        // Medicare sub-plans
-        {
-          parentPayerName: "Medicare",
-          subPlanName: "Medicare Advantage (Aetna)",
-          subPlanKeywords: ["medicare advantage", "aetna medicare", "ma aetna"],
-          tradingPartnerId: "60054",
-          stediPayerId: "60054",
-          notes: "Medicare Advantage plans administered by Aetna",
-          isActive: true,
-        },
-        {
-          parentPayerName: "Medicare",
-          subPlanName: "Medicare Advantage (UHC)",
-          subPlanKeywords: ["medicare advantage uhc", "uhc medicare", "ma uhc"],
-          tradingPartnerId: "87726",
-          stediPayerId: "87726",
-          notes: "Medicare Advantage plans administered by UnitedHealthcare",
-          isActive: true,
-        },
-      ]);
+      await db.insert(payerCrosswalk).values(PAYER_CROSSWALK_SEED);
       console.log("Payer crosswalk data seeded successfully");
     } else {
       console.log("Payer crosswalk data already exists");

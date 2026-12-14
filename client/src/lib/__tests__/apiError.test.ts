@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { apiErrorMessage } from '../apiError';
+import { apiErrorMessage, demoReadOnlyMessage } from '../apiError';
 
 describe('apiErrorMessage', () => {
   it('pulls the server message out of apiRequest\'s "<status>: <json>" error', () => {
@@ -16,5 +16,20 @@ describe('apiErrorMessage', () => {
     expect(apiErrorMessage(new Error(''), 'Please try again.')).toBe('Please try again.');
     expect(apiErrorMessage(new Error('500: {"detail":1}'), 'Please try again.')).toBe('{"detail":1}');
     expect(apiErrorMessage(undefined, 'Please try again.')).toBe('Please try again.');
+  });
+});
+
+describe('demoReadOnlyMessage', () => {
+  const body = '{"message":"This is a demo. The shared payer list is read-only here.","code":"demo_catalog_read_only","demo":true}';
+  it('returns the demo explanation only for a response carrying the demo code', () => {
+    expect(demoReadOnlyMessage(new Error(`403: ${body}`))).toBe('This is a demo. The shared payer list is read-only here.');
+  });
+  it('is null for every other error, so nothing changes outside the demo', () => {
+    expect(demoReadOnlyMessage(new Error('403: {"message":"Access denied. Admin role required."}'))).toBeNull();
+    expect(demoReadOnlyMessage(new Error('500: {"message":"Failed to add payer"}'))).toBeNull();
+    expect(demoReadOnlyMessage(new Error('403: {"code":"demo_catalog_read_only"}'))).toBeNull();
+    expect(demoReadOnlyMessage(new Error('502: Bad Gateway'))).toBeNull();
+    expect(demoReadOnlyMessage(new Error('403: {not json'))).toBeNull();
+    expect(demoReadOnlyMessage(undefined)).toBeNull();
   });
 });

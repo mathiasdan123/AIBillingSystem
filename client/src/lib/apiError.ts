@@ -22,3 +22,21 @@ export function apiErrorMessage(error: unknown, fallback: string): string {
   }
   return withoutStatus;
 }
+
+/**
+ * The demo environment's explanation for an action it does not offer (the
+ * shared code and payer lists are read-only there), or null when the error
+ * is anything else. Only a response carrying the demo's own code counts, so
+ * outside the demo this is always null.
+ */
+export function demoReadOnlyMessage(error: unknown): string | null {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const body = raw.replace(/^\d{3}:\s*/, '').trim();
+  if (!body.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(body);
+    return parsed?.code === 'demo_catalog_read_only' && typeof parsed.message === 'string' ? parsed.message : null;
+  } catch {
+    return null;
+  }
+}
