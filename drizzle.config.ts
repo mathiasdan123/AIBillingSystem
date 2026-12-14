@@ -27,6 +27,14 @@ if (String(process.env.DEMO_ENVIRONMENT ?? "").trim().toLowerCase() === "true") 
         "which runs the pre-migration check first.",
     );
   }
+  // The guarded command hands the push the ID of the migration run it
+  // belongs to. A push without one is not part of any run.
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(process.env.DEMO_MIGRATION_RUN_ID ?? "")) {
+    throw new Error(
+      "Demo environment: the schema push was not started by a migration run. " +
+        "Use `npm run db:push:demo` or `npm run db:migrate:demo`.",
+    );
+  }
   let pushHost = "";
   try {
     pushHost = new URL(connectionString).hostname.toLowerCase();

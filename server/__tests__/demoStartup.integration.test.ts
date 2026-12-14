@@ -118,9 +118,8 @@ async function createMigratedDemoDatabase(label: string, demoEnvFor: (url: strin
     for (const statement of schemaStatements) await client.query(statement);
   });
   const env = { ...demoEnvFor(migrationUrl), DEMO_RUNTIME_DATABASE_ROLE: RUNTIME_ROLE };
-  const guard = runTsx('server/demoMigrationGuard.ts', env);
-  if (guard.code !== 0) throw new Error(`pre-migration check failed: ${guard.output}`);
-  const migrate = runTsx('server/demoMigrate.ts', { ...env, DEMO_MIGRATION_GUARD_PASSED: '1' });
+  // The whole migration, one process: check, schema push, reference data, grants, record.
+  const migrate = runTsx('server/demoMigrate.ts', env);
   if (migrate.code !== 0) throw new Error(`demo migration failed: ${migrate.output}`);
   return urlAs(RUNTIME_ROLE, name);
 }

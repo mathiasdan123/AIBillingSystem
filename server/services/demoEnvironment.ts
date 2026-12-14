@@ -466,18 +466,185 @@ export const DEMO_MIGRATION_STATE_DDL: ReadonlyArray<string> = [
    )`,
 ];
 
+/** The environment variable that carries the run ID to the schema push. */
+export const DEMO_MIGRATION_RUN_ID_ENV_VAR = 'DEMO_MIGRATION_RUN_ID';
+
+export const isDemoMigrationRunId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+
+type RowsOf = (text: string) => Promise<{ rows: Array<Record<string, unknown>> }>;
+
+// One demo migration at a time, per database: a session-level advisory lock
+// (the two halves spell DEMO and MIGR). It is held on one connection from
+// before the first change until after the last check, and the database
+// releases it by itself if that connection ends.
+const DEMO_MIGRATION_LOCK = '1145392463, 1296647762';
+
+export async function takeDemoMigrationLock(query: RowsOf): Promise<boolean> {
+  return (await query(`SELECT pg_try_advisory_lock(${DEMO_MIGRATION_LOCK}) AS locked`)).rows[0]?.locked === true;
+}
+
+export async function holdsDemoMigrationLock(query: RowsOf): Promise<boolean> {
+  const { rows } = await query(
+    `SELECT count(*)::int AS held FROM pg_locks
+      WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid() AND objsubid = 2
+        AND (classid::bigint, objid::bigint) = (${DEMO_MIGRATION_LOCK})
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+  );
+  return rows[0]?.held === 1;
+}
+
 /**
- * Called by the pre-migration check, before the schema push: creates the
- * state table if needed and records that a migration is in progress, under
- * a new run id. Whatever was recorded before is gone from this moment.
+ * Records that the migration with this run ID is in progress. Whatever was
+ * recorded before is gone from this moment.
+ *
+ * Order matters: when a record exists it is withdrawn FIRST, by a plain
+ * update, before any statement that creates or changes a table (the state
+ * table included). When no record exists there is no earlier success to
+ * withdraw, and the table is created with this run already in progress.
  */
-export async function markDemoMigrationStarted(query: (text: string) => Promise<unknown>): Promise<void> {
+export async function markDemoMigrationStarted(query: RowsOf, runId: string): Promise<void> {
+  if (!isDemoMigrationRunId(runId)) throw new Error('Demo environment: the migration has no valid run ID');
+  const inProgress =
+    `status = 'in_progress', run_id = '${runId}', fingerprint = NULL, catalog_digest = NULL, started_at = now(), completed_at = NULL`;
+  const present = (await query(`SELECT to_regclass('${DEMO_MIGRATION_STATE_TABLE}') IS NOT NULL AS present`)).rows[0]?.present === true;
+  if (present) await query(`UPDATE ${DEMO_MIGRATION_STATE_TABLE} SET ${inProgress}`);
   for (const statement of DEMO_MIGRATION_STATE_DDL) await query(statement);
   await query(
-    `INSERT INTO ${DEMO_MIGRATION_STATE_TABLE} (only_row, status, run_id)
-     VALUES (true, 'in_progress', gen_random_uuid())
-     ON CONFLICT (only_row) DO UPDATE
-       SET status = 'in_progress', run_id = EXCLUDED.run_id, fingerprint = NULL,
-           catalog_digest = NULL, started_at = now(), completed_at = NULL`,
+    `INSERT INTO ${DEMO_MIGRATION_STATE_TABLE} (only_row, status, run_id) VALUES (true, 'in_progress', '${runId}')
+     ON CONFLICT (only_row) DO UPDATE SET ${inProgress}`,
   );
+}
+
+/** True when the one recorded migration is in progress and is this run. */
+export async function demoMigrationRunIsCurrent(query: RowsOf, runId: string): Promise<boolean> {
+  if (!isDemoMigrationRunId(runId)) return false;
+  const { rows } = await query(`SELECT status, run_id::text AS run_id FROM ${DEMO_MIGRATION_STATE_TABLE}`);
+  return rows.length === 1 && rows[0].status === 'in_progress' && rows[0].run_id === runId;
+}
+
+export interface DemoMigrationPhases {
+  /** Arguments for `drizzle-kit push`. null: stop after the pre-migration check (nothing is pushed). */
+  pushArgs: string[] | null;
+  /** Checks that must pass before anything is changed. Returned problems stop the run with nothing changed. */
+  beforeChanges?: (query: RowsOf) => Promise<string[]>;
+  /** What follows the push, on the same locked connection, for the same run. */
+  finalize?: (query: RowsOf, runId: string) => Promise<string[]>;
+  /** Replaces the real schema push. For tests. */
+  push?: (env: NodeJS.ProcessEnv, args: string[]) => Promise<number>;
+  log?: (line: string) => void;
+}
+
+async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[]): Promise<number> {
+  const { spawn } = await import('node:child_process');
+  const path = await import('node:path');
+  const bin = path.join(process.cwd(), 'node_modules', '.bin');
+  return new Promise((resolve) => {
+    const child = spawn('drizzle-kit', ['push', ...args], {
+      stdio: 'inherit',
+      env: { ...env, PATH: `${bin}${path.delimiter}${env.PATH ?? ''}` },
+    });
+    child.on('error', () => resolve(127));
+    child.on('exit', (code) => resolve(code ?? 1));
+  });
+}
+
+/**
+ * One demo migration run, start to finish, in one process:
+ *
+ *   refusals -> lock -> database check -> caller's checks
+ *     -> earlier success withdrawn, this run recorded as in progress
+ *     -> demo-only tables -> schema push -> caller's last step
+ *
+ * One run ID is made here and is the only one used: it is written to the
+ * record before anything changes, handed to the schema push, checked again
+ * after the push, and handed to the last step, which may record success
+ * only for it. The lock is held on one connection throughout, so two runs
+ * cannot overlap on one database; if that connection is lost the run stops
+ * and records nothing.
+ *
+ * Returns the problems that stopped it. Empty means every phase finished.
+ * Nothing here records success: only the caller's last step can.
+ */
+export async function runGuardedDemoMigration(env: NodeJS.ProcessEnv, phases: DemoMigrationPhases): Promise<string[]> {
+  if (!isDemoEnvironment(env)) {
+    return ['This check is for the demo environment only (DEMO_ENVIRONMENT is not "true")'];
+  }
+  const problems = demoEnvironmentConfigProblems(env);
+  if (problems.length > 0) return problems;
+  if (String(env[DEMO_MIGRATION_RUN_ID_ENV_VAR] ?? '') !== '') {
+    return [`${DEMO_MIGRATION_RUN_ID_ENV_VAR} is already set. A migration makes its own run ID; it does not continue another run`];
+  }
+
+  const connectionString = env.DIRECT_URL || env.DATABASE_URL;
+  const expectedHost = String(env[DEMO_DATABASE_HOST_ENV_VAR] ?? '').trim().toLowerCase();
+  if (!connectionString || databaseHostOf(connectionString) !== expectedHost) {
+    return [`The schema push would not connect to the host named by ${DEMO_DATABASE_HOST_ENV_VAR}`];
+  }
+
+  const { randomUUID } = await import('node:crypto');
+  const runId = randomUUID();
+  const { default: pg } = await import('pg');
+  const client = new pg.Client({ connectionString, connectionTimeoutMillis: 10_000, keepAlive: true });
+  // A connection lost while idle must not crash the process before it can report.
+  client.on('error', () => {});
+  const query: RowsOf = (text) => client.query(text) as Promise<{ rows: Array<Record<string, unknown>> }>;
+  let phase: 'check' | 'finalize' = 'check';
+  try {
+    await client.connect();
+    if (!(await takeDemoMigrationLock(query))) {
+      return ['Demo environment: another migration is running against this database, so this one did not start'];
+    }
+    await assertDemoDatabase(query, { allowMissingSchema: true });
+    const early = (await phases.beforeChanges?.(query)) ?? [];
+    if (early.length > 0) return early;
+
+    // From here the database is about to be changed. Any earlier record of
+    // a finished migration is withdrawn first; only the last step of this
+    // run can put one back.
+    try {
+      await markDemoMigrationStarted(query, runId);
+    } catch {
+      return ['Demo environment: the migration could not be recorded as started, so the schema push must not run'];
+    }
+    // The demo-only tables live outside the public schema and outside
+    // shared/schema.ts, so the push that follows neither creates nor drops them.
+    try {
+      await provisionDemoResetLedger(query);
+    } catch {
+      return ['Demo environment: the reset ledger could not be created, so the schema push must not run'];
+    }
+    try {
+      await provisionDemoAiUsage(query);
+    } catch {
+      return ['Demo environment: the AI budget table could not be created, so the schema push must not run'];
+    }
+    if (!(await demoMigrationRunIsCurrent(query, runId))) {
+      return ['Demo environment: the migration is not recorded as started under this run, so the schema push must not run'];
+    }
+    phases.log?.('✓ Demo pre-migration check passed');
+    if (phases.pushArgs === null) return [];
+
+    const pushEnv = { ...env, DEMO_MIGRATION_GUARD_PASSED: '1', [DEMO_MIGRATION_RUN_ID_ENV_VAR]: runId };
+    const code = await (phases.push ?? runDrizzlePush)(pushEnv, phases.pushArgs);
+    if (code !== 0) return [`Demo environment: the schema push failed (exit ${code}). The migration is not complete`];
+
+    phase = 'finalize';
+    if (!(await holdsDemoMigrationLock(query))) {
+      return ['Demo environment: the migration lost its hold on the database during the schema push. The migration is not complete'];
+    }
+    if (!(await demoMigrationRunIsCurrent(query, runId))) {
+      return ['Demo environment: another migration started while this one was running. This one is not complete'];
+    }
+    return (await phases.finalize?.(query, runId)) ?? [];
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Demo environment:')) return [error.message];
+    if (phase === 'check') return ['Demo environment: the database could not be checked, so the schema push must not run'];
+    // The cause goes to the task log as a code only; statements and values do not.
+    const code = (error as { code?: string } | null)?.code;
+    const message = 'Demo environment: the migration could not be completed';
+    return [code ? `${message} (database error ${code})` : message];
+  } finally {
+    await client.end().catch(() => {});
+  }
 }

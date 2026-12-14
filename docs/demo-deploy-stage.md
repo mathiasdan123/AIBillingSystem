@@ -90,14 +90,36 @@ directory search, answer with a plain "this is a demo" explanation and
 attempt no write and no outside request. The payer crosswalk screens are for
 administrators, which the demo's accounts are not.
 
-The migration keeps a one-row record in `demo_ops.migration_state`. Its
-first step marks it "in progress", withdrawing any earlier success; its
-last step marks it "complete", only after reading back the schema, the
-reference data and the grants. The application refuses to start unless the
-record says complete, was written for the schema and access list this build
-expects, and the tables and columns have not changed since. An interrupted
-migration therefore leaves the demo unable to start new tasks until a
-migration finishes.
+The migration is one command in one process (`npm run db:migrate:demo`),
+and keeps a one-row record in `demo_ops.migration_state`:
+
+- It makes one run ID and uses only that: written to the record before
+  anything changes, handed to the schema push, checked again after the
+  push, and required by the last step, which records success for its own
+  run and no other. A run ID supplied from outside is refused.
+- It holds a database lock from before the first change until after the
+  last check, so two migrations cannot overlap on one database. A second
+  one does not start. If the first loses its connection, it stops and
+  records nothing.
+- It marks the record "in progress", withdrawing any earlier success,
+  before any statement that creates or changes a table, the demo-only
+  tables included. A refusal before that point (wrong host, runtime login
+  missing or over-privileged, a practice that is not a demo practice)
+  changes nothing.
+- It stops on an error in any required schema statement or reference-data
+  step. (At application startup outside the demo those errors are logged
+  and passed over, as before.)
+- It marks the record "complete" last, and only after reading back that the
+  expected tables and columns exist, the required reference data is
+  present, and the application login's privileges are exactly the list.
+
+The application refuses to start unless the record says complete, was
+written for the schema and access list this build expects, and the tables
+and columns have not changed since. A migration that fails or is
+interrupted at any point after it began changing things therefore leaves
+the demo unable to start new tasks until a clean retry gets all the way
+through. `npm run db:push:demo` (check and schema push only) also
+withdraws the record and never restores it.
 
 The two logins themselves are created once, by hand, when the database is
 set up; no password passes through the migration or the pipeline. The

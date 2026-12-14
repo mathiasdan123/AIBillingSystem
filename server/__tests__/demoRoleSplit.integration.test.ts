@@ -22,7 +22,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { spawn, execFileSync } from 'child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from 'fs';
 import { createServer } from 'net';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -111,7 +111,7 @@ const freePort = () =>
 run('demo database: a migration login and a limited application login (real Postgres)', () => {
   let adminHost = '';
   let layout = '';
-  let brokenPushLayout = '';
+  let standInLayout = '';
   let clientDir = '';
   const databases: string[] = [];
 
@@ -138,9 +138,13 @@ run('demo database: a migration login and a limited application login (real Post
   /** The whole command, as the migration task runs it. */
   const migrate = (database: string, env: Record<string, string> = {}, from = layout) =>
     runIn(from, ['npm', 'run', 'db:migrate:demo'], { ...migrationEnv(database), ...env });
-  /** Only the second half, with the check and push taken as done. */
-  const secondHalf = (database: string, env: Record<string, string> = {}) =>
-    runIn(layout, ['node', 'dist/demoMigrate.js'], { ...migrationEnv(database), DEMO_MIGRATION_GUARD_PASSED: '1', ...env });
+  /**
+   * The whole command, with the schema push replaced by a stand-in that
+   * reports what it was given and then does what `mode` says.
+   */
+  const migrateWithStandIn = (database: string, mode: 'fail' | 'ok' | 'overtake' | 'kill' | 'second') =>
+    runIn(standInLayout, ['npm', 'run', 'db:migrate:demo'], { ...migrationEnv(database), STAND_IN_PUSH: mode, STAND_IN_REAL_LAYOUT: layout });
+  const standInSaw = (output: string) => JSON.parse(/^STANDIN (.*)$/m.exec(output)![1]);
 
   const createDatabase = async (label: string, owner = MIGRATION_ROLE) => {
     const name = label === 'main' ? MAIN_DB : `demo_split_${RUN_ID}_${label}`;
@@ -213,17 +217,45 @@ run('demo database: a migration login and a limited application login (real Post
     build('demoMigrationGuard', layout);
     build('demoMigrate', layout);
 
-    // The same, except that the schema push itself fails.
-    brokenPushLayout = mkdtempSync(path.join(tmpdir(), 'demo-migrate-broken-'));
-    copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(brokenPushLayout, 'package.json'));
-    mkdirSync(path.join(brokenPushLayout, 'node_modules', '.bin'), { recursive: true });
-    symlinkSync(path.join(REPO_ROOT, 'node_modules', 'pg'), path.join(brokenPushLayout, 'node_modules', 'pg'), 'dir');
-    writeFileSync(path.join(brokenPushLayout, 'node_modules', '.bin', 'drizzle-kit'), '#!/bin/sh\necho "schema push failed (stand-in)" >&2\nexit 7\n');
-    chmodSync(path.join(brokenPushLayout, 'node_modules', '.bin', 'drizzle-kit'), 0o755);
-    build('demoMigrationGuard', brokenPushLayout);
-    mkdirSync(path.join(brokenPushLayout, 'dist'), { recursive: true });
-    // If this ever ran, it would say so.
-    writeFileSync(path.join(brokenPushLayout, 'dist', 'demoMigrate.js'), 'console.log("SECOND HALF RAN");\n');
+    // The same files, except that `drizzle-kit` is a stand-in (see migrateWithStandIn).
+    standInLayout = mkdtempSync(path.join(tmpdir(), 'demo-migrate-standin-'));
+    copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(standInLayout, 'package.json'));
+    copyFileSync(path.join(REPO_ROOT, 'drizzle.config.ts'), path.join(standInLayout, 'drizzle.config.ts'));
+    symlinkSync(path.join(REPO_ROOT, 'shared'), path.join(standInLayout, 'shared'), 'dir');
+    mkdirSync(path.join(standInLayout, 'node_modules', '.bin'), { recursive: true });
+    for (const entry of readdirSync(path.join(REPO_ROOT, 'node_modules'))) {
+      if (entry.startsWith('.')) continue;
+      symlinkSync(path.join(REPO_ROOT, 'node_modules', entry), path.join(standInLayout, 'node_modules', entry), 'dir');
+    }
+    writeFileSync(path.join(standInLayout, 'node_modules', '.bin', 'drizzle-kit'), '#!/bin/sh\nexec node "$(dirname "$0")/../../push-stand-in.cjs" "$@"\n');
+    chmodSync(path.join(standInLayout, 'node_modules', '.bin', 'drizzle-kit'), 0o755);
+    writeFileSync(path.join(standInLayout, 'push-stand-in.cjs'), `
+const { Client } = require('pg');
+const { spawnSync } = require('child_process');
+const mode = process.env.STAND_IN_PUSH;
+const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+(async () => {
+  const client = new Client({ connectionString: process.env.DIRECT_URL || process.env.DATABASE_URL });
+  await client.connect();
+  const state = (await client.query('SELECT status, run_id::text AS run, completed_at IS NOT NULL AS done, fingerprint IS NOT NULL AS fp FROM demo_ops.migration_state')).rows[0];
+  const locks = (await client.query('SELECT count(*)::int AS n FROM pg_locks WHERE ' + others)).rows[0].n;
+  console.log('STANDIN ' + JSON.stringify({ mode, args: process.argv.slice(2), guard: process.env.DEMO_MIGRATION_GUARD_PASSED, run: process.env.DEMO_MIGRATION_RUN_ID, state, locks }));
+  let code = 0;
+  if (mode === 'fail') { console.error('schema push failed (stand-in)'); code = 7; }
+  if (mode === 'overtake') await client.query('UPDATE demo_ops.migration_state SET run_id = gen_random_uuid()');
+  if (mode === 'kill') await client.query('SELECT pg_terminate_backend(pid) FROM pg_locks WHERE ' + others);
+  if (mode === 'second') {
+    const env = { ...process.env };
+    for (const name of ['DEMO_MIGRATION_RUN_ID', 'DEMO_MIGRATION_GUARD_PASSED', 'STAND_IN_PUSH']) delete env[name];
+    const second = spawnSync('node', ['dist/demoMigrate.js'], { cwd: process.env.STAND_IN_REAL_LAYOUT, env, encoding: 'utf8' });
+    console.log('SECOND ' + JSON.stringify({ code: second.status, output: String(second.stdout) + String(second.stderr) }));
+  }
+  await client.end();
+  process.exit(code);
+})().catch((error) => { console.error('stand-in error: ' + error.message); process.exit(9); });
+`);
+    build('demoMigrationGuard', standInLayout);
+    build('demoMigrate', standInLayout);
 
     clientDir = mkdtempSync(path.join(tmpdir(), 'demo-split-client-'));
     mkdirSync(path.join(clientDir, 'assets'));
@@ -473,7 +505,7 @@ run('demo database: a migration login and a limited application login (real Post
   // A failed step stops the rest
   // ------------------------------------------------------------------
 
-  it('the pre-migration check refusing stops the push and the second half: nothing is created, nothing is granted', async () => {
+  it('the pre-migration check refusing stops everything after it: nothing is created, nothing is pushed, nothing is granted', async () => {
     const database = await createDatabase('stop_check');
     await withClient(asMigration(database), async (client) => {
       await client.query('CREATE TABLE practices (id serial PRIMARY KEY, name text, is_demo boolean)');
@@ -481,46 +513,221 @@ run('demo database: a migration login and a limited application login (real Post
     });
     const result = await migrate(database);
     expect(result.code).not.toBe(0);
-    expect(result.output).toMatch(/demo schema push refused/);
-    expect(result.output).not.toMatch(/Demo migration complete|demo migration stopped|Pulling schema/);
+    expect(result.output).toMatch(/demo migration stopped/);
+    expect(result.output).not.toMatch(/Demo migration complete|Demo pre-migration check passed|Pulling schema/);
     expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'")).toBe(1);
     expect(await scalar(admin(database), "SELECT (to_regnamespace('demo_ops') IS NULL)::int AS n")).toBe(1);
     expect(await runtimeHolds(database)).toBe(0);
   }, 180_000);
 
-  it('the schema push failing stops the second half', async () => {
-    const database = await createDatabase('stop_push');
-    const result = await migrate(database, {}, brokenPushLayout);
-    expect(result.code).not.toBe(0);
-    expect(result.output).toMatch(/Demo pre-migration check passed/);
-    expect(result.output).toMatch(/schema push failed \(stand-in\)/);
-    expect(result.output).not.toMatch(/SECOND HALF RAN/);
-    expect(await runtimeHolds(database)).toBe(0);
-  }, 180_000);
+  it('one run ID goes from the check, through the schema push, to the record; the push is given it and the lock is held meanwhile', async () => {
+    const database = await createDatabase('one_run');
+    expect((await migrate(database)).code).toBe(0);
+    const before = (await rowsOf(admin(database), 'SELECT run_id::text AS run FROM demo_ops.migration_state'))[0];
 
-  it('the second half failing exits non-zero, and the application then refuses to start', async () => {
-    const database = await createDatabase('stop_second');
-    // The runtime login it is told to prepare does not exist.
-    const result = await migrate(database, { DEMO_RUNTIME_DATABASE_ROLE: `missing_${RUN_ID}` });
-    expect(result.code).not.toBe(0);
-    expect(result.output).toMatch(/demo migration stopped/);
-    expect(result.output).toMatch(/does not exist/);
-    expect(result.output).not.toMatch(/Demo migration complete/);
-    expect(await runtimeHolds(database)).toBe(0);
-    const started = await start(demoEnv(asRuntime(database)));
-    expect(started.healthy).toBe(false);
-    expect(started.exitCode).toBe(1);
+    const result = await migrateWithStandIn(database, 'ok');
+    expect(result.code, result.output).toBe(0);
+    const saw = standInSaw(result.output);
+    expect(saw.args).toEqual(['push', '--force']);
+    expect(saw.guard).toBe('1');
+    expect(saw.run).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    // At the moment of the push: the earlier success is already withdrawn, the
+    // record carries the same run ID the push was handed, and another
+    // connection (the migration's own) holds the lock.
+    expect(saw.state).toEqual({ status: 'in_progress', run: saw.run, done: false, fp: false });
+    expect(saw.locks).toBe(1);
+    // Afterwards: complete, under that same run ID and no other.
+    const after = (await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    expect(after).toEqual({ status: 'complete', run: saw.run });
+    expect(after.run).not.toBe(before.run);
+    // And the lock is gone with the process.
+    expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")).toBe(0);
   }, 300_000);
 
-  it('an interrupted migration withdraws the earlier record of success; the application refuses until a clean retry', async () => {
+  it('a run ID supplied from outside is refused, and a schema push with no run is refused by the push itself', async () => {
+    const database = await createDatabase('outside_run');
+    expect((await migrate(database)).code).toBe(0);
+    const done = (await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    const supplied = await migrate(database, { DEMO_MIGRATION_RUN_ID: done.run });
+    expect(supplied.code).toBe(1);
+    expect(supplied.output).toMatch(/DEMO_MIGRATION_RUN_ID is already set/);
+    const pushOnly = await runIn(layout, ['npm', 'run', 'db:push:demo', '--', '--force'], { ...migrationEnv(database), DEMO_MIGRATION_RUN_ID: done.run });
+    expect(pushOnly.code).toBe(1);
+    expect(pushOnly.output).toMatch(/DEMO_MIGRATION_RUN_ID is already set/);
+    // The push run directly, with the old marker and no run ID.
+    const bare = await runIn(layout, ['npx', 'drizzle-kit', 'push', '--force'], { ...migrationEnv(database), DEMO_MIGRATION_GUARD_PASSED: '1' });
+    expect(bare.code).not.toBe(0);
+    expect(bare.output).toMatch(/was not started by a migration run/);
+    // None of those touched the record.
+    expect((await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0]).toEqual(done);
+  }, 300_000);
+
+  it('two migrations cannot overlap on one database: the second does not start, changes nothing, and the first still finishes', async () => {
+    const database = await createDatabase('overlap');
+    expect((await migrate(database)).code).toBe(0);
+    const result = await migrateWithStandIn(database, 'second');
+    const saw = standInSaw(result.output);
+    const second = JSON.parse(/^SECOND (.*)$/m.exec(result.output)![1]);
+    expect(second.code).toBe(1);
+    expect(second.output).toMatch(/another migration is running against this database/);
+    expect(second.output).not.toMatch(/Demo pre-migration check passed|Demo migration complete/);
+    // The first run was not disturbed: it finishes, under its own run ID.
+    expect(result.code, result.output).toBe(0);
+    expect((await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0]).toEqual({ status: 'complete', run: saw.run });
+
+    // The same lock, directly: while one connection holds it, a run in this process does not start.
+    const { runGuardedDemoMigration, takeDemoMigrationLock } = await import('../services/demoEnvironment');
+    const pushes: string[] = [];
+    await withClient(asMigration(database), async (holder) => {
+      expect(await takeDemoMigrationLock((text) => holder.query(text) as any)).toBe(true);
+      const blocked = await runGuardedDemoMigration(migrationEnv(database) as NodeJS.ProcessEnv, {
+        pushArgs: [], push: async () => { pushes.push('ran'); return 0; },
+      });
+      expect(blocked).toEqual(['Demo environment: another migration is running against this database, so this one did not start']);
+    });
+    expect(pushes).toEqual([]);
+    // Still complete: the blocked run withdrew nothing.
+    expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM demo_ops.migration_state WHERE status = 'complete'")).toBe(1);
+    // A different database is not blocked by it.
+    const other = await createDatabase('overlap_other');
+    await withClient(asMigration(database), async (holder) => {
+      expect(await takeDemoMigrationLock((text) => holder.query(text) as any)).toBe(true);
+      expect(await runGuardedDemoMigration(migrationEnv(other) as NodeJS.ProcessEnv, { pushArgs: null })).toEqual([]);
+    });
+  }, 400_000);
+
+  it('only the run that is recorded as in progress can record success', async () => {
+    const database = await createDatabase('own_run');
+    expect((await migrate(database)).code).toBe(0);
+    const { runGuardedDemoMigration } = await import('../services/demoEnvironment');
+    const { recordDemoMigrationComplete } = await import('../services/demoRuntimeGrants');
+    const state = async () => (await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    const env = migrationEnv(database) as NodeJS.ProcessEnv;
+
+    // Inside one run: every other ID is refused; its own is accepted, once.
+    const seen: Record<string, unknown> = {};
+    const problems = await runGuardedDemoMigration(env, {
+      pushArgs: [],
+      push: async (pushEnv) => { seen.pushRun = pushEnv.DEMO_MIGRATION_RUN_ID; return 0; },
+      finalize: async (query, runId) => {
+        seen.finalRun = runId;
+        seen.other = await recordDemoMigrationComplete(query, '00000000-0000-4000-8000-000000000000');
+        seen.notAnId = await recordDemoMigrationComplete(query, "x' OR true --");
+        seen.stillInProgress = (await state()).status;
+        seen.own = await recordDemoMigrationComplete(query, runId);
+        seen.ownAgain = await recordDemoMigrationComplete(query, runId);
+        return [];
+      },
+    });
+    expect(problems).toEqual([]);
+    expect(seen).toMatchObject({ other: false, notAnId: false, stillInProgress: 'in_progress', own: true, ownAgain: false });
+    expect(seen.pushRun).toBe(seen.finalRun);
+    expect(await state()).toEqual({ status: 'complete', run: seen.finalRun });
+
+    // A run that is overtaken during its schema push never reaches its last step.
+    let reached = false;
+    const overtaken = await runGuardedDemoMigration(env, {
+      pushArgs: [],
+      push: async () => {
+        await withClient(asMigration(database), (client) => client.query('UPDATE demo_ops.migration_state SET run_id = gen_random_uuid()'));
+        return 0;
+      },
+      finalize: async () => { reached = true; return []; },
+    });
+    expect(overtaken).toEqual(['Demo environment: another migration started while this one was running. This one is not complete']);
+    expect(reached).toBe(false);
+    expect((await state()).status).toBe('in_progress');
+
+    // The packaged command, overtaken the same way: non-zero, not complete, and the application refuses.
+    const packaged = await migrateWithStandIn(database, 'overtake');
+    expect(packaged.code).toBe(1);
+    expect(packaged.output).toMatch(/another migration started while this one was running/);
+    expect(packaged.output).not.toMatch(/Demo migration complete/);
+    const left = await state();
+    expect(left.status).toBe('in_progress');
+    expect(left.run).not.toBe(standInSaw(packaged.output).run);
+    const started = await start(demoEnv(asRuntime(database)));
+    expect(started.healthy).toBe(false);
+    expect(started.output).toMatch(/the last migration did not finish/);
+
+    // Its connection, and so its lock, lost during the push: it stops and records nothing.
+    const lost = await migrateWithStandIn(database, 'kill');
+    expect(lost.code).toBe(1);
+    expect(lost.output).toMatch(/could not be completed|lost its hold/);
+    expect(lost.output).not.toMatch(/Demo migration complete/);
+    expect((await state()).status).toBe('in_progress');
+
+    // A clean retry finishes.
+    expect((await migrate(database)).code).toBe(0);
+    expect((await state()).status).toBe('complete');
+  }, 600_000);
+
+  it('the earlier success is withdrawn before any statement that creates or changes anything, the demo-only tables included', async () => {
+    const database = await createDatabase('order');
+    expect((await migrate(database)).code).toBe(0);
+    // Every schema-changing statement in this database now notes, as it starts, what the record says.
+    await withClient(admin(database), async (client) => {
+      await client.query('CREATE SCHEMA ddl_probe');
+      await client.query('CREATE TABLE ddl_probe.seen (n serial, tag text, status text)');
+      await client.query('GRANT USAGE ON SCHEMA ddl_probe TO PUBLIC');
+      await client.query('GRANT INSERT ON ddl_probe.seen TO PUBLIC');
+      await client.query('GRANT USAGE ON SEQUENCE ddl_probe.seen_n_seq TO PUBLIC');
+      await client.query(`CREATE FUNCTION ddl_probe.note() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        DECLARE recorded text;
+        BEGIN
+          IF to_regclass('demo_ops.migration_state') IS NOT NULL THEN
+            EXECUTE 'SELECT status FROM demo_ops.migration_state' INTO recorded;
+          END IF;
+          INSERT INTO ddl_probe.seen (tag, status) VALUES (tg_tag, recorded);
+        END $$`);
+      await client.query('CREATE EVENT TRIGGER ddl_probe_start ON ddl_command_start EXECUTE FUNCTION ddl_probe.note()');
+    });
+    try {
+      expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM demo_ops.migration_state WHERE status = 'complete'")).toBe(1);
+      const result = await migrate(database);
+      expect(result.code, result.output).toBe(0);
+      const seen = await rowsOf(admin(database), 'SELECT tag, status, count(*)::int AS n FROM ddl_probe.seen GROUP BY 1, 2');
+      const total = seen.reduce((sum, row) => sum + row.n, 0);
+      expect(total).toBeGreaterThan(10);
+      // The demo-only tables' own statements were among them.
+      expect(seen.some((row) => row.tag === 'CREATE SCHEMA')).toBe(true);
+      expect(seen.some((row) => row.tag === 'CREATE TABLE')).toBe(true);
+      // Not one of them started while the record still said complete.
+      expect(seen.filter((row) => row.status !== 'in_progress')).toEqual([]);
+      expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM demo_ops.migration_state WHERE status = 'complete'")).toBe(1);
+    } finally {
+      await withClient(admin(database), (client) => client.query('DROP EVENT TRIGGER IF EXISTS ddl_probe_start'));
+    }
+
+    // The same order, statement by statement.
+    const { markDemoMigrationStarted } = await import('../services/demoEnvironment');
+    const sent: string[] = [];
+    await markDemoMigrationStarted(async (text) => {
+      sent.push(text.trim().split(/\s+/).slice(0, 2).join(' '));
+      return { rows: [{ present: true }] };
+    }, '11111111-1111-4111-8111-111111111111');
+    expect(sent[0]).toBe('SELECT to_regclass(\'demo_ops.migration_state\')');
+    expect(sent[1]).toBe('UPDATE demo_ops.migration_state');
+    expect(sent.slice(2).every((statement) => /^(CREATE|INSERT) /.test(statement))).toBe(true);
+    await expect(markDemoMigrationStarted(async () => ({ rows: [] }), 'not-a-run-id')).rejects.toThrow(/no valid run ID/);
+  }, 400_000);
+
+  it('a failure at each later phase leaves the migration unfinished; the application refuses until a clean retry', async () => {
     const database = await createDatabase('marker');
     const runtimeEnv = demoEnv(asRuntime(database));
     const state = async () => (await rowsOf(admin(database), 'SELECT status, fingerprint IS NOT NULL AS fp, catalog_digest IS NOT NULL AS dg, completed_at IS NOT NULL AS done, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    const asOwner = (sql: string) => withClient(asMigration(database), (client) => client.query(sql));
     const refused = async (pattern: RegExp, label: string) => {
       const started = await start(runtimeEnv);
       expect(started.healthy, label).toBe(false);
       expect(started.exitCode, `${label}: ${started.output}`).toBe(1);
       expect(started.output, label).toMatch(pattern);
+    };
+    const unfinished = async (result: { code: number | null; output: string }, label: string) => {
+      expect(result.code, `${label}: ${result.output}`).toBe(1);
+      expect(result.output, label).not.toMatch(/Demo migration complete/);
+      expect(await state(), label).toMatchObject({ status: 'in_progress', fp: false, dg: false, done: false });
+      await refused(/the last migration did not finish/, label);
     };
 
     // A finished migration: recorded complete, and the application starts.
@@ -529,48 +736,41 @@ run('demo database: a migration login and a limited application login (real Post
     expect(first).toMatchObject({ status: 'complete', fp: true, dg: true, done: true });
     expect((await start(runtimeEnv)).healthy).toBe(true);
 
-    // 1. The next migration stops at the schema push. The earlier success is gone.
-    const brokenPush = await migrate(database, {}, brokenPushLayout);
-    expect(brokenPush.code).not.toBe(0);
-    const afterPush = await state();
-    expect(afterPush).toMatchObject({ status: 'in_progress', fp: false, dg: false, done: false });
-    expect(afterPush.run).not.toBe(first.run);
-    await refused(/the last migration did not finish/, 'push failed');
+    // A refusal BEFORE anything is changed leaves the record as it was: nothing was touched.
+    const early = await migrate(database, { DEMO_RUNTIME_DATABASE_ROLE: `missing_${RUN_ID}` });
+    expect(early.code).toBe(1);
+    expect(early.output).toMatch(/does not exist/);
+    expect(await state()).toEqual(first);
 
-    // 2. The next one stops in its second half, after the push succeeded.
-    const brokenSecond = await migrate(database, { DEMO_RUNTIME_DATABASE_ROLE: `missing_${RUN_ID}` });
-    expect(brokenSecond.code).not.toBe(0);
-    expect(await state()).toMatchObject({ status: 'in_progress', fp: false, done: false });
-    await refused(/the last migration did not finish/, 'second half failed');
+    // 1. The schema push fails.
+    const brokenPush = await migrateWithStandIn(database, 'fail');
+    expect(brokenPush.output).toMatch(/Demo pre-migration check passed/);
+    expect(brokenPush.output).toMatch(/schema push failed \(stand-in\)/);
+    expect(brokenPush.output).toMatch(/the schema push failed \(exit 7\)/);
+    await unfinished(brokenPush, 'push failed');
+    expect((await state()).run).not.toBe(first.run);
+
+    // 2. A required reference-data step fails after the push succeeded. Outside the
+    //    migration that error is logged and passed over; here it stops the run.
+    await asOwner("DELETE FROM icd10_codes WHERE id = (SELECT min(id) FROM icd10_codes)");
+    await asOwner(`CREATE FUNCTION public.refuse_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic seed failure'; END $$`);
+    await asOwner('CREATE TRIGGER refuse_rows BEFORE INSERT ON icd10_codes FOR EACH ROW EXECUTE FUNCTION public.refuse_rows()');
+    const brokenSeed = await migrate(database);
+    expect(brokenSeed.output).toMatch(/A required schema statement or reference data step failed \(database error P0001\)/);
+    expect(brokenSeed.output).not.toMatch(/synthetic seed failure[\s\S]*Demo migration complete/);
+    await unfinished(brokenSeed, 'seed failed');
+    await asOwner('DROP TRIGGER refuse_rows ON icd10_codes');
+    await asOwner('DROP FUNCTION public.refuse_rows()');
 
     // 3. It stops at the read-back: everything ran, but what was verified is not right
     //    (a table the access list does not know). Nothing is recorded as complete.
-    await withClient(asMigration(database), (client) => client.query('CREATE TABLE demo_ops.not_in_the_list (id int)'));
+    await asOwner('CREATE TABLE demo_ops.not_in_the_list (id int)');
     const brokenVerify = await migrate(database);
-    expect(brokenVerify.code).not.toBe(0);
     expect(brokenVerify.output).toMatch(/After the migration: table demo_ops\.not_in_the_list exists but is not in the application's access list/);
-    expect(brokenVerify.output).not.toMatch(/Demo migration complete/);
-    expect(await state()).toMatchObject({ status: 'in_progress', fp: false, done: false });
-    await refused(/the last migration did not finish/, 'read-back failed');
-    await withClient(asMigration(database), (client) => client.query('DROP TABLE demo_ops.not_in_the_list'));
+    await unfinished(brokenVerify, 'read-back failed');
+    await asOwner('DROP TABLE demo_ops.not_in_the_list');
 
-    // 4. The second half cannot be run on its own to claim success for a run that is not in progress,
-    //    and a run that was overtaken by a newer one is not recorded.
-    expect((await migrate(database)).code).toBe(0);
-    const done = await state();
-    const alone = await secondHalf(database);
-    expect(alone.code).toBe(1);
-    expect(alone.output).toMatch(/No migration is recorded as in progress/);
-    expect(await state()).toEqual(done);
-    const { recordDemoMigrationComplete } = await import('../services/demoRuntimeGrants');
-    await withClient(asMigration(database), async (client) => {
-      await client.query("UPDATE demo_ops.migration_state SET status = 'in_progress', run_id = gen_random_uuid(), fingerprint = NULL, catalog_digest = NULL, completed_at = NULL");
-      expect(await recordDemoMigrationComplete((text) => client.query(text) as any, done.run)).toBe(false);
-    });
-    expect(await state()).toMatchObject({ status: 'in_progress', done: false });
-    await refused(/the last migration did not finish/, 'overtaken run');
-
-    // 5. A clean retry: complete again, under a new run, and the application starts.
+    // 4. A clean retry: complete again, under a new run, and the application starts.
     const retry = await migrate(database);
     expect(retry.code, retry.output).toBe(0);
     const again = await state();
@@ -578,9 +778,16 @@ run('demo database: a migration login and a limited application login (real Post
     expect(again.run).not.toBe(first.run);
     expect((await start(runtimeEnv)).healthy).toBe(true);
 
+    // 5. The guarded push on its own withdraws the success and never restores it.
+    const pushOnly = await runIn(layout, ['npm', 'run', 'db:push:demo', '--', '--force'], migrationEnv(database));
+    expect(pushOnly.code, pushOnly.output).toBe(0);
+    expect(pushOnly.output).toMatch(/not complete until/);
+    expect(await state()).toMatchObject({ status: 'in_progress', fp: false, done: false });
+    await refused(/the last migration did not finish/, 'push only');
+    expect((await migrate(database)).code).toBe(0);
+
     // 6. A record that says complete is still not enough if it is for another build's
     //    expectations, or if tables or columns changed after it was written.
-    const asOwner = (sql: string) => withClient(asMigration(database), (client) => client.query(sql));
     await asOwner("UPDATE demo_ops.migration_state SET fingerprint = repeat('0', 64)");
     await refused(/was not the one this build expects/, 'other fingerprint');
     expect((await migrate(database)).code).toBe(0);
@@ -595,12 +802,30 @@ run('demo database: a migration login and a limited application login (real Post
     await refused(/required table demo_ops\.migration_state is missing/, 'no record table');
     expect((await migrate(database)).code).toBe(0);
     expect((await start(runtimeEnv)).healthy).toBe(true);
-  }, 1_200_000);
+  }, 1_500_000);
 
-  it('the second half refuses, and grants nothing, in each of these cases', async () => {
+  it('the read-back names expected tables and columns that are not there', async () => {
+    const database = await createDatabase('expected_schema');
+    expect((await migrate(database)).code).toBe(0);
+    const { demoExpectedSchemaProblems } = await import('../services/demoRuntimeGrants');
+    const problems = (url: string) => withClient(url, (client) => demoExpectedSchemaProblems((text) => client.query(text) as any));
+    expect(await problems(asMigration(database))).toEqual([]);
+    await withClient(asMigration(database), async (client) => {
+      await client.query('ALTER TABLE patients DROP COLUMN deleted_at');
+      await client.query('DROP TABLE payer_crosswalk CASCADE');
+    });
+    const found = await problems(asMigration(database));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatch(/the expected schema is not all there \(2 missing: column patients\.deleted_at, table payer_crosswalk\)/);
+  }, 300_000);
+
+  it('the migration refuses, changing and granting nothing, in each of these cases', async () => {
     const database = await createDatabase('refusals');
-    // Schema present, second half never run.
+    // Schema present, migration never finished.
     expect((await runIn(layout, ['npm', 'run', 'db:push:demo', '--', '--force'], migrationEnv(database))).code).toBe(0);
+    const record = async () => (await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    const before = await record();
+    expect(before.status).toBe('in_progress');
     await withClient(ADMIN_URL, async (client) => {
       await client.query(`CREATE ROLE split_super_${RUN_ID} LOGIN SUPERUSER`);
       await client.query(`CREATE ROLE split_member_${RUN_ID} LOGIN IN ROLE ${MIGRATION_ROLE}`);
@@ -608,12 +833,13 @@ run('demo database: a migration login and a limited application login (real Post
     });
     try {
       const cases: Array<[string, Record<string, string>, RegExp]> = [
-        ['not run through the command', { DEMO_MIGRATION_GUARD_PASSED: '' }, /npm run db:migrate:demo/],
+        ['a run ID supplied from outside', { DEMO_MIGRATION_RUN_ID: before.run }, /DEMO_MIGRATION_RUN_ID is already set/],
         ['outside the demo environment', { DEMO_ENVIRONMENT: 'false' }, /demo environment only/],
         ['another host named', { DEMO_DATABASE_HOST: 'some-other-host.example.test' }, /does not point at the host named by DEMO_DATABASE_HOST/],
         ['a second connection string', { DIRECT_URL: urlAs(MIGRATION_ROLE, MAIN_DB) }, /DIRECT_URL/],
         ['no runtime login named', { DEMO_RUNTIME_DATABASE_ROLE: '' }, /DEMO_RUNTIME_DATABASE_ROLE must name/],
         ['a name that is not a plain role name', { DEMO_RUNTIME_DATABASE_ROLE: 'app"; DROP TABLE patients; --' }, /DEMO_RUNTIME_DATABASE_ROLE must name/],
+        ['the runtime login does not exist', { DEMO_RUNTIME_DATABASE_ROLE: `missing_${RUN_ID}` }, /does not exist/],
         ['the runtime login is the migration login', { DEMO_RUNTIME_DATABASE_ROLE: MIGRATION_ROLE }, /connected as the application login/],
         ['the runtime login is a superuser', { DEMO_RUNTIME_DATABASE_ROLE: `split_super_${RUN_ID}` }, /elevated attribute/],
         ['the runtime login is a member of the migration login', { DEMO_RUNTIME_DATABASE_ROLE: `split_member_${RUN_ID}` }, /member of the migration login/],
@@ -621,11 +847,13 @@ run('demo database: a migration login and a limited application login (real Post
         ['connected with a login that cannot create', { DATABASE_URL: urlAs(OTHER_ROLE, database) }, /could not be completed|could not be checked|cannot create/],
       ];
       for (const [name, env, pattern] of cases) {
-        const result = await secondHalf(database, env);
+        const result = await migrate(database, env);
         expect(result.code, `${name}: ${result.output}`).toBe(1);
         expect(result.output, name).toMatch(pattern);
-        expect(result.output, name).not.toMatch(/Demo migration complete/);
+        expect(result.output, name).not.toMatch(/Demo migration complete|Demo pre-migration check passed/);
         expect(await runtimeHolds(database), name).toBe(0);
+        // Refused before anything was changed: the record is exactly as it was.
+        expect(await record(), name).toEqual(before);
         // No connection string, password or statement in what it prints.
         expect(result.output, name).not.toContain(ROLE_PASSWORD);
         expect(result.output, name).not.toMatch(/postgres(ql)?:\/\//);

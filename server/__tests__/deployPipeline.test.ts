@@ -364,8 +364,9 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
     expect(overrides.containerOverrides[0].name).toBe('therapybill-demo-migrate');
     // That command is: check, push, then reference data and grants; each only after the one before.
     const scripts = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).scripts;
-    expect(scripts['db:migrate:demo']).toBe('npm run db:push:demo -- --force && DEMO_MIGRATION_GUARD_PASSED=1 node dist/demoMigrate.js');
-    expect(scripts['db:push:demo']).toBe('node dist/demoMigrationGuard.js && DEMO_MIGRATION_GUARD_PASSED=1 drizzle-kit push');
+    // One process each, so one run ID and one database lock cover every phase.
+    expect(scripts['db:migrate:demo']).toBe('node dist/demoMigrate.js');
+    expect(scripts['db:push:demo']).toBe('node dist/demoMigrationGuard.js --push');
     expect(JSON.parse(demo.flags!['network-configuration'][0]).awsvpcConfiguration.securityGroups).toEqual(['sg-demo-app']);
     const prod = r.calls.find((c) => c.job === 'deploy' && c.op === 'run-task')!;
     expect(JSON.parse(prod.flags!.overrides[0]).containerOverrides[0].command[2]).toBe('node -e "$SOAP_DRAFT_DEDUPE_JS" && npm run db:push -- --force');

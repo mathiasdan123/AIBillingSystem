@@ -18,6 +18,7 @@ import {
   DEMO_RESET_LEDGER_SCHEMA,
   DEMO_RESET_LEDGER_TABLE,
   demoRequiredDataProblems,
+  isDemoMigrationRunId,
 } from './demoEnvironment';
 
 /**
@@ -401,6 +402,42 @@ export async function demoExpectedMigrationFingerprint(): Promise<string> {
   return createHash('sha256').update(material).digest('hex');
 }
 
+/**
+ * Tables and columns this build's schema defines that the database does not
+ * have. Empty means every one of them is there. (Tables the database has
+ * and the schema does not are caught by the privilege comparison, which
+ * lists every table.)
+ */
+export async function demoExpectedSchemaProblems(query: RowsQuery): Promise<string[]> {
+  const [{ is }, { PgTable, getTableConfig }, schema] = await Promise.all([
+    import('drizzle-orm'),
+    import('drizzle-orm/pg-core'),
+    import('@shared/schema'),
+  ]);
+  const { rows } = await query(
+    `SELECT table_name::text AS table_name, column_name::text AS column_name
+       FROM information_schema.columns WHERE table_schema = 'public'`,
+  );
+  const live = new Set((rows ?? []).map((row) => `${row.table_name}.${row.column_name}`));
+  const liveTables = new Set((rows ?? []).map((row) => String(row.table_name)));
+  const missing: string[] = [];
+  for (const value of Object.values(schema as Record<string, unknown>)) {
+    if (!is(value, PgTable)) continue;
+    const config = getTableConfig(value);
+    if ((config.schema ?? 'public') !== 'public') continue;
+    if (!liveTables.has(config.name)) {
+      missing.push(`table ${config.name}`);
+      continue;
+    }
+    for (const column of config.columns) {
+      if (!live.has(`${config.name}.${column.name}`)) missing.push(`column ${config.name}.${column.name}`);
+    }
+  }
+  if (missing.length === 0) return [];
+  const shown = missing.sort().slice(0, 8).join(', ');
+  return [`the expected schema is not all there (${missing.length} missing: ${shown}${missing.length > 8 ? ', …' : ''})`];
+}
+
 /** A digest of every table and column in the two schemas as they are in the database now. */
 export async function demoCatalogDigest(query: RowsQuery): Promise<string> {
   const { rows } = await query(
@@ -448,11 +485,11 @@ export async function demoMigrationProofProblems(query: RowsQuery): Promise<stri
  * Last step of the migration, and the only place a migration is recorded
  * as complete. The caller has already read back the schema, the reference
  * data and the application login's privileges. The record is written only
- * if the run that the pre-migration check started is still the current
- * one; returns false, changing nothing, if it is not.
+ * if the caller's own run is still the one recorded as in progress;
+ * returns false, changing nothing, if it is not.
  */
 export async function recordDemoMigrationComplete(query: RowsQuery, runId: string): Promise<boolean> {
-  if (!/^[0-9a-f-]{36}$/.test(runId)) return false;
+  if (!isDemoMigrationRunId(runId)) return false;
   const fingerprint = await demoExpectedMigrationFingerprint();
   const digest = await demoCatalogDigest(query);
   const { rows } = await query(

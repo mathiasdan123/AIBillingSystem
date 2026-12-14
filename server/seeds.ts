@@ -1260,7 +1260,13 @@ export async function seedMissingReferenceData(): Promise<void> {
   if (await empty('payer_crosswalk')) await db.insert(payerCrosswalk).values(PAYER_CROSSWALK_SEED);
 }
 
-export async function seedDatabase(options?: { force?: boolean }) {
+/**
+ * `strict` is for the demo migration only: an error in any of the named
+ * steps below, or anywhere outside a per-row catch, is thrown to the caller
+ * instead of being logged and passed over. Without it (every other caller,
+ * production startup included) behaviour is exactly as before.
+ */
+export async function seedDatabase(options?: { force?: boolean; strict?: boolean }) {
   const isProduction = process.env.NODE_ENV === 'production';
 
   try {
@@ -1273,6 +1279,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await ensureCoreCptCodes(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  Core CPT code backfill skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1281,6 +1288,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await ensureCoreIcd10Codes(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  Core ICD-10 code backfill skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1289,6 +1297,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await correctDefaultCptRates(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  CPT rate correction skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1298,6 +1307,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await backfillPracticeCptRates(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  Practice CPT rate backfill skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1306,6 +1316,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await backfillCptTherapyCategories(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  CPT therapy-category backfill skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1316,6 +1327,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     try {
       await seedBenchmarkInsuranceRates(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  Benchmark insurance rates seed skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1340,6 +1352,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
       await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_soap_intervention_templates_category ON soap_intervention_templates (category)`);
       await seedSoapInterventionTemplates(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  SOAP intervention templates seed skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1368,6 +1381,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
       await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_goal_templates_discipline ON goal_templates (discipline)`);
       await seedGoalTemplates(db);
     } catch (err) {
+      if (options?.strict) throw err;
       console.warn('  Goal templates seed skipped:', err instanceof Error ? err.message : err);
     }
 
@@ -1664,6 +1678,7 @@ export async function seedDatabase(options?: { force?: boolean }) {
     }
 
   } catch (error) {
+    if (options?.strict) throw error;
     console.error("Error seeding database:", error);
   }
 }
