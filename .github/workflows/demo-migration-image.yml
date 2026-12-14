@@ -251,11 +251,31 @@ jobs:
           fi
           echo "::endgroup::"
 
-          echo "::group::a failed migration exits non-zero and grants nothing"
-          if docker run --rm --network host "${demo_env[@]}" -e DEMO_RUNTIME_DATABASE_ROLE=ci_no_such_login \
-            -e DATABASE_URL="${as_migrator}/migrate_stop" "$image" npm run db:migrate:demo; then
+          echo "::group::a migration told to prepare a login that does not exist is refused before anything is changed"
+          code=0
+          docker run --rm --network host "${demo_env[@]}" -e DEMO_RUNTIME_DATABASE_ROLE=ci_no_such_login \
+            -e DATABASE_URL="${as_migrator}/migrate_stop" "$image" npm run db:migrate:demo \
+            > "$RUNNER_TEMP/missing-login.log" 2>&1 || code=$?
+          grep -E "Demo |FATAL|does not exist" "$RUNNER_TEMP/missing-login.log" || true
+          if [ "$code" = "0" ]; then
             echo "The migration succeeded without an application login"; exit 1
           fi
-          test "$($PSQL -d migrate_stop -c "SELECT has_table_privilege('ci_demo_app', 'patients', 'SELECT')")" = "f"
+          # Refused for that reason, and before the check that precedes any change.
+          grep -qF "FATAL: demo migration stopped:" "$RUNNER_TEMP/missing-login.log"
+          grep -qF "The application login named by DEMO_RUNTIME_DATABASE_ROLE does not exist" "$RUNNER_TEMP/missing-login.log"
+          if grep -qE "Demo pre-migration check passed|Demo migration complete" "$RUNNER_TEMP/missing-login.log"; then
+            echo "The migration went past its refusal"; exit 1
+          fi
+          # Nothing was created. These lookups answer for tables that are not
+          # there (to_regclass gives NULL; it does not fail), so they hold
+          # whether or not a table exists.
+          test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = "0"
+          test "$($PSQL -d migrate_stop -c "SELECT to_regclass('public.patients') IS NULL")" = "t"
+          # No finished migration is recorded: either there is no record table, or it holds no 'complete' row.
+          if [ "$($PSQL -d migrate_stop -c "SELECT to_regclass('demo_ops.migration_state') IS NULL")" != "t" ]; then
+            test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM demo_ops.migration_state WHERE status = 'complete'")" = "0"
+          fi
+          # And the application login was given nothing in this database.
+          test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'ci_demo_app'")" = "0"
           echo "::endgroup::"
           echo "Full demo migration verified in the application image."
