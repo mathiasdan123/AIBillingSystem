@@ -150,6 +150,11 @@ jobs:
           set -euo pipefail
           PSQL="psql -h localhost -U postgres -v ON_ERROR_STOP=1 -At"
           image="tb-demo-push:production"
+          # The application starts in the demo environment only when APP_URL
+          # is its one approved demo address. That is configuration: nothing
+          # in this job connects to that host. Every probe and every database
+          # connection below goes to localhost.
+          demo_origin="https://demo.therapybillai.com"
           $PSQL -d postgres -c "CREATE ROLE ci_demo_migrator LOGIN PASSWORD 'ci-only-migrator'" \
                             -c "CREATE ROLE ci_demo_app LOGIN PASSWORD 'ci-only-app'" \
                             -c "CREATE DATABASE migrate_ok OWNER ci_demo_migrator" \
@@ -158,8 +163,8 @@ jobs:
             -e DEMO_ENVIRONMENT=true
             -e DEMO_DATABASE_HOST=localhost
             -e AI_PROVIDER=bedrock
-            -e APP_URL=https://demo.example.test
-            -e ALLOWED_ORIGINS=https://demo.example.test
+            -e APP_URL="$demo_origin"
+            -e ALLOWED_ORIGINS="$demo_origin"
             -e DEMO_LOGIN_ENABLED=false
             -e NODE_ENV=production
             -e SESSION_SECRET=ci-only-session-secret-0123456789abcdef
@@ -197,23 +202,52 @@ jobs:
           psql "${as_app}/migrate_ok" -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM patients"
           echo "::endgroup::"
 
-          echo "::group::the application starts with the limited login and refuses the migration login"
+          echo "::group::the application starts with the limited login"
           cid=$(docker run -d --network host "${demo_env[@]}" -e PORT=5055 -e DISABLE_SCHEDULER=1 \
             -e DATABASE_URL="${as_app}/migrate_ok" "$image")
           ok=""
           for _ in $(seq 1 60); do
             if curl -fsS http://localhost:5055/api/health >/dev/null 2>&1; then ok=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$cid")" != "true" ]; then break; fi
             sleep 1
           done
-          docker logs "$cid" 2>&1 | grep -E "Demo environment|FATAL" || true
+          docker logs "$cid" > "$RUNNER_TEMP/limited-login.log" 2>&1 || true
           docker rm -f "$cid" >/dev/null
-          test -n "$ok"
+          grep -E "Demo environment|FATAL" "$RUNNER_TEMP/limited-login.log" || true
+          if [ -z "$ok" ]; then
+            echo "The application did not become healthy under the limited login"; exit 1
+          fi
+          # Healthy for the right reasons: it passed its own demo checks, in order.
+          grep -qF "Demo environment configuration checks passed" "$RUNNER_TEMP/limited-login.log"
+          grep -qF "Demo environment database check passed" "$RUNNER_TEMP/limited-login.log"
+          grep -qF "Demo environment migration record, schema, reference data and database login checks passed" "$RUNNER_TEMP/limited-login.log"
+          if grep -q "FATAL" "$RUNNER_TEMP/limited-login.log"; then
+            echo "The application reported a fatal problem under the limited login"; exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::the application refuses the migration login, and for that reason"
           # Exit 1 is the application's own refusal; a timeout (124) would mean it started.
           code=0
           docker run --rm --network host "${demo_env[@]}" -e PORT=5056 -e DISABLE_SCHEDULER=1 \
-            -e DATABASE_URL="${as_migrator}/migrate_ok" "$image" timeout 60 node dist/index.js || code=$?
+            -e DATABASE_URL="${as_migrator}/migrate_ok" "$image" timeout 60 node dist/index.js \
+            > "$RUNNER_TEMP/migration-login.log" 2>&1 || code=$?
+          grep -E "Demo environment|FATAL" "$RUNNER_TEMP/migration-login.log" || true
           if [ "$code" != "1" ]; then
             echo "The application did not refuse the migration login (exit ${code})"; exit 1
+          fi
+          # Refused at the database login check, not earlier: the same
+          # configuration and the same database passed their checks first.
+          grep -qF "Demo environment configuration checks passed" "$RUNNER_TEMP/migration-login.log"
+          grep -qF "Demo environment database check passed" "$RUNNER_TEMP/migration-login.log"
+          if grep -qF "demo environment configuration refused" "$RUNNER_TEMP/migration-login.log"; then
+            echo "The application stopped on its configuration, not on the login"; exit 1
+          fi
+          grep -qF "FATAL: Demo environment: the database is not ready for the application" "$RUNNER_TEMP/migration-login.log"
+          grep -qF "the application login owns the database" "$RUNNER_TEMP/migration-login.log"
+          grep -qF "the application login can create objects in the public schema" "$RUNNER_TEMP/migration-login.log"
+          if grep -qF "database login checks passed" "$RUNNER_TEMP/migration-login.log"; then
+            echo "The application accepted the migration login"; exit 1
           fi
           echo "::endgroup::"
 
