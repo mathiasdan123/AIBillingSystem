@@ -115,7 +115,7 @@ vi.mock('../services/emailService', () => ({ sendEmail: vi.fn().mockResolvedValu
 vi.mock('../email', () => ({ isEmailConfigured: () => false }));
 vi.mock('../services/smsService', () => ({ sendSMS: vi.fn(), isSMSConfigured: () => false }));
 vi.mock('../services/phiEncryptionService', () => ({ decryptField: (v: any) => v }));
-vi.mock('../middleware/rate-limiter', () => ({ telehealthJoinLimiter: (_req: any, _res: any, next: any) => next() }));
+vi.mock('../middleware/rate-limiter', () => ({ telehealthJoinLimiter: (_req: any, _res: any, next: any) => next(), telehealthTokenLimiter: (_req: any, _res: any, next: any) => next() }));
 
 let caller: { sub: string; practiceId?: number | null; role: string; isPlatformAdmin: boolean };
 vi.mock('../replitAuth', () => ({

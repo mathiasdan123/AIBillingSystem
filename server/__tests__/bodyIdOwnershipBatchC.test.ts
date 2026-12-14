@@ -29,7 +29,7 @@ vi.mock('../storage', () => ({ storage: mockStorage }));
 vi.mock('../db', () => ({ db: {}, dbReady: Promise.resolve(), getDb: async () => ({}) }));
 vi.mock('../services/logger', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock('../services/timeTrackingService', () => mockTime);
-vi.mock('../middleware/rate-limiter', () => ({ telehealthJoinLimiter: (_r: any, _s: any, n: any) => n() }));
+vi.mock('../middleware/rate-limiter', () => ({ telehealthJoinLimiter: (_r: any, _s: any, n: any) => n(), telehealthTokenLimiter: (_r: any, _s: any, n: any) => n() }));
 vi.mock('../replitAuth', () => ({
   isAuthenticated: (req: any, _res: any, next: any) => {
     req.user = { claims: { sub: 'user-77' } };

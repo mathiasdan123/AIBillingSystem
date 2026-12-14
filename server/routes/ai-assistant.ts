@@ -114,6 +114,7 @@ const MUTATION_TOOLS = new Set<string>([
   'send_patient_portal_invite',
   'send_practice_link',
   'send_appointment_reminder',
+  'start_telehealth_visit',
   'submit_claim',
   'create_invoice',
   'send_patient_payment_link',
@@ -206,6 +207,8 @@ export function summarizeProposal(toolName: string, args: Record<string, any>): 
       return `Reschedule appointment ${args.appointmentId ?? ''} to ${args.newStartTime ?? 'a new time'}`.trim();
     case 'cancel_appointment':
       return `Cancel appointment ${args.appointmentId ?? ''}${args.reason ? ` (reason: ${args.reason})` : ''}`.trim();
+    case 'start_telehealth_visit':
+      return `Prepare the video visit for appointment ${args.appointmentId ?? ''}${args.markAsTelehealth ? ' (and mark it as telehealth)' : ''}`.trim();
     case 'check_in_appointment':
       return `Check in appointment ${args.appointmentId ?? ''}`.trim();
     case 'session_start':
@@ -1659,6 +1662,18 @@ const assistantTools: Anthropic.Tool[] = [
           enum: ['sms', 'email', 'both'],
           description: 'Which channel to use. Default "both" — sends via every channel for which the patient has contact info and the practice has configured.',
         },
+      },
+      required: ['appointmentId'],
+    },
+  },
+  {
+    name: 'start_telehealth_visit',
+    description: 'Start or rejoin a telehealth (video) visit for an appointment. Prepares the visit and returns the therapist\'s visit-page path (open it while signed in to start the call) and the family\'s join link. The family waits until the therapist starts. Only the appointment\'s therapist or a practice admin can use it. Never returns video credentials. Cloud recording is always off. Use when asked to start, open, join or rejoin a video visit.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        appointmentId: { type: 'number' as const, description: 'Appointment ID of the telehealth visit' },
+        markAsTelehealth: { type: 'boolean' as const, description: 'Set true to convert an in-person appointment to telehealth first (claims then bill place of service 10 with modifier 95). Default false.' },
       },
       required: ['appointmentId'],
     },
@@ -4766,6 +4781,28 @@ async function executeToolForPractice(
         });
       }
 
+      case 'start_telehealth_visit': {
+        const appointmentId = args.appointmentId as number | undefined;
+        if (!appointmentId) return JSON.stringify({ error: 'appointmentId is required.' });
+        if (!userId) return JSON.stringify({ error: 'A signed-in user is required to start a video visit.' });
+        try {
+          const { prepareTelehealthVisit } = await import('../services/telehealthVisit');
+          const visit = await prepareTelehealthVisit({
+            appointmentId, practiceId, userId, markAsTelehealth: args.markAsTelehealth === true,
+          });
+          return JSON.stringify({
+            success: true,
+            ...visit,
+            message: visit.action === 'rejoin'
+              ? 'The visit is already in progress. Open the visit page to rejoin.'
+              : 'The visit is ready. Open the visit page to start it; the family waits until you do.',
+            ...(visit.testDataOnly ? { notice: 'No BAA is in place with the video provider yet. Use test data only.' } : {}),
+          });
+        } catch (e) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : 'Could not prepare the video visit.' });
+        }
+      }
+
       case 'send_appointment_reminder': {
         const appointmentId = args.appointmentId as number | undefined;
         if (!appointmentId) return JSON.stringify({ error: 'appointmentId is required.' });
@@ -4794,6 +4831,8 @@ async function executeToolForPractice(
         const { sendEmail } = await import('../services/emailService');
         const { appointmentReminder } = await import('../services/emailTemplates');
         const { isEmailConfigured } = await import('../email');
+        const { reminderJoinUrl } = await import('../services/telehealthVisit');
+        const joinUrl = await reminderJoinUrl(appointment);
 
         const startTime = new Date(appointment.startTime);
         const appointmentTime = startTime.toLocaleTimeString('en-US', {
@@ -4815,6 +4854,7 @@ async function executeToolForPractice(
               appointmentDate: startTime,
               appointmentTime,
               providerName: undefined,
+              telehealthJoinUrl: joinUrl || undefined,
               practiceName,
               practiceAddress: practice?.address || undefined,
               practicePhone: practice?.phone || undefined,
@@ -4841,6 +4881,8 @@ async function executeToolForPractice(
               startTime,
               practiceName,
               practice?.phone || undefined,
+              undefined,
+              joinUrl,
             );
             smsSent = smsResult.success;
             if (!smsResult.success) errors.push(`SMS: ${smsResult.error || 'failed'}`);

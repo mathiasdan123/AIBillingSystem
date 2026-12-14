@@ -8,6 +8,7 @@
  * - Electronic remittance advice (835)
  */
 
+import { resolvePlaceOfService, resolveLineModifiers } from './telehealthBilling';
 import { payerFetch } from './payerHttp';
 import type { BenefitTier, NetworkTiers } from '@shared/schema';
 import logger from './logger';
@@ -564,6 +565,8 @@ export interface ClaimSubmission {
   claimId: string;
   totalAmount: number;
   placeOfService: string; // '11' = office, '12' = home, etc.
+  /** Billed as a video visit: the builder files POS 10 and adds modifier 95 to each line. */
+  isTelehealth?: boolean;
   dateOfService: string;
 
   // Patient info
@@ -1317,7 +1320,7 @@ export function build837P(claim: ClaimSubmission, testMode = false): any {
       claimFilingCode: 'CI',
       patientControlNumber: claim.claimId,
       claimChargeAmount: claim.totalAmount.toString(),
-      placeOfServiceCode: claim.placeOfService,
+      placeOfServiceCode: resolvePlaceOfService(claim.isTelehealth, claim.placeOfService),
       // '1' = original, '7' = replacement after a reopen-and-fix cycle so the
       // payer treats it as a correction, not a duplicate.
       claimFrequencyCode: claim.isResubmission ? '7' : '1',
@@ -1347,9 +1350,10 @@ export function build837P(claim: ClaimSubmission, testMode = false): any {
           // 'HC' = HCPCS/CPT qualifier.
           procedureIdentifier: 'HC',
           procedureCode: line.procedureCode,
-          ...(line.modifiers && line.modifiers.length > 0
-            ? { procedureModifiers: line.modifiers }
-            : {}),
+          ...(() => {
+            const modifiers = resolveLineModifiers(line.modifiers, claim.isTelehealth);
+            return modifiers.length > 0 ? { procedureModifiers: modifiers } : {};
+          })(),
           lineItemChargeAmount: line.amount.toString(),
           measurementUnit: 'UN',
           serviceUnitCount: line.units.toString(),

@@ -650,6 +650,7 @@ const CLAIM_PATCHABLE_FIELDS = new Set([
   'authorizationNumber',
   'holdReason',
   'billingOrder',
+  'isTelehealth',
 ]);
 
 router.patch('/:id', isAuthenticated, async (req: any, res) => {
@@ -1382,6 +1383,7 @@ router.post('/batch-submit', isAuthenticated, async (req: any, res) => {
             claimId: claim.claimNumber || `CLM${claim.id}`,
             totalAmount: parseFloat(claim.totalAmount as any) || 0,
             placeOfService: '11',
+            isTelehealth: !!(claim as any).isTelehealth,
             dateOfService: lineItems[0]?.dateOfService || new Date().toISOString().split('T')[0],
             patient: {
               firstName: patient.firstName,
@@ -1638,6 +1640,7 @@ router.get('/:id/preview-payload', isAuthenticated, async (req: any, res) => {
       claimId: claim.claimNumber || `CLM${claim.id}`,
       totalAmount: parseFloat(claim.totalAmount as any) || 0,
       placeOfService: '11',
+            isTelehealth: !!(claim as any).isTelehealth,
       dateOfService: lineItems[0]?.dateOfService || new Date().toISOString().split('T')[0],
       patient: {
         firstName: patient.firstName,
@@ -2041,6 +2044,7 @@ router.post('/:id/submit', isAuthenticated, async (req: any, res) => {
           claimId: claim.claimNumber || `CLM${claim.id}`,
           totalAmount: parseFloat(claim.totalAmount as any) || 0,
           placeOfService: '11',
+            isTelehealth: !!(claim as any).isTelehealth,
           dateOfService: lineItems[0]?.dateOfService || new Date().toISOString().split('T')[0],
           patient: {
             firstName: patient.firstName,

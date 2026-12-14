@@ -50,6 +50,8 @@ const emptyNewAppointment = () => ({
   // Minutes. String to match Select value contract; coerced to number on POST.
   durationMinutes: "45",
   notes: "",
+  // Video visit: family gets a join link in reminders; claims bill POS 10 + modifier 95.
+  isTelehealth: false,
   locationId: "",
   recurrencePattern: "none",
   recurrenceEndType: "occurrences",
@@ -457,6 +459,7 @@ export default function CalendarPage() {
       endTime: endDt.toISOString(),
       status: "scheduled",
       notes: newAppointment.notes || null,
+      isTelehealth: !!newAppointment.isTelehealth,
     };
 
     if (newAppointment.recurrencePattern !== "none") {
@@ -1056,6 +1059,16 @@ export default function CalendarPage() {
                   <div className="space-y-2">
                     <Label>Notes (optional)</Label>
                     <Input placeholder="Any special notes..." value={newAppointment.notes} onChange={(e) => setNewAppointment({ ...newAppointment, notes: e.target.value })} />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="new-appt-telehealth"
+                      type="checkbox"
+                      checked={!!newAppointment.isTelehealth}
+                      onChange={(e) => setNewAppointment({ ...newAppointment, isTelehealth: e.target.checked })}
+                      data-testid="checkbox-telehealth"
+                    />
+                    <Label htmlFor="new-appt-telehealth">Video visit (telehealth)</Label>
                   </div>
                   <div className="space-y-2">
                     <Label>Repeats</Label>
@@ -1743,6 +1756,16 @@ export default function CalendarPage() {
                 const canCheckOut = !isCancelled && a.checkedInAt && !a.checkedOutAt;
                 return (
                   <>
+                    {a.isTelehealth && !isCancelled && (
+                      <Button
+                        size="lg"
+                        className="w-full text-base"
+                        onClick={() => { setShowApptActionsDialog(false); setLocation(`/telehealth/visit/${selectedAppointment.id}`); }}
+                        data-testid="button-actions-start-video"
+                      >
+                        Start video visit
+                      </Button>
+                    )}
                     {canCheckIn && (
                       <Button
                         size="lg"

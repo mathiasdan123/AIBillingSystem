@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import ZoomVisit from "@/components/telehealth/ZoomVisit";
 import {
   Video,
   Loader2,
@@ -44,6 +45,8 @@ export default function TelehealthJoinPage() {
   const [isInWaitingRoom, setIsInWaitingRoom] = useState(false);
   const [micEnabled, setMicEnabled] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(true);
+  const [zoom, setZoom] = useState<{ token: string; sessionName: string; userName: string } | null>(null);
+  const [left, setLeft] = useState(false);
 
   // If code is in URL, auto-lookup
   useEffect(() => {
@@ -118,6 +121,26 @@ export default function TelehealthJoinPage() {
     }
   };
 
+  // The server only issues the family's token once the therapist has started.
+  const joinVideo = async () => {
+    if (!accessCode) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/public/telehealth/zoom-token/${accessCode}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.message || "Could not join the video visit.");
+        return;
+      }
+      setZoom({ token: data.token, sessionName: data.sessionName, userName: data.userName });
+    } catch {
+      setError("Failed to connect. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const formatTime = (dateStr: string) => {
     return new Date(dateStr).toLocaleTimeString("en-US", {
       hour: "numeric",
@@ -132,6 +155,32 @@ export default function TelehealthJoinPage() {
       day: "numeric",
     });
   };
+
+  if (zoom) {
+    return (
+      <div className="min-h-screen p-2">
+        <ZoomVisit
+          token={zoom.token}
+          sessionName={zoom.sessionName}
+          userName={zoom.userName}
+          onClosed={() => { setZoom(null); setLeft(true); setIsInWaitingRoom(false); }}
+        />
+      </div>
+    );
+  }
+
+  if (left) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <Card className="max-w-md w-full">
+          <CardHeader className="text-center">
+            <CardTitle>You have left the visit</CardTitle>
+            <CardDescription>You can close this page. To rejoin, open your link again.</CardDescription>
+          </CardHeader>
+        </Card>
+      </div>
+    );
+  }
 
   // Waiting Room View
   if (isInWaitingRoom && sessionInfo) {
@@ -210,15 +259,19 @@ export default function TelehealthJoinPage() {
               </div>
             </div>
 
+            {error && (
+              <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-600">{error}</p>
+            )}
+
             {sessionStatus?.status === "in_progress" && sessionStatus?.therapistJoined && (
-              <Button className="w-full" size="lg">
+              <Button className="w-full" size="lg" onClick={joinVideo} disabled={loading}>
                 <Video className="mr-2 h-5 w-5" />
                 Join Session Now
               </Button>
             )}
 
             <p className="text-xs text-center text-muted-foreground">
-              Please keep this page open. You'll be notified when your session begins.
+              Please keep this page open. The Join button appears when your provider starts the visit.
             </p>
           </CardContent>
         </Card>
@@ -275,7 +328,7 @@ export default function TelehealthJoinPage() {
 
             <p className="text-xs text-center text-muted-foreground">
               By joining, you agree to participate in this telehealth session.
-              Your session may be recorded with your consent.
+              The session is not recorded.
             </p>
           </CardContent>
         </Card>
@@ -302,9 +355,9 @@ export default function TelehealthJoinPage() {
             <Input
               value={accessCode}
               onChange={(e) => setAccessCode(e.target.value.toUpperCase())}
-              placeholder="Enter your 6-character code"
+              placeholder="Enter your 8-character code"
               className="text-center text-2xl font-mono tracking-widest"
-              maxLength={6}
+              maxLength={8}
             />
           </div>
 
@@ -319,7 +372,7 @@ export default function TelehealthJoinPage() {
             className="w-full"
             size="lg"
             onClick={() => lookupSession(accessCode)}
-            disabled={loading || accessCode.length < 6}
+            disabled={loading || accessCode.length < 8}
           >
             {loading ? (
               <Loader2 className="mr-2 h-5 w-5 animate-spin" />

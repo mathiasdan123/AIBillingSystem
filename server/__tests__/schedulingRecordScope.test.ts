@@ -93,6 +93,7 @@ vi.mock('../services/cacheService', () => ({
 }));
 vi.mock('../middleware/rate-limiter', () => ({
   telehealthJoinLimiter: (_req: any, _res: any, next: any) => next(),
+  telehealthTokenLimiter: (_req: any, _res: any, next: any) => next(),
 }));
 vi.mock('../replitAuth', () => ({
   isAuthenticated: (req: any, _res: any, next: any) => {

@@ -257,6 +257,8 @@ export const createAppointmentSchema = z.object({
   // Minutes. Bounded to avoid silly inputs without being so tight it blocks
   // long evals; the broader 8-hour cap is enforced via the refine below.
   durationMinutes: z.number().int().min(5).max(480).optional().nullable(),
+  // Video visit: the family gets a join link in reminders; claims bill POS 10 + modifier 95.
+  isTelehealth: z.boolean().optional(),
 }).refine(
   (data) => new Date(data.startTime) < new Date(data.endTime),
   { message: 'End time must be after start time', path: ['endTime'] }
@@ -294,6 +296,7 @@ export const updateAppointmentSchema = z.object({
     .transform((val) => typeof val === 'string' ? val : val.toISOString())
     .optional(),
   status: z.enum(['scheduled', 'completed', 'cancelled', 'no_show']).optional(),
+  isTelehealth: z.boolean().optional(),
   notes: z.string()
     .max(2000, 'Notes must be 2000 characters or less')
     .transform((s) => s.trim())

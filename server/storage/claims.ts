@@ -1,5 +1,7 @@
 import {
   claims,
+  appointments,
+  treatmentSessions,
   claimLineItems,
   claimFollowUps,
   recoveryEvents,
@@ -47,10 +49,51 @@ import { eq, desc, and, or, gte, lte, isNull, inArray, sql, count, sum, ilike, t
 import { stripImmutable } from "../utils/sanitizeUpdate";
 import { claimCohortAggregates } from "./claimCohort";
 import { cache, CacheKeys } from "../services/cacheService";
+import { getBusinessTimeZone, zonedDateString } from "../utils/timezone";
 
 // ==================== CLAIMS ====================
 
+/**
+ * Was the visit behind this treatment session a telehealth appointment?
+ *
+ * Treatment sessions carry no appointment id, so the match is the patient's
+ * non-cancelled telehealth appointment with the same therapist on the same
+ * calendar day (practice time zone). Any failure reads as "not telehealth":
+ * a claim is never held up, and a biller can still set the flag by hand.
+ */
+export async function sessionWasTelehealth(sessionId: number): Promise<boolean> {
+  try {
+    const [session] = await db.select().from(treatmentSessions).where(eq(treatmentSessions.id, sessionId));
+    if (!session?.sessionDate) return false;
+    const day = String(session.sessionDate).slice(0, 10);
+    const dayMs = Date.parse(`${day}T12:00:00Z`);
+    if (Number.isNaN(dayMs)) return false;
+    const candidates = await db
+      .select()
+      .from(appointments)
+      .where(and(
+        eq(appointments.practiceId, session.practiceId),
+        eq(appointments.patientId, session.patientId),
+        eq(appointments.isTelehealth, true),
+        gte(appointments.startTime, new Date(dayMs - 36 * 3600_000)),
+        lte(appointments.startTime, new Date(dayMs + 36 * 3600_000)),
+      ));
+    const tz = getBusinessTimeZone();
+    return candidates.some((a: any) =>
+      a.status !== 'cancelled' &&
+      (!a.therapistId || a.therapistId === session.therapistId) &&
+      zonedDateString(new Date(a.startTime), tz) === day);
+  } catch {
+    return false;
+  }
+}
+
 export async function createClaim(claim: InsertClaim): Promise<Claim> {
+  // Every claim-creation path funnels through here, so the telehealth flag is
+  // derived once: an explicit value wins, otherwise it follows the session's visit.
+  if (claim.isTelehealth === undefined && claim.sessionId) {
+    claim = { ...claim, isTelehealth: await sessionWasTelehealth(claim.sessionId) };
+  }
   const [newClaim] = await db
     .insert(claims)
     .values(claim)
