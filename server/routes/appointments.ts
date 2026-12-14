@@ -359,6 +359,75 @@ router.patch('/:id', isAuthenticated, async (req: any, res) => {
   }
 });
 
+// Reschedule appointment: move it to a new start time, keeping its length.
+// A dedicated route rather than the generic PATCH so the rules live on the
+// server: only an appointment that has not started can move, the new time
+// must be a real one, and a clash with the same therapist's other
+// appointments is answered with 409 until the caller confirms it.
+router.post('/:id/reschedule', isAuthenticated, async (req: any, res) => {
+  try {
+    // The /:id guard above has already confirmed the appointment exists and
+    // belongs to the caller's practice.
+    const existing = req.appointment ?? await storage.getAppointment(parseInt(req.params.id, 10));
+    if (!existing) return res.status(404).json({ message: 'Appointment not found' });
+
+    if (existing.status === 'cancelled') {
+      return res.status(400).json({ message: 'A cancelled appointment cannot be rescheduled. Schedule a new one instead.' });
+    }
+    if (existing.checkedInAt || existing.checkedOutAt || existing.sessionStartedAt || existing.status === 'completed') {
+      return res.status(400).json({ message: 'This appointment has already started and cannot be rescheduled.' });
+    }
+
+    const { startTime, confirmOverlap } = req.body ?? {};
+    const newStart = typeof startTime === 'string' ? new Date(startTime) : new Date(NaN);
+    if (Number.isNaN(newStart.getTime())) {
+      return res.status(400).json({ message: 'A valid new date and time is required' });
+    }
+    const oldStart = new Date(existing.startTime);
+    const oldEnd = new Date(existing.endTime);
+    const lengthMs = Math.max(oldEnd.getTime() - oldStart.getTime(), 15 * 60_000);
+    const newEnd = new Date(newStart.getTime() + lengthMs);
+    if (newStart.getTime() === oldStart.getTime()) {
+      return res.status(400).json({ message: 'That is the time the appointment is already at' });
+    }
+
+    // Same therapist, another live appointment, overlapping the new slot.
+    // Scheduling does not forbid double-booking, so this asks rather than refuses.
+    if (existing.therapistId && confirmOverlap !== true) {
+      const nearby = await storage.getAppointmentsByDateRange(
+        existing.practiceId,
+        new Date(newStart.getTime() - 24 * 60 * 60_000),
+        newEnd,
+      );
+      const clash = nearby.find((other: any) =>
+        other.id !== existing.id
+        && other.therapistId === existing.therapistId
+        && other.status !== 'cancelled'
+        && new Date(other.startTime).getTime() < newEnd.getTime()
+        && new Date(other.endTime).getTime() > newStart.getTime());
+      if (clash) {
+        return res.status(409).json({
+          code: 'appointment_overlap',
+          message: 'This therapist already has an appointment at that time.',
+        });
+      }
+    }
+
+    const updated = await storage.updateAppointment(existing.id, {
+      startTime: newStart,
+      endTime: newEnd,
+      // The reminder that went out, if any, named the old time.
+      reminderSent: false,
+      reminderSentAt: null,
+    } as any);
+    logger.info('Appointment rescheduled', { appointmentId: existing.id, practiceId: existing.practiceId });
+    res.json(updated);
+  } catch (error) {
+    logger.error('Error rescheduling appointment', { error: error instanceof Error ? error.message : String(error) });
+    res.status(500).json({ message: 'Failed to reschedule appointment' });
+  }
+});
+
 // Cancel appointment
 router.post('/:id/cancel', isAuthenticated, async (req: any, res) => {
   try {
