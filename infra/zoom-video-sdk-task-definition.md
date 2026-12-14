@@ -18,6 +18,12 @@ Checked read-only against revision 23 on 2026-12-14:
 Same shape as the existing secrets: a Secrets Manager ARN, with `:KEY::` to
 select one JSON key.
 
+**Key-name mismatch to know about.** The stored secret's keys are
+`ZOOM_VIDEO_SDK_KEY` and `ZOOM_VIDEO_SECRET` (no `_SDK_`). The container env
+var the app reads is still `ZOOM_VIDEO_SDK_SECRET`, so the second entry maps
+the secret's `ZOOM_VIDEO_SECRET` key onto that name. Either keep this mapping
+or rename the key in AWS and change the `valueFrom` suffix to match.
+
 ```json
 [
   {
@@ -26,7 +32,7 @@ select one JSON key.
   },
   {
     "name": "ZOOM_VIDEO_SDK_SECRET",
-    "valueFrom": "arn:aws:secretsmanager:us-east-1:773320320189:secret:therapybill/zoom-video-sdk-yntrtQ:ZOOM_VIDEO_SDK_SECRET::"
+    "valueFrom": "arn:aws:secretsmanager:us-east-1:773320320189:secret:therapybill/zoom-video-sdk-yntrtQ:ZOOM_VIDEO_SECRET::"
   }
 ]
 ```
@@ -42,7 +48,7 @@ get video tokens in production (only the demo practice can).
    missing JSON key makes ECS fail to start the task, which during a rolling
    deploy is an outage rather than a dark feature:
    `aws secretsmanager get-secret-value --secret-id therapybill/zoom-video-sdk --region us-east-1 --query SecretString --output text | jq 'keys'`
-   (expect `ZOOM_VIDEO_SDK_KEY` and `ZOOM_VIDEO_SDK_SECRET`).
+   (expect `ZOOM_VIDEO_SDK_KEY` and `ZOOM_VIDEO_SECRET`).
 3. Merge the PR. The deploy's `db:push` adds the two additive columns
    (`appointments.is_telehealth`, `claims.is_telehealth`) before the rollout.
 4. Point the service at the new revision (the pipeline's force-new-deployment
