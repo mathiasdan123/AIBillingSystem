@@ -779,8 +779,8 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     expect((await state()).run).not.toBe(first.run);
 
     // 2. A required reference-data step fails after the push succeeded (on a fresh database: the last one is held).
-    await freshDatabase('marker_seed'); Outside the
-    //    migration that error is logged and passed over; here it stops the run.
+    // Outside the migration that error is logged and passed over; here it stops the run.
+    await freshDatabase('marker_seed');
     await asOwner("DELETE FROM icd10_codes WHERE id = (SELECT min(id) FROM icd10_codes)");
     await asOwner(`CREATE FUNCTION public.refuse_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic seed failure'; END $$`);
     await asOwner('CREATE TRIGGER refuse_rows BEFORE INSERT ON icd10_codes FOR EACH ROW EXECUTE FUNCTION public.refuse_rows()');
