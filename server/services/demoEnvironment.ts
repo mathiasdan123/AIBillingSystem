@@ -820,7 +820,7 @@ async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[], control: D
         if (!groupAlive()) { clearInterval(poll); finish(exitCode === 0 ? 1 : exitCode); }
         else if (Date.now() - started > termGraceMs + confirmMs) { clearInterval(poll); finish('uncertain'); }
       }, 100);
-      poll.unref();
+      // Not unref'd: this confirmation keeps the process alive until it settles. It is bounded: it clears itself at the deadline above.
     };
     child.on('error', () => { exitCode = 127; if (!control.signal.aborted) finish(127); });
     child.on('exit', (code) => {

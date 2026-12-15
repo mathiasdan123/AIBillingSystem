@@ -170,13 +170,23 @@ export async function runDemoMigration(
 }
 
 async function main(): Promise<void> {
+  // Not-successful is the default, set before any migration work is awaited: if
+  // the event loop empties while this is still waiting (a lost connection with
+  // nothing else keeping the process alive), Node ends the process with this
+  // status, not 0.
+  process.exitCode = 1;
   const problems = await runDemoMigration();
   if (problems.length > 0) {
     console.error('FATAL: demo migration stopped:');
     problems.forEach((problem) => console.error(`  - ${problem}`));
-    process.exit(demoMigrationExitCode(problems));
+    process.exitCode = demoMigrationExitCode(problems);
+    process.exit(process.exitCode);
   }
+  // No problems means runGuardedDemoMigration saw every phase finish: the last
+  // step recorded this run as complete, the lock was still held, and this run's
+  // own retry hold was released. Only then is the status 0.
   console.log('✓ Demo migration complete: schema, reference data and application login privileges are in place');
+  process.exitCode = 0;
   process.exit(0);
 }
 
