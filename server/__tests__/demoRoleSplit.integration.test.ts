@@ -470,7 +470,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     // The application did not put anything back.
     expect(await scalar(admin(database), 'SELECT (SELECT count(*) FROM insurances)::int + (SELECT count(*) FROM payer_crosswalk)::int AS n')).toBe(0);
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
 
     // Schema missing: a demo-only table, then the sessions table.
     await asOwner('DROP TABLE demo_ops.ai_daily_usage');
@@ -482,7 +482,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     await refusedWith(runtimeEnv, /required table public\.sessions is missing/, 'sessions table missing');
     expect(await scalar(admin(database), "SELECT (to_regclass('public.sessions') IS NULL)::int AS n")).toBe(1);
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
 
     // A table added without the grants (a push with no second half).
     await asOwner('CREATE TABLE public.added_without_grants (id int)');
@@ -501,7 +501,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     await refusedWith(runtimeEnv, /TRUNCATE, REFERENCES or TRIGGER/, 'TRUNCATE');
     // The next migration run puts the login back to exactly what it should hold.
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
   }, 900_000);
 
   // ------------------------------------------------------------------
@@ -637,32 +637,47 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
       },
       finalize: async () => { reached = true; return []; },
     });
-    expect(overtaken).toEqual(['Demo environment: another migration started while this one was running. This one is not complete']);
+    // The run's own retry hold stays: it was overtaken, and nothing shows that what it started has stopped.
+    expect(overtaken).toHaveLength(2);
+    expect(overtaken[0]).toBe('Demo environment: another migration started while this one was running. This one is not complete');
+    expect(overtaken[1]).toMatch(/retry hold for this run is still in place/);
     expect(reached).toBe(false);
     expect((await state()).status).toBe('in_progress');
+    // A retry on this database is refused by the hold (exit 76) and changes nothing.
+    const before = await state();
+    const refusedRetry = await migrate(database);
+    expect(refusedRetry.code, refusedRetry.output).toBe(76);
+    expect(await state()).toEqual(before);
 
-    // The packaged command, overtaken the same way: non-zero, not complete, and the application refuses.
-    const packaged = await migrateWithStandIn(database, 'overtake');
+    // The packaged command, overtaken the same way, on a database of its own (a held database is discarded, not retried):
+    // non-zero, not complete, and the application refuses.
+    const stateOf = async (db: string) => (await rowsOf(admin(db), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
+    const overtakeDb = await createDatabase('own_run_overtake');
+    expect((await migrate(overtakeDb)).code).toBe(0);
+    const packaged = await migrateWithStandIn(overtakeDb, 'overtake');
     expect(packaged.code).toBe(1);
     expect(packaged.output).toMatch(/another migration started while this one was running/);
     expect(packaged.output).not.toMatch(/Demo migration complete/);
-    const left = await state();
+    const left = await stateOf(overtakeDb);
     expect(left.status).toBe('in_progress');
     expect(left.run).not.toBe(standInSaw(packaged.output).run);
-    const started = await start(demoEnv(asRuntime(database)));
+    const started = await start(demoEnv(asRuntime(overtakeDb)));
     expect(started.healthy).toBe(false);
-    expect(started.output).toMatch(/the last migration did not finish/);
+    expect(started.output).toMatch(/retry hold that has not been released/);
 
     // Its connection, and so its lock, lost during the push: it stops and records nothing.
-    const lost = await migrateWithStandIn(database, 'kill');
-    expect(lost.code).toBe(1);
+    const lostDb = await createDatabase('own_run_lost');
+    expect((await migrate(lostDb)).code).toBe(0);
+    const lost = await migrateWithStandIn(lostDb, 'kill');
+    expect([1, 75]).toContain(lost.code);
     expect(lost.output).toMatch(/could not be completed|lost its hold/);
     expect(lost.output).not.toMatch(/Demo migration complete/);
-    expect((await state()).status).toBe('in_progress');
-
-    // A clean retry finishes.
-    expect((await migrate(database)).code).toBe(0);
-    expect((await state()).status).toBe('complete');
+    expect((await stateOf(lostDb)).status).toBe('in_progress');
+    // Neither database can be retried; a fresh database migrates cleanly.
+    expect((await migrate(lostDb)).code).toBe(76);
+    const cleanDb = await createDatabase('own_run_clean');
+    expect((await migrate(cleanDb)).code).toBe(0);
+    expect((await stateOf(cleanDb)).status).toBe('complete');
   }, 600_000);
 
   it('the earlier success is withdrawn before any statement that creates or changes anything, the demo-only tables included', async () => {
@@ -695,8 +710,10 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
       // The demo-only tables' own statements were among them.
       expect(seen.some((row) => row.tag === 'CREATE SCHEMA')).toBe(true);
       expect(seen.some((row) => row.tag === 'CREATE TABLE')).toBe(true);
-      // Not one of them started while the record still said complete.
-      expect(seen.filter((row) => row.status !== 'in_progress')).toEqual([]);
+      // The only statements that started while the record still said complete are the retry hold's own
+      // (schema, table, index: recorded before anything else is changed). Every other one started after the withdrawal.
+      const early = seen.filter((row) => row.status !== 'in_progress').map((row) => `${row.tag}:${row.status}:${row.n}`).sort();
+      expect(early).toEqual(['CREATE INDEX:complete:1', 'CREATE SCHEMA:complete:1', 'CREATE TABLE:complete:1']);
       expect(await scalar(admin(database), "SELECT count(*)::int AS n FROM demo_ops.migration_state WHERE status = 'complete'")).toBe(1);
     } finally {
       await withClient(admin(database), (client) => client.query('DROP EVENT TRIGGER IF EXISTS ddl_probe_start'));
@@ -716,12 +733,12 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
   }, 400_000);
 
   it('a failure at each later phase leaves the migration unfinished; the application refuses until a clean retry', async () => {
-    const database = await createDatabase('marker');
-    const runtimeEnv = demoEnv(asRuntime(database));
+    let database = await createDatabase('marker');
+    const runtimeEnv = () => demoEnv(asRuntime(database));
     const state = async () => (await rowsOf(admin(database), 'SELECT status, fingerprint IS NOT NULL AS fp, catalog_digest IS NOT NULL AS dg, completed_at IS NOT NULL AS done, run_id::text AS run FROM demo_ops.migration_state'))[0];
     const asOwner = (sql: string) => withClient(asMigration(database), (client) => client.query(sql));
     const refused = async (pattern: RegExp, label: string) => {
-      const started = await start(runtimeEnv);
+      const started = await start(runtimeEnv());
       expect(started.healthy, label).toBe(false);
       expect(started.exitCode, `${label}: ${started.output}`).toBe(1);
       expect(started.output, label).toMatch(pattern);
@@ -730,14 +747,22 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
       expect(result.code, `${label}: ${result.output}`).toBe(1);
       expect(result.output, label).not.toMatch(/Demo migration complete/);
       expect(await state(), label).toMatchObject({ status: 'in_progress', fp: false, dg: false, done: false });
-      await refused(/the last migration did not finish/, label);
+      await refused(/retry hold that has not been released/, label);
+      // The hold is what stops a retry on this database (exit 76); it is discarded, not retried.
+      const retry = await migrate(database);
+      expect(retry.code, `${label}: ${retry.output}`).toBe(76);
+    };
+    const freshDatabase = async (label: string) => {
+      database = await createDatabase(label);
+      expect((await migrate(database)).code).toBe(0);
+      return state();
     };
 
     // A finished migration: recorded complete, and the application starts.
     expect((await migrate(database)).code).toBe(0);
     const first = await state();
     expect(first).toMatchObject({ status: 'complete', fp: true, dg: true, done: true });
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
 
     // A refusal BEFORE anything is changed leaves the record as it was: nothing was touched.
     const early = await migrate(database, { DEMO_RUNTIME_DATABASE_ROLE: `missing_${RUN_ID}` });
@@ -753,7 +778,8 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     await unfinished(brokenPush, 'push failed');
     expect((await state()).run).not.toBe(first.run);
 
-    // 2. A required reference-data step fails after the push succeeded. Outside the
+    // 2. A required reference-data step fails after the push succeeded (on a fresh database: the last one is held).
+    await freshDatabase('marker_seed'); Outside the
     //    migration that error is logged and passed over; here it stops the run.
     await asOwner("DELETE FROM icd10_codes WHERE id = (SELECT min(id) FROM icd10_codes)");
     await asOwner(`CREATE FUNCTION public.refuse_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic seed failure'; END $$`);
@@ -767,44 +793,45 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
 
     // 3. It stops at the read-back: everything ran, but what was verified is not right
     //    (a table the access list does not know). Nothing is recorded as complete.
+    await freshDatabase('marker_verify');
     await asOwner('CREATE TABLE demo_ops.not_in_the_list (id int)');
     const brokenVerify = await migrate(database);
     expect(brokenVerify.output).toMatch(/After the migration: table demo_ops\.not_in_the_list exists but is not in the application's access list/);
     await unfinished(brokenVerify, 'read-back failed');
     await asOwner('DROP TABLE demo_ops.not_in_the_list');
 
-    // 4. A clean retry: complete again, under a new run, and the application starts.
-    const retry = await migrate(database);
-    expect(retry.code, retry.output).toBe(0);
-    const again = await state();
+    // 4. A fresh database migrates cleanly: complete, and the application starts.
+    const again = await freshDatabase('marker_clean');
     expect(again).toMatchObject({ status: 'complete', fp: true, dg: true, done: true });
     expect(again.run).not.toBe(first.run);
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
 
-    // 5. The guarded push on its own withdraws the success and never restores it.
+    // 5. The guarded push on its own withdraws the success, never restores it, and leaves its hold.
     const pushOnly = await runIn(layout, ['npm', 'run', 'db:push:demo', '--', '--force'], migrationEnv(database));
-    expect(pushOnly.code, pushOnly.output).toBe(0);
-    expect(pushOnly.output).toMatch(/not complete until/);
+    expect(pushOnly.code, pushOnly.output).toBe(1);
+    expect(pushOnly.output).toMatch(/retry hold for this run is still in place/);
     expect(await state()).toMatchObject({ status: 'in_progress', fp: false, done: false });
-    await refused(/the last migration did not finish/, 'push only');
-    expect((await migrate(database)).code).toBe(0);
+    await refused(/retry hold that has not been released/, 'push only');
+    expect((await migrate(database)).code).toBe(76);
 
     // 6. A record that says complete is still not enough if it is for another build's
     //    expectations, or if tables or columns changed after it was written.
+    await freshDatabase('marker_proof');
+
     await asOwner("UPDATE demo_ops.migration_state SET fingerprint = repeat('0', 64)");
     await refused(/was not the one this build expects/, 'other fingerprint');
     expect((await migrate(database)).code).toBe(0);
     await asOwner('ALTER TABLE patients ADD COLUMN added_after_the_fact text');
     await refused(/tables or columns have changed since the last finished migration/, 'changed after completion');
     await asOwner('ALTER TABLE patients DROP COLUMN added_after_the_fact');
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
     // No record at all (the table emptied, then dropped).
     await asOwner('DELETE FROM demo_ops.migration_state');
     await refused(/no migration has been recorded/, 'no record');
     await asOwner('DROP TABLE demo_ops.migration_state');
     await refused(/required table demo_ops\.migration_state is missing/, 'no record table');
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv)).healthy).toBe(true);
+    expect((await start(runtimeEnv())).healthy).toBe(true);
   }, 1_500_000);
 
   it('the read-back names expected tables and columns that are not there', async () => {
@@ -824,8 +851,11 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
 
   it('the migration refuses, changing and granting nothing, in each of these cases', async () => {
     const database = await createDatabase('refusals');
-    // Schema present, migration never finished.
-    expect((await runIn(layout, ['npm', 'run', 'db:push:demo', '--', '--force'], migrationEnv(database))).code).toBe(0);
+    // Schema present, migration never finished: a finished migration whose record is put back to "in progress".
+    // The earlier run's own hold is released, so the refusals below are reached; an open hold would refuse first.
+    expect((await migrate(database)).code).toBe(0);
+    await withClient(admin(database), (client) => client.query(
+      "UPDATE demo_ops.migration_state SET status = 'in_progress', fingerprint = NULL, catalog_digest = NULL, completed_at = NULL"));
     const record = async () => (await rowsOf(admin(database), 'SELECT status, run_id::text AS run FROM demo_ops.migration_state'))[0];
     const before = await record();
     expect(before.status).toBe('in_progress');

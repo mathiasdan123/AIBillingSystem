@@ -752,9 +752,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const result = await guard(demoEnv(url));
       expect(result.code, result.output).toBe(0);
       expect(result.output).toMatch(/Demo pre-migration check passed/);
-      // Its last step: the nightly reset's ledger, outside the public schema.
-      expect(await ledgerPresent(url)).toBe(1);
-      expect(await aiUsagePresent(url)).toBe(1);
+      // A check on its own writes nothing: no ledger, no hold, no schema.
+      expect(await ledgerPresent(url)).toBe(0);
+      expect(await aiUsagePresent(url)).toBe(0);
       expect(await publicTableCount(url)).toBe(0);
     }, 120_000);
 
@@ -824,9 +824,11 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         const url = await createDatabase('packaged_ok', { schema: false });
         expect(await publicTableCount(url)).toBe(0);
 
+        // The push applies the schema but records no success: it ends with its retry hold in place (exit 1).
         const first = await runPackaged(demoEnv(url));
-        expect(first.code, first.output).toBe(0);
+        expect(first.code, first.output).toBe(1);
         expect(first.output).toMatch(/Demo pre-migration check passed/);
+        expect(first.output).toMatch(/retry hold for this run is still in place/);
 
         const expectedTables = schemaStatements.filter((statement) => /^CREATE TABLE /i.test(statement)).length;
         expect(expectedTables).toBeGreaterThan(50);
@@ -848,9 +850,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         ).toBe('id,reset_date,status,removed_at,removed_rows,completed_at,seeded_practice_ref,recovery_attempts,last_failure');
         await withClient(url, (client) => client.query("INSERT INTO demo_ops.reset_runs (reset_date, status, removed_at) VALUES ('2027-01-05', 'completed', now())"));
 
-        // The same command against the now-initialized database (every later deploy).
+        // The same command against the now-held database: refused (exit 76), nothing changed.
         const second = await runPackaged(demoEnv(url));
-        expect(second.code, second.output).toBe(0);
+        expect(second.code, second.output).toBe(76);
         expect(await publicTableCount(url)).toBe(expectedTables);
         // The ledger and what it records survive a later push.
         expect(await scalar(url, 'SELECT count(*)::int AS n FROM demo_ops.reset_runs')).toBe(1);
