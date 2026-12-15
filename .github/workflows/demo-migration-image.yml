@@ -110,9 +110,16 @@ jobs:
 
             echo "::group::${target}: empty database -> schema exists"
             test "$(tables "$ok_db")" = "0"
+            # The push applies the schema but records no success, so the run
+            # ends with its hold in place and reports "not complete" (exit 1,
+            # not 75 and not 76). Only a full migration releases its own hold.
+            code=0
             docker run --rm --network host "${demo_env[@]}" \
               -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${ok_db}" \
-              "$image" npm run db:push:demo -- --force
+              "$image" npm run db:push:demo -- --force || code=$?
+            if [ "$code" != "1" ]; then
+              echo "The first push-only run did not end as 'applied, hold stays' (exit ${code})"; exit 1
+            fi
             created="$(tables "$ok_db")"
             echo "tables created: ${created}"
             test "$created" -gt 50
