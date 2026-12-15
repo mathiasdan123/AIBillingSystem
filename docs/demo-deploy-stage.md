@@ -63,6 +63,17 @@ already had. A failed, cancelled or stale demo stage promotes nothing.
 The production task definition is not registered, replaced or selected by
 revision at any point.
 
+## Retry hold and first rollout
+
+A migration run records a **retry hold** in the database before it changes
+anything else, and later runs refuse to write while one is open. Only
+verified success or a signed attestation from a registered release authority
+(none registered: release is disabled) ends it:
+[demo-migration-hold.md](demo-migration-hold.md). The first time a build
+with the traffic gate reaches the demo environment, follow
+[demo-first-rollout-checklist.md](demo-first-rollout-checklist.md). The
+pipeline does not check routing; that checklist is a person's.
+
 ## Two database logins
 
 The demo database is reached with two logins.

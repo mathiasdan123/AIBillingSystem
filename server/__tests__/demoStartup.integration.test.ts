@@ -300,6 +300,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
   const demoEnv = (databaseUrl: string) => ({
     ...baseEnv(databaseUrl),
     DEMO_ENVIRONMENT: 'true',
+    // One build ID for the migration and every start: the recorded success is
+    // for exactly this build, and the traffic gate stays closed for 'unknown'.
+    RELEASE_SHA: 'synthetic-build-0001',
     DEMO_DATABASE_HOST: adminHost,
     APP_URL: 'https://demo.therapybillai.com',
     ALLOWED_ORIGINS: 'https://demo.therapybillai.com',

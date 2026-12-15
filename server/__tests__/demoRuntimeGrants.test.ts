@@ -126,11 +126,12 @@ describe('demo application login: the table access list', () => {
     expect(inCode).toEqual(listed);
   });
 
-  it('the demo-only tables: rows added and changed, never removed; the migration record read only', () => {
+  it('the demo-only tables: rows added and changed, never removed; the migration record and the retry holds read only', () => {
     expect(DEMO_RUNTIME_OPS_ACCESS).toEqual({
       'demo_ops.reset_runs': 'arw',
       'demo_ops.ai_daily_usage': 'arw',
       'demo_ops.migration_state': 'r',
+      'demo_ops.migration_holds': 'r',
     });
   });
 

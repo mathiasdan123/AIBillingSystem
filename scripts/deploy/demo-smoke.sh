@@ -68,6 +68,10 @@ release=$(jq -r '.release // ""' "$body" 2>/dev/null)
 if [ "$mode" = "deploy" ]; then
   if [ "$release" = "$EXPECTED_SHA" ]; then ok "runs the commit this run built"; else bad "does not run the commit this run built"; fi
 fi
+# The task itself says traffic is open only if the database records a
+# finished migration for this very build. A healthy answer without it, or an
+# answer from a task that predates the field, does not count.
+if [ "$(jq -r '.demoTraffic // ""' "$body" 2>/dev/null)" = "open" ]; then ok "traffic is open for this build"; else bad "traffic is not open for this build"; fi
 if [ "$(jq -r '.environment // ""' "$body" 2>/dev/null)" = "demo" ] && [ "$(jq -r '.demo // false' "$body" 2>/dev/null)" = "true" ]; then
   ok "reports itself as the demo environment"
 else

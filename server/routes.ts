@@ -60,6 +60,7 @@ import logger from "./services/logger";
 import { cache } from "./services/cacheService";
 import { getRedisClient, isRedisReady } from "./services/redisClient";
 import { environmentLabel, isDemoEnvironment } from "./services/demoEnvironment";
+import { createRuntimeDemoTrafficGate, demoTrafficGateMiddleware } from "./services/demoTrafficGate";
 import { registerPatientRightsRoutes } from "./routes/patientRightsRoutes";
 import { registerBaaRoutes } from "./routes/baaRoutes";
 import { registerBreachNotificationRoutes } from "./routes/breachNotificationRoutes";
@@ -70,6 +71,11 @@ import { registerBreachManagementRoutes } from "./routes/breach-management";
  * Register all API routes for the application.
  */
 export async function registerRoutes(app: Express): Promise<Server> {
+  // Demo environment only (a pass-through everywhere else): traffic is open
+  // only while the database records a finished migration for this very build.
+  const demoTraffic = createRuntimeDemoTrafficGate();
+  app.use('/api', demoTrafficGateMiddleware(demoTraffic));
+
   // Health check endpoint (no auth required for monitoring)
   // Ultra-light release probe for the client's new-version nudge. Unlike
   // /api/health it touches nothing (no DB/redis pings), so every open tab can
@@ -157,13 +163,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
       c.status === 'healthy' || c.status === 'not_configured' || c.status === 'distributed' || c.status === 'per_instance'
     );
 
-    res.status(allHealthy ? 200 : 503).json({
-      status: allHealthy ? 'healthy' : 'degraded',
+    // Demo environment only: a task whose build has no finished migration on
+    // record is not healthy, whatever else it can reach.
+    const demoTrafficState = isDemoEnvironment() ? await demoTraffic.state() : undefined;
+    const trafficOpen = demoTrafficState !== 'closed';
+
+    res.status(allHealthy && trafficOpen ? 200 : 503).json({
+      status: allHealthy && trafficOpen ? 'healthy' : 'degraded',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
       release: process.env.RELEASE_SHA || 'unknown',
       environment: environmentLabel(),
       demo: isDemoEnvironment(),
+      ...(demoTrafficState ? { demoTraffic: demoTrafficState } : {}),
       checks,
       responseTime: Date.now() - startTime
     });

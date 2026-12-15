@@ -192,12 +192,27 @@ task_arn=$(aws ecs run-task \
 [ -n "$task_arn" ] || { echo "::error::The demo migration task did not start."; exit 1; }
 echo "Demo migration task started."
 
-aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$task_arn"
+# If the task cannot be shown to have stopped, the outcome is UNCERTAIN: fail
+# with no rollout. A retry does not overlap it: the earlier run's retry hold is
+# in the database, so no later run writes anything until an authorized
+# operator has released it with a signed attestation (docs/demo-migration-hold.md).
+if ! aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$task_arn"; then
+  echo "::error::UNCERTAIN: the demo migration task could not be shown to have stopped. Do not retry until it has. The demo service was not rolled forward."
+  exit 1
+fi
 result=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$task_arn" --output json)
 exit_code=$(echo "$result" | jq -r '.tasks[0].containers[0].exitCode // "none"')
 ran_digest=$(echo "$result" | jq -r '.tasks[0].containers[0].imageDigest // "<none>"')
 echo "Demo migration exit code: $exit_code"
 
+if [ "$exit_code" = "75" ]; then
+  echo "::error::UNCERTAIN: the demo migration lost its database lock or could not show its work had stopped. A retry hold is recorded in the database and stays until an authorized operator releases it with a signed attestation (docs/demo-migration-hold.md). Do not re-run this job to get past it. The demo service was not rolled forward."
+  exit 1
+fi
+if [ "$exit_code" = "76" ]; then
+  echo "::error::HELD: an earlier demo migration run left a retry hold, so this one started nothing and changed nothing. An authorized operator must check the earlier run and release the hold with a signed attestation, or adopt an older in-progress run into a hold first (docs/demo-migration-hold.md). The demo service was not rolled forward."
+  exit 1
+fi
 if [ "$exit_code" != "0" ]; then
   echo "::error::The demo migration failed or was refused by its own check. The demo service was not rolled forward and production will not start."
   exit 1

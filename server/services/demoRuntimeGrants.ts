@@ -13,6 +13,8 @@
 import { createHash } from 'crypto';
 import {
   DEMO_AI_USAGE_TABLE,
+  DEMO_MIGRATION_LOCK_HELD_SQL,
+  DEMO_MIGRATION_HOLD_TABLE,
   DEMO_MIGRATION_STATE_TABLE,
   DEMO_REQUIRED_REFERENCE_TABLES,
   DEMO_RESET_LEDGER_SCHEMA,
@@ -207,6 +209,7 @@ export const DEMO_RUNTIME_OPS_ACCESS: Readonly<Record<string, string>> = {
   [DEMO_RESET_LEDGER_TABLE]: 'arw',
   [DEMO_AI_USAGE_TABLE]: 'arw',
   [DEMO_MIGRATION_STATE_TABLE]: 'r',
+  [DEMO_MIGRATION_HOLD_TABLE]: 'r',
 };
 
 const PRIVILEGE: Record<string, string> = { r: 'SELECT', a: 'INSERT', w: 'UPDATE', d: 'DELETE' };
@@ -377,7 +380,7 @@ export async function demoRuntimeLoginProblems(query: RowsQuery, role?: string):
  * finishes; the application compares it with its own at startup. A build
  * with a different schema or different lists has a different value.
  */
-export async function demoExpectedMigrationFingerprint(): Promise<string> {
+export async function demoExpectedMigrationFingerprint(release: string = process.env.RELEASE_SHA || 'unknown'): Promise<string> {
   const [{ is }, { PgTable, getTableConfig }, schema] = await Promise.all([
     import('drizzle-orm'),
     import('drizzle-orm/pg-core'),
@@ -393,7 +396,9 @@ export async function demoExpectedMigrationFingerprint(): Promise<string> {
     tables.push(`${config.schema ?? 'public'}.${config.name}(${columns.join(',')})`);
   }
   const material = JSON.stringify({
-    format: 1,
+    format: 2,
+    // The build itself: a success recorded for any other build never matches this one.
+    release,
     tables: tables.sort(),
     access: allAccess().sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     reference: [...DEMO_REQUIRED_REFERENCE_TABLES].sort(),
@@ -463,6 +468,12 @@ export async function demoCatalogDigest(query: RowsQuery): Promise<string> {
  */
 export async function demoMigrationProofProblems(query: RowsQuery): Promise<string[]> {
   try {
+    // An open retry hold means an earlier run may not have stopped, whatever
+    // else is recorded: a success written before the hold does not count. A
+    // hold table that is missing, or an answer that is not a plain zero,
+    // is not "no hold".
+    const open = (await query(`SELECT count(*)::int AS open FROM ${DEMO_MIGRATION_HOLD_TABLE} WHERE state <> 'released'`)).rows?.[0]?.open;
+    if (open !== 0) return ['a migration run left a retry hold that has not been released'];
     const { rows } = await query(
       `SELECT status, fingerprint, catalog_digest FROM ${DEMO_MIGRATION_STATE_TABLE}`,
     );
@@ -496,6 +507,7 @@ export async function recordDemoMigrationComplete(query: RowsQuery, runId: strin
     `UPDATE ${DEMO_MIGRATION_STATE_TABLE}
         SET status = 'complete', fingerprint = '${fingerprint}', catalog_digest = '${digest}', completed_at = now()
       WHERE only_row AND status = 'in_progress' AND run_id = '${runId}'
+        AND ${DEMO_MIGRATION_LOCK_HELD_SQL}
       RETURNING 1 AS done`,
   );
   return rows?.length === 1;

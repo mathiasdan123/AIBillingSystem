@@ -16,8 +16,11 @@
  *      by DEMO_RUNTIME_DATABASE_ROLE exists, is a different login from this
  *      one, and holds no elevated attribute. It is not created here: no
  *      password passes through. A refusal up to here changes nothing;
- *   4. any earlier record of a finished migration is withdrawn and this run
- *      is recorded as in progress, before any table is created or changed;
+ *   4. this run's RETRY HOLD is recorded (nothing is written before it but
+ *      the hold's own table), then any earlier record of a finished
+ *      migration is withdrawn and this run is recorded as in progress,
+ *      before any table is created or changed. While a hold is open no run
+ *      starts; see docs/demo-migration-hold.md;
  *   5. demo-only tables, then the schema push (`drizzle-kit push --force`),
  *      which is given this run's ID;
  *   6. this run is checked to be the one still recorded as in progress;
@@ -31,9 +34,10 @@
  *      no less than intended;
  *  10. only then records the migration as complete, and only for this run.
  *
- * It exits non-zero on any problem. A run that stops anywhere after step 3
- * leaves the record at "in progress", so the application does not start
- * until a later run gets all the way through.
+ * It exits non-zero on any problem (75: UNCERTAIN, 76: refused by a hold).
+ * A run that stops anywhere after step 3 leaves the record at "in progress",
+ * so the application does not start until a later run gets all the way
+ * through, and, unless it can show its work has stopped, leaves its hold.
  *
  * The application never does any of this. In the demo environment it checks
  * at startup that it has been done and stops if not.
@@ -48,6 +52,7 @@ import {
   type DemoMigrationPhases,
   databaseHostOf,
   demoEnvironmentConfigProblems,
+  demoMigrationExitCode,
   demoMigrationRunIsCurrent,
   demoRequiredDataProblems,
   demoRuntimeRoleName,
@@ -169,7 +174,7 @@ async function main(): Promise<void> {
   if (problems.length > 0) {
     console.error('FATAL: demo migration stopped:');
     problems.forEach((problem) => console.error(`  - ${problem}`));
-    process.exit(1);
+    process.exit(demoMigrationExitCode(problems));
   }
   console.log('✓ Demo migration complete: schema, reference data and application login privileges are in place');
   process.exit(0);

@@ -411,6 +411,7 @@ export const DEMO_REQUIRED_RELATIONS: ReadonlyArray<string> = [
   DEMO_RESET_LEDGER_TABLE,
   DEMO_AI_USAGE_TABLE,
   'demo_ops.migration_state',
+  'demo_ops.migration_holds',
 ];
 
 type RowsQuery = (text: string) => Promise<{ rows: Array<Record<string, unknown>> }>;
@@ -484,14 +485,35 @@ export async function takeDemoMigrationLock(query: RowsOf): Promise<boolean> {
   return (await query(`SELECT pg_try_advisory_lock(${DEMO_MIGRATION_LOCK}) AS locked`)).rows[0]?.locked === true;
 }
 
-export async function holdsDemoMigrationLock(query: RowsOf): Promise<boolean> {
-  const { rows } = await query(
-    `SELECT count(*)::int AS held FROM pg_locks
+/** SQL that is true only while THIS session holds the migration lock. For use inside a statement's own WHERE clause. */
+export const DEMO_MIGRATION_LOCK_HELD_SQL = `(SELECT count(*) FROM pg_locks
       WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid() AND objsubid = 2
         AND (classid::bigint, objid::bigint) = (${DEMO_MIGRATION_LOCK})
-        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) = 1`;
+
+export async function holdsDemoMigrationLock(query: RowsOf): Promise<boolean> {
+  const { rows } = await query(`SELECT ${DEMO_MIGRATION_LOCK_HELD_SQL} AS held`);
+  return rows[0]?.held === true;
+}
+
+/**
+ * Sessions other than this one that are connected as this same login. The
+ * migration login is used by the migration task and nothing else, so any
+ * other session of it can only be an earlier run's work that has not ended
+ * (a schema push whose parent lost the lock, say). The advisory lock cannot
+ * see such work: it is released the moment its holder's connection ends.
+ * A new run refuses to start while one exists.
+ */
+export async function otherSessionsOfThisLogin(query: RowsOf): Promise<number> {
+  const { rows } = await query(
+    `SELECT count(*)::int AS others FROM pg_stat_activity
+      WHERE datname = current_database() AND usename = current_user
+        AND backend_type = 'client backend' AND pid <> pg_backend_pid()`,
   );
-  return rows[0]?.held === 1;
+  const raw = rows[0]?.others;
+  // Anything but a plain count (null and empty text included) is read as "there are some".
+  const others = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : NaN;
+  return Number.isInteger(others) && others >= 0 ? others : 1;
 }
 
 /**
@@ -523,45 +545,309 @@ export async function demoMigrationRunIsCurrent(query: RowsOf, runId: string): P
   return rows.length === 1 && rows[0].status === 'in_progress' && rows[0].run_id === runId;
 }
 
+// ---------------------------------------------------------------------------
+// The retry hold
+// ---------------------------------------------------------------------------
+//
+// Before a run changes ANYTHING else, it records a hold: one row, tied to its
+// run ID and to the build it is migrating for. The hold is the only record
+// that says "work of this run may still be running". It is not tied to the
+// lock or to any session or process, so it survives all of them: if the lock
+// drops, the runner crashes, the network goes, or the result is unclear, the
+// row is still there, and every later run refuses to write while it is.
+//
+// A run releases its OWN hold in one case only: it finished, and its success
+// is recorded as complete for this run while it still holds the lock. A
+// stopped process, a quiet session list, or a failure that looks clean is NOT
+// such a case: none of them shows that a write has settled. In every other
+// case only an operator releases it, and only with an attestation signed by a
+// separately registered authority (services/demoMigrationHold.ts); shared
+// migration credentials and a typed name are not authorization. Nothing here
+// kills a session or has a way round the hold: the check is in the one
+// function every migration entry point goes through.
+//
+// At most one hold is open at a time: a partial unique index refuses a
+// second 'held' row, so two runs cannot each believe they hold the floor.
+
+export const DEMO_MIGRATION_HOLD_TABLE = `${DEMO_RESET_LEDGER_SCHEMA}.migration_holds`;
+
+export const DEMO_MIGRATION_HOLD_DDL: ReadonlyArray<string> = [
+  `CREATE SCHEMA IF NOT EXISTS ${DEMO_RESET_LEDGER_SCHEMA}`,
+  `CREATE TABLE IF NOT EXISTS ${DEMO_MIGRATION_HOLD_TABLE} (
+     run_id uuid PRIMARY KEY,
+     release_sha text NOT NULL,
+     state text NOT NULL CHECK (state IN ('held', 'released')),
+     held_at timestamptz NOT NULL DEFAULT now(),
+     released_at timestamptz,
+     released_by text,
+     release_note text,
+     release_key_id text,
+     release_attestation_sha256 text,
+     CHECK ((state = 'released') = (released_at IS NOT NULL AND released_by IS NOT NULL))
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS migration_holds_one_held ON ${DEMO_MIGRATION_HOLD_TABLE} ((true)) WHERE state = 'held'`,
+];
+
+/** A problem that starts with this means a retry hold is in place. Nothing was changed. */
+export const DEMO_MIGRATION_HELD_PREFIX = 'Demo environment: HELD';
+/** The exit code of a migration command refused by a retry hold. */
+export const DEMO_MIGRATION_HELD_EXIT_CODE = 76;
+
+/** The build a run is for. Only a plain identifier is ever written into a statement. */
+export function demoMigrationRelease(env: NodeJS.ProcessEnv = process.env): string {
+  const release = String(env.RELEASE_SHA ?? '').trim();
+  return /^[0-9A-Za-z._-]{1,64}$/.test(release) ? release : 'unknown';
+}
+
+async function relationPresent(query: RowsOf, relation: string): Promise<boolean> {
+  const present = (await query(`SELECT to_regclass('${relation}') IS NOT NULL AS present`)).rows[0]?.present;
+  // An answer that is not a plain yes or no is not "absent".
+  if (typeof present !== 'boolean') throw new Error('unreadable');
+  return present;
+}
+
+/**
+ * Why a new run must not write. Empty means no hold is open and the earlier
+ * record, if there is one, is a finished migration or is covered by a RELEASED
+ * hold for the very run it names. Reads only, and fails closed: a record that
+ * cannot be read, an answer that is not understood, an open hold, a run
+ * recorded as unfinished that no hold ever covered (a run from before holds
+ * existed, or a hold table made after the fact), and an unusable record are
+ * all reasons. Legacy state is only ever let through by an operator
+ * adopting it into a hold (demoMigrationHold.ts) and then releasing that hold
+ * with a verified attestation: there is no other way past this.
+ */
+export async function demoMigrationHoldProblems(query: RowsOf): Promise<string[]> {
+  const cannot = `${DEMO_MIGRATION_HELD_PREFIX}: the retry hold record could not be read, so this run did not start and changed nothing`;
+  const uncovered = (what: string) => [
+    `${DEMO_MIGRATION_HELD_PREFIX}: the database has an earlier migration ${what} and no retry hold covers it, so nothing shows that it stopped. ` +
+      'This run did not start and changed nothing. An authorized operator must adopt it into a hold and then release that hold (docs/demo-migration-hold.md)',
+  ];
+  try {
+    const holdsPresent = await relationPresent(query, DEMO_MIGRATION_HOLD_TABLE);
+    if (holdsPresent) {
+      const { rows } = await query(
+        `SELECT run_id::text AS run_id, release_sha FROM ${DEMO_MIGRATION_HOLD_TABLE} WHERE state <> 'released' ORDER BY held_at`,
+      );
+      if (!Array.isArray(rows)) return [cannot];
+      if (rows.length > 0) {
+        const run = isDemoMigrationRunId(rows[0].run_id) ? rows[0].run_id : '(unreadable)';
+        const build = typeof rows[0].release_sha === 'string' && /^[0-9A-Za-z._-]{1,64}$/.test(rows[0].release_sha) ? rows[0].release_sha : '(unreadable)';
+        return [
+          `${DEMO_MIGRATION_HELD_PREFIX}: an earlier migration run (${run}, build ${build}) left a retry hold. ` +
+            'This run did not start and changed nothing. Only an authorized operator can release it, with a verified attestation, after checking what the earlier run may still be doing (docs/demo-migration-hold.md)',
+        ];
+      }
+    }
+    if (!(await relationPresent(query, DEMO_MIGRATION_STATE_TABLE))) return [];
+    const { rows } = await query(`SELECT status, run_id::text AS run_id FROM ${DEMO_MIGRATION_STATE_TABLE}`);
+    if (!Array.isArray(rows)) return [cannot];
+    if (rows.length === 1 && rows[0].status === 'complete') return [];
+    if (rows.length === 1 && isDemoMigrationRunId(rows[0].run_id) && holdsPresent) {
+      // Unfinished: only fine if a hold for that very run existed and has been released (no open hold remains, checked above).
+      const covered = await query(`SELECT state FROM ${DEMO_MIGRATION_HOLD_TABLE} WHERE run_id = '${rows[0].run_id}'`);
+      if (Array.isArray(covered.rows) && covered.rows.length === 1 && covered.rows[0].state === 'released') return [];
+      return uncovered('recorded as in progress');
+    }
+    if (rows.length === 0 && holdsPresent) {
+      // An empty record is only explained by a hold that was recorded and released.
+      const any = await query(`SELECT count(*)::int AS holds FROM ${DEMO_MIGRATION_HOLD_TABLE}`);
+      if (Number(any.rows?.[0]?.holds) >= 1) return [];
+    }
+    return uncovered(rows.length === 1 ? 'recorded as in progress' : 'with no usable record');
+  } catch {
+    return [cannot];
+  }
+}
+
+/**
+ * Records the hold for this run, durably, before the run changes anything
+ * else. Throws unless the row is read back as the only open hold, and this
+ * run's.
+ */
+export async function recordDemoMigrationHold(query: RowsOf, runId: string, release: string): Promise<void> {
+  if (!isDemoMigrationRunId(runId)) throw new Error('Demo environment: the migration has no valid run ID');
+  if (!/^[0-9A-Za-z._-]{1,64}$/.test(release)) throw new Error('Demo environment: the build identifier is not usable');
+  for (const statement of DEMO_MIGRATION_HOLD_DDL) await query(statement);
+  await query(`INSERT INTO ${DEMO_MIGRATION_HOLD_TABLE} (run_id, release_sha, state) VALUES ('${runId}', '${release}', 'held')`);
+  const { rows } = await query(
+    `SELECT count(*) FILTER (WHERE state <> 'released')::int AS open,
+            count(*) FILTER (WHERE state = 'held' AND run_id = '${runId}')::int AS mine
+       FROM ${DEMO_MIGRATION_HOLD_TABLE}`,
+  );
+  if (Number(rows[0]?.open) !== 1 || Number(rows[0]?.mine) !== 1) throw new Error('Demo environment: the retry hold was not recorded as the only open hold');
+}
+
+/**
+ * A run releasing its own hold: only for a run that finished. The statement
+ * itself requires that this session still holds the lock and that this run's
+ * migration is recorded as complete, so a run that is not shown to have
+ * succeeded cannot release anything. Nothing else a run can observe about
+ * itself (a stopped process, a quiet session list, an error) counts: those do
+ * not show that its database writes have settled. Returns whether the row was
+ * released.
+ */
+export async function releaseOwnDemoMigrationHold(query: RowsOf, runId: string): Promise<boolean> {
+  if (!isDemoMigrationRunId(runId)) return false;
+  const { rows } = await query(
+    `UPDATE ${DEMO_MIGRATION_HOLD_TABLE}
+        SET state = 'released', released_at = now(), released_by = 'migration run', release_note = 'the migration finished and was recorded as complete'
+      WHERE run_id = '${runId}' AND state = 'held' AND ${DEMO_MIGRATION_LOCK_HELD_SQL}
+        AND EXISTS (SELECT 1 FROM ${DEMO_MIGRATION_STATE_TABLE} WHERE status = 'complete' AND run_id = '${runId}')
+      RETURNING 1 AS done`,
+  );
+  return rows?.length === 1;
+}
+
+/**
+ * What a run hands to the work it supervises. `signal` aborts when the
+ * database lock is lost, or when it can no longer be shown to be held. Work
+ * that can still be running after that must be stopped, and must say
+ * whether it is certainly stopped.
+ */
+export interface DemoWorkControl {
+  signal: AbortSignal;
+}
+
+/** The part of a database client the run uses. The real one is a pg.Client. */
+export interface DemoLockConnection {
+  connect(): Promise<unknown>;
+  query(text: string): Promise<{ rows: Array<Record<string, unknown>> }>;
+  on(event: 'error' | 'end', listener: () => void): unknown;
+  end(): Promise<unknown>;
+}
+
+/** 'uncertain': the work could not be shown to have stopped. */
+export type DemoPushResult = number | 'uncertain';
+
 export interface DemoMigrationPhases {
   /** Arguments for `drizzle-kit push`. null: stop after the pre-migration check (nothing is pushed). */
   pushArgs: string[] | null;
   /** Checks that must pass before anything is changed. Returned problems stop the run with nothing changed. */
   beforeChanges?: (query: RowsOf) => Promise<string[]>;
   /** What follows the push, on the same locked connection, for the same run. */
-  finalize?: (query: RowsOf, runId: string) => Promise<string[]>;
-  /** Replaces the real schema push. For tests. */
-  push?: (env: NodeJS.ProcessEnv, args: string[]) => Promise<number>;
+  finalize?: (query: RowsOf, runId: string, control: DemoWorkControl) => Promise<string[]>;
+  /** Replaces the real schema push. For tests. Must settle only once the work has ended, or say 'uncertain'. */
+  push?: (env: NodeJS.ProcessEnv, args: string[], control: DemoWorkControl) => Promise<DemoPushResult>;
+  /** Replaces the real lock connection. For tests. */
+  connect?: (connectionString: string) => DemoLockConnection;
+  /** How often the lock is shown to still be held. Default 2 s. */
+  lockCheckIntervalMs?: number;
+  /** How long one such check may take before the lock counts as lost. Default 3 s. */
+  lockCheckTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
-async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[]): Promise<number> {
+/** Marks a problem that means "something may still be running". Retrying is not safe until it is known not to be. */
+export const DEMO_MIGRATION_UNCERTAIN_PREFIX = 'Demo environment: UNCERTAIN';
+/** The exit code of a migration command that ended uncertain. Anything else non-zero is an ordinary stop. */
+export const DEMO_MIGRATION_UNCERTAIN_EXIT_CODE = 75;
+export const demoMigrationExitCode = (problems: string[]): number =>
+  problems.some((problem) => problem.startsWith(DEMO_MIGRATION_UNCERTAIN_PREFIX))
+    ? DEMO_MIGRATION_UNCERTAIN_EXIT_CODE
+    : problems.some((problem) => problem.startsWith(DEMO_MIGRATION_HELD_PREFIX))
+      ? DEMO_MIGRATION_HELD_EXIT_CODE
+      : 1;
+
+const LOCK_LOST_MESSAGE = 'Demo environment: the migration lost its hold on the database. The migration is not complete';
+const HOLD_STAYS_MESSAGE =
+  'The retry hold for this run is still in place. Later runs will not start until an authorized operator releases it with a verified attestation (docs/demo-migration-hold.md)';
+const UNCERTAIN_MESSAGE =
+  `${DEMO_MIGRATION_UNCERTAIN_PREFIX}: the migration lost its hold on the database and the schema work could not be shown to have stopped. ` +
+  'It is not complete, and a retry hold stays in place: no later run starts until an authorized operator has checked that nothing of this one is running and releases it with a verified attestation (docs/demo-migration-hold.md)';
+
+async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[], control: DemoWorkControl): Promise<DemoPushResult> {
   const { spawn } = await import('node:child_process');
   const path = await import('node:path');
   const bin = path.join(process.cwd(), 'node_modules', '.bin');
+  const termGraceMs = 5_000;
+  const confirmMs = 5_000;
   return new Promise((resolve) => {
+    // Its own process group, so that everything the push started can be stopped and counted.
     const child = spawn('drizzle-kit', ['push', ...args], {
       stdio: 'inherit',
+      detached: true,
       env: { ...env, PATH: `${bin}${path.delimiter}${env.PATH ?? ''}` },
     });
-    child.on('error', () => resolve(127));
-    child.on('exit', (code) => resolve(code ?? 1));
+    let exitCode = 1;
+    let settled = false;
+    const finish = (value: DemoPushResult) => { if (!settled) { settled = true; resolve(value); } };
+    const signalGroup = (name: NodeJS.Signals | 0): boolean => {
+      try { process.kill(-(child.pid as number), name); return true; } catch { return false; }
+    };
+    const groupAlive = () => (child.pid ? signalGroup(0) : false);
+
+    const stopAll = () => {
+      signalGroup('SIGTERM');
+      setTimeout(() => { if (groupAlive()) signalGroup('SIGKILL'); }, termGraceMs).unref();
+      const started = Date.now();
+      const poll = setInterval(() => {
+        if (!groupAlive()) { clearInterval(poll); finish(exitCode === 0 ? 1 : exitCode); }
+        else if (Date.now() - started > termGraceMs + confirmMs) { clearInterval(poll); finish('uncertain'); }
+      }, 100);
+      poll.unref();
+    };
+    child.on('error', () => { exitCode = 127; if (!control.signal.aborted) finish(127); });
+    child.on('exit', (code) => {
+      exitCode = code ?? 1;
+      if (control.signal.aborted) return;
+      // The push itself has ended. Anything it started that is still in its group is stopped and counted first.
+      if (groupAlive()) stopAll();
+      else finish(exitCode);
+    });
+    if (control.signal.aborted) stopAll();
+    else control.signal.addEventListener('abort', () => stopAll(), { once: true });
   });
 }
 
 /**
  * One demo migration run, start to finish, in one process:
  *
- *   refusals -> lock -> database check -> caller's checks
+ *   refusals -> lock -> retry hold check -> earlier-run fence -> database check
+ *     -> caller's checks -> (check-only runs stop here, having written nothing)
+ *     -> THIS RUN'S RETRY HOLD RECORDED
  *     -> earlier success withdrawn, this run recorded as in progress
  *     -> demo-only tables -> schema push -> caller's last step
  *
  * One run ID is made here and is the only one used: it is written to the
  * record before anything changes, handed to the schema push, checked again
  * after the push, and handed to the last step, which may record success
- * only for it. The lock is held on one connection throughout, so two runs
- * cannot overlap on one database; if that connection is lost the run stops
- * and records nothing.
+ * only for it.
+ *
+ * The lock is held on one connection, and it is WATCHED, not just checked
+ * at the end: from the moment it is taken until the run returns, the
+ * connection's errors and end are listened for, and every few seconds the
+ * database is asked whether this session still holds the lock (an answer
+ * that does not come in time counts as "no"). The moment it is lost:
+ *   - the schema push is stopped (its whole process group, TERM then KILL)
+ *     and the run waits until it is gone. If that cannot be shown, the run
+ *     ends UNCERTAIN (see DEMO_MIGRATION_UNCERTAIN_PREFIX);
+ *   - every further statement on the run's connection is refused;
+ *   - the run returns a problem and nothing is recorded as complete. The
+ *     record stays "in progress", so the application does not start on it.
+ * Success cannot be recorded without the lock either: the last step's
+ * write names the lock in its own WHERE clause (recordDemoMigrationComplete).
+ *
+ * THE RETRY HOLD. Before this function changes anything but the hold itself,
+ * it records a hold row for this run and this build (recordDemoMigrationHold).
+ * The hold does not depend on the lock, a session or a process, so it
+ * outlives all of them. While one is open no run writes anything
+ * (demoMigrationHoldProblems), whether or not the lock is free and whether or
+ * not any session is visible. This run releases its own hold only when it
+ * FINISHED: success recorded as complete for this run, lock still held. Every
+ * other end that follows the hold (a failed or uncertain push, a lost lock, a
+ * crash, a failure in the seed or later) leaves it, because none of them shows
+ * that no write was committed or is still in flight. A check-only run
+ * (pushArgs null) records nothing and so has nothing to release. Only a
+ * signed operator attestation ends a hold otherwise.
+ *
+ * A later run also will not start while any other session of the same login
+ * is connected (otherSessionsOfThisLogin). That is a second, point-in-time
+ * check, not the proof: the hold is.
+ *
+ * Work in the last step that this function cannot cancel (the seed uses its
+ * own connection) is not awaited after a loss: callers end the process
+ * straight away, which ends it.
  *
  * Returns the problems that stopped it. Empty means every phase finished.
  * Nothing here records success: only the caller's last step can.
@@ -584,27 +870,90 @@ export async function runGuardedDemoMigration(env: NodeJS.ProcessEnv, phases: De
 
   const { randomUUID } = await import('node:crypto');
   const runId = randomUUID();
-  const { default: pg } = await import('pg');
-  const client = new pg.Client({ connectionString, connectionTimeoutMillis: 10_000, keepAlive: true });
+  const client: DemoLockConnection = phases.connect
+    ? phases.connect(connectionString)
+    : new ((await import('pg')).default.Client)({ connectionString, connectionTimeoutMillis: 10_000, keepAlive: true });
+
+  // --- The watch on the lock -------------------------------------------------
+  const lostController = new AbortController();
+  const control: DemoWorkControl = { signal: lostController.signal };
+  let ending = false;
+  const markLost = () => { if (!ending && !lostController.signal.aborted) lostController.abort(); };
+  const lostNow = () => lostController.signal.aborted;
   // A connection lost while idle must not crash the process before it can report.
-  client.on('error', () => {});
-  const query: RowsOf = (text) => client.query(text) as Promise<{ rows: Array<Record<string, unknown>> }>;
+  client.on('error', markLost);
+  client.on('end', markLost);
+
+  const rawQuery: RowsOf = (text) => client.query(text) as Promise<{ rows: Array<Record<string, unknown>> }>;
+  // Every statement of the run goes through here: once the lock is lost, none is sent.
+  const query: RowsOf = (text) => (lostNow() ? Promise.reject(new Error(LOCK_LOST_MESSAGE)) : rawQuery(text));
+  const lostPromise = new Promise<'lost'>((resolve) => lostController.signal.addEventListener('abort', () => resolve('lost'), { once: true }));
+  const intervalMs = Math.max(10, phases.lockCheckIntervalMs ?? 2_000);
+  const checkTimeoutMs = Math.max(10, phases.lockCheckTimeoutMs ?? 3_000);
+  let watch: NodeJS.Timeout | undefined;
+  let checking = false;
+  const startWatching = () => {
+    watch = setInterval(() => {
+      if (checking || lostNow()) return;
+      checking = true;
+      let timer: NodeJS.Timeout | undefined;
+      const answer = holdsDemoMigrationLock(rawQuery).then((held) => held, () => false);
+      const timeout = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), checkTimeoutMs); });
+      void Promise.race([answer, timeout]).then((held) => {
+        if (timer) clearTimeout(timer);
+        checking = false;
+        if (!held) markLost();
+      });
+    }, intervalMs);
+    watch.unref?.();
+  };
+
+  const release = demoMigrationRelease(env);
   let phase: 'check' | 'finalize' = 'check';
-  try {
+  // The hold is recorded before anything else is changed, and is released by
+  // this run only if it ends with everything it started shown to have
+  // stopped. Every path that does not say so leaves the hold in place.
+  let holdRecorded = false;
+  let finished = false;
+
+  const body = async (): Promise<string[]> => {
     await client.connect();
     if (!(await takeDemoMigrationLock(query))) {
       return ['Demo environment: another migration is running against this database, so this one did not start'];
     }
+    startWatching();
+    // An earlier run's hold, or an earlier run that left no usable record. Nothing is written until this is clear.
+    const held = await demoMigrationHoldProblems(query);
+    if (held.length > 0) return held;
+    // Work of an earlier run that outlived its lock is invisible to the lock.
+    if ((await otherSessionsOfThisLogin(query)) > 0) {
+      return ['Demo environment: another session of the migration login is still connected, so work of an earlier run may still be running. This run did not start'];
+    }
     await assertDemoDatabase(query, { allowMissingSchema: true });
     const early = (await phases.beforeChanges?.(query)) ?? [];
     if (early.length > 0) return early;
+    // The check alone changes nothing, so it records no hold and leaves nothing to release.
+    if (phases.pushArgs === null) {
+      phases.log?.('✓ Demo pre-migration check passed');
+      return [];
+    }
 
-    // From here the database is about to be changed. Any earlier record of
-    // a finished migration is withdrawn first; only the last step of this
-    // run can put one back.
+    // The first write of the run, and the only one that comes before the
+    // hold: the hold itself. From here a run that ends in any way but a
+    // proven-clean one leaves the database refusing every later run.
+    try {
+      await recordDemoMigrationHold(query, runId, release);
+    } catch {
+      if (lostNow()) return [LOCK_LOST_MESSAGE];
+      return ['Demo environment: the retry hold could not be recorded, so nothing was changed and the schema push must not run'];
+    }
+    holdRecorded = true;
+
+    // Any earlier record of a finished migration is withdrawn first; only the last step of this run can put one back.
     try {
       await markDemoMigrationStarted(query, runId);
     } catch {
+      if (lostNow()) return [LOCK_LOST_MESSAGE];
       return ['Demo environment: the migration could not be recorded as started, so the schema push must not run'];
     }
     // The demo-only tables live outside the public schema and outside
@@ -612,39 +961,71 @@ export async function runGuardedDemoMigration(env: NodeJS.ProcessEnv, phases: De
     try {
       await provisionDemoResetLedger(query);
     } catch {
+      if (lostNow()) return [LOCK_LOST_MESSAGE];
       return ['Demo environment: the reset ledger could not be created, so the schema push must not run'];
     }
     try {
       await provisionDemoAiUsage(query);
     } catch {
+      if (lostNow()) return [LOCK_LOST_MESSAGE];
       return ['Demo environment: the AI budget table could not be created, so the schema push must not run'];
     }
     if (!(await demoMigrationRunIsCurrent(query, runId))) {
       return ['Demo environment: the migration is not recorded as started under this run, so the schema push must not run'];
     }
     phases.log?.('✓ Demo pre-migration check passed');
-    if (phases.pushArgs === null) return [];
+    if (lostNow()) return [LOCK_LOST_MESSAGE];
 
     const pushEnv = { ...env, DEMO_MIGRATION_GUARD_PASSED: '1', [DEMO_MIGRATION_RUN_ID_ENV_VAR]: runId };
-    const code = await (phases.push ?? runDrizzlePush)(pushEnv, phases.pushArgs);
-    if (code !== 0) return [`Demo environment: the schema push failed (exit ${code}). The migration is not complete`];
+    // Awaited to the end even after a loss: it settles only once the push has been stopped (or cannot be shown to be).
+    const result = await (phases.push ?? runDrizzlePush)(pushEnv, phases.pushArgs, control);
+    if (result === 'uncertain') return [UNCERTAIN_MESSAGE];
+    if (lostNow()) return [LOCK_LOST_MESSAGE];
+    // A push that says it failed may still have committed schema changes, and
+    // its sessions or transactions may not have settled: that it ended, or
+    // that no session shows, is not proof of either. The hold stays.
+    if (result !== 0) return [`Demo environment: the schema push failed (exit ${result}). The migration is not complete`];
 
     phase = 'finalize';
     if (!(await holdsDemoMigrationLock(query))) {
-      return ['Demo environment: the migration lost its hold on the database during the schema push. The migration is not complete'];
+      return [LOCK_LOST_MESSAGE];
     }
     if (!(await demoMigrationRunIsCurrent(query, runId))) {
       return ['Demo environment: another migration started while this one was running. This one is not complete'];
     }
-    return (await phases.finalize?.(query, runId)) ?? [];
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('Demo environment:')) return [error.message];
-    if (phase === 'check') return ['Demo environment: the database could not be checked, so the schema push must not run'];
-    // The cause goes to the task log as a code only; statements and values do not.
-    const code = (error as { code?: string } | null)?.code;
-    const message = 'Demo environment: the migration could not be completed';
-    return [code ? `${message} (database error ${code})` : message];
+    const last = await Promise.race([Promise.resolve(phases.finalize?.(query, runId, control) ?? []), lostPromise]);
+    if (last === 'lost' || lostNow()) return [LOCK_LOST_MESSAGE];
+    // A last step that failed may have left the seed's own connection mid-statement: that is not shown to be settled.
+    if (last.length === 0) finished = true;
+    return last;
+  };
+
+  try {
+    let outcome: string[];
+    try {
+      outcome = await body();
+    } catch (error) {
+      if (lostNow()) outcome = [LOCK_LOST_MESSAGE];
+      else if (error instanceof Error && error.message.startsWith('Demo environment:')) outcome = [error.message];
+      else if (phase === 'check') outcome = ['Demo environment: the database could not be checked, so the schema push must not run'];
+      else {
+        // The cause goes to the task log as a code only; statements and values do not.
+        const code = (error as { code?: string } | null)?.code;
+        const message = 'Demo environment: the migration could not be completed';
+        outcome = [code ? `${message} (database error ${code})` : message];
+      }
+    }
+    if (holdRecorded) {
+      let released = false;
+      if (finished && !lostNow()) {
+        try { released = await releaseOwnDemoMigrationHold(query, runId); } catch { released = false; }
+      }
+      if (!released) outcome = [...outcome, HOLD_STAYS_MESSAGE];
+    }
+    return outcome;
   } finally {
-    await client.end().catch(() => {});
+    if (watch) clearInterval(watch);
+    ending = true;
+    await Promise.race([client.end().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
   }
 }

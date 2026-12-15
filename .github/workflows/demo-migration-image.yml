@@ -5,8 +5,12 @@ name: Demo schema push in the built images
 #
 #   npm run db:push:demo -- --force
 #
-# It checks that the command succeeds and the schema exists afterwards, and
-# that a DIRECT_URL naming another host is rejected with nothing created.
+# It checks that the command succeeds and the schema exists afterwards, that
+# it leaves exactly one open retry hold (a push alone records no success), that
+# a second run on the same database is refused with exit 76 and changes
+# nothing, and that a DIRECT_URL naming another host is rejected with nothing
+# created. The full migration (below) is checked to finish, record completion
+# and leave no open hold after its first and its repeat run.
 # The unit and integration suites run the same command from a checkout; this
 # is the check that the files it needs are really inside the images.
 
@@ -24,6 +28,11 @@ on:
       - server/demoMigrate.ts
       - server/seeds.ts
       - server/services/demoEnvironment.ts
+      - server/services/demoMigrationHold.ts
+      - server/services/demoHoldReleaseAuthority.ts
+      - server/services/demoRuntimeGrants.ts
+      - server/services/demoTrafficGate.ts
+      - server/routes.ts
       - .github/workflows/demo-migration-image.yml
   workflow_dispatch:
 
@@ -69,6 +78,12 @@ jobs:
           set -euo pipefail
           PSQL="psql -h localhost -U postgres -v ON_ERROR_STOP=1 -At"
           tables() { $PSQL -d "$1" -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"; }
+          # What a refused run must leave exactly as it found it: every column
+          # of both schemas, the migration record and the hold rows.
+          shape() { $PSQL -d "$1" -c "SELECT md5(string_agg(table_schema || '.' || table_name || '.' || column_name || ':' || data_type, ',' ORDER BY table_schema, table_name, column_name)) FROM information_schema.columns WHERE table_schema IN ('public','demo_ops')"; }
+          record() { $PSQL -d "$1" -c "SELECT coalesce(string_agg(t::text, ';' ORDER BY run_id), 'none') FROM demo_ops.migration_state t"; }
+          holds() { $PSQL -d "$1" -c "SELECT coalesce(string_agg(t::text, ';' ORDER BY run_id), 'none') FROM demo_ops.migration_holds t"; }
+          open_holds() { $PSQL -d "$1" -c "SELECT count(*) FROM demo_ops.migration_holds WHERE state = 'held'"; }
 
           # The demo configuration the command requires. The database host is
           # "localhost"; 127.0.0.1 is the same server under another name.
@@ -109,12 +124,29 @@ jobs:
             test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'practices' AND column_name = 'is_demo'")" = "1"
             echo "::endgroup::"
 
-            echo "::group::${target}: second run on the initialized database"
+            echo "::group::${target}: the push alone leaves one open hold"
+            # A push records no success, so it cannot show that nothing it
+            # started is still running. It must leave the hold in place.
+            test "$(open_holds "$ok_db")" = "1"
+            test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM demo_ops.migration_holds")" = "1"
+            test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM demo_ops.migration_state WHERE status = 'complete'")" = "0"
+            echo "::endgroup::"
+
+            echo "::group::${target}: second run on the same database -> exit 76, nothing changed"
+            shape_before="$(shape "$ok_db")"; record_before="$(record "$ok_db")"; holds_before="$(holds "$ok_db")"
+            code=0
             docker run --rm --network host "${demo_env[@]}" \
               -e DATABASE_URL="postgresql://postgres:postgres@localhost:5432/${ok_db}" \
-              "$image" npm run db:push:demo -- --force
+              "$image" npm run db:push:demo -- --force || code=$?
+            if [ "$code" != "76" ]; then
+              echo "The second push was not refused by the hold (exit ${code})"; exit 1
+            fi
             test "$(tables "$ok_db")" = "$created"
             test "$($PSQL -d "$ok_db" -c "SELECT count(*) FROM demo_ops.reset_runs")" = "1"
+            test "$(shape "$ok_db")" = "$shape_before"
+            test "$(record "$ok_db")" = "$record_before"
+            test "$(holds "$ok_db")" = "$holds_before"
+            test "$(open_holds "$ok_db")" = "1"
             echo "::endgroup::"
 
             echo "::group::${target}: DIRECT_URL on another host -> rejected, nothing created"
@@ -166,6 +198,10 @@ jobs:
             -e APP_URL="$demo_origin"
             -e ALLOWED_ORIGINS="$demo_origin"
             -e DEMO_LOGIN_ENABLED=false
+            # One fixed build ID for the migration and every application run in
+            # this step: the recorded success is for exactly this build, and the
+            # traffic gate stays closed for an unknown one. Not a real commit.
+            -e RELEASE_SHA=ci-fixture-build
             -e NODE_ENV=production
             -e SESSION_SECRET=ci-only-session-secret-0123456789abcdef
             -e PHI_ENCRYPTION_KEY=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
@@ -176,9 +212,15 @@ jobs:
           docker run --rm "$image" sh -c 'ls -l dist/demoMigrate.js dist/demoMigrationGuard.js'
 
           echo "::group::first run and repeat run"
+          runs=0
           for attempt in first repeat; do
             docker run --rm --network host "${demo_env[@]}" -e DEMO_RUNTIME_DATABASE_ROLE=ci_demo_app \
               -e DATABASE_URL="${as_migrator}/migrate_ok" "$image" npm run db:migrate:demo
+            runs=$((runs + 1))
+            # Completed, and no hold left open: each run released only its own.
+            test "$($PSQL -d migrate_ok -c "SELECT count(*) FROM demo_ops.migration_state WHERE status = 'complete'")" = "1"
+            test "$($PSQL -d migrate_ok -c "SELECT count(*) FROM demo_ops.migration_holds WHERE state = 'held'")" = "0"
+            test "$($PSQL -d migrate_ok -c "SELECT count(*) FROM demo_ops.migration_holds WHERE state = 'released'")" = "$runs"
           done
           for table in cpt_codes icd10_codes insurances payer_crosswalk; do
             test "$($PSQL -d migrate_ok -c "SELECT count(*) > 0 FROM ${table}")" = "t"
@@ -274,6 +316,11 @@ jobs:
           # No finished migration is recorded: either there is no record table, or it holds no 'complete' row.
           if [ "$($PSQL -d migrate_stop -c "SELECT to_regclass('demo_ops.migration_state') IS NULL")" != "t" ]; then
             test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM demo_ops.migration_state WHERE status = 'complete'")" = "0"
+          fi
+          # No hold was recorded: the refusal came before any change. Either
+          # there is no hold table, or it holds no row.
+          if [ "$($PSQL -d migrate_stop -c "SELECT to_regclass('demo_ops.migration_holds') IS NULL")" != "t" ]; then
+            test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM demo_ops.migration_holds")" = "0"
           fi
           # And the application login was given nothing in this database.
           test "$($PSQL -d migrate_stop -c "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'ci_demo_app'")" = "0"
