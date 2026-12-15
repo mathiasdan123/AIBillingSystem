@@ -24,6 +24,8 @@
  * Messages name variables, never their values.
  */
 
+import { readFileSync, readdirSync } from 'node:fs';
+
 export const DEMO_ENVIRONMENT_ENV_VAR = 'DEMO_ENVIRONMENT';
 export const DEMO_DATABASE_HOST_ENV_VAR = 'DEMO_DATABASE_HOST';
 
@@ -756,6 +758,30 @@ const UNCERTAIN_MESSAGE =
   `${DEMO_MIGRATION_UNCERTAIN_PREFIX}: the migration lost its hold on the database and the schema work could not be shown to have stopped. ` +
   'It is not complete, and a retry hold stays in place: no later run starts until an authorized operator has checked that nothing of this one is running and releases it with a verified attestation (docs/demo-migration-hold.md)';
 
+/**
+ * Whether any process of group `pgid` can still run: true if one is in any
+ * state but zombie or dead, false if every member is gone or only a zombie,
+ * undefined if the answer cannot be read (not Linux, or /proc unreadable), in
+ * which case the caller falls back to a signal check. A member that cannot be
+ * read because it just exited is skipped, as it is gone.
+ */
+export function demoProcessGroupHasLiveMember(pgid: number, procRoot = '/proc'): boolean | undefined {
+  if (process.platform !== 'linux' && procRoot === '/proc') return undefined;
+  let entries: string[];
+  try { entries = readdirSync(procRoot); } catch { return undefined; }
+  let readAny = false;
+  for (const entry of entries) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    let stat: string;
+    try { stat = readFileSync(`${procRoot}/${entry}/stat`, 'utf8'); } catch { continue; }
+    readAny = true;
+    // "pid (name) state ppid pgrp ...": the name may hold spaces and brackets, so split after its last ")".
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (Number(rest[2]) === pgid && rest[0] !== 'Z' && rest[0] !== 'X') return true;
+  }
+  return readAny ? false : undefined;
+}
+
 async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[], control: DemoWorkControl): Promise<DemoPushResult> {
   const { spawn } = await import('node:child_process');
   const path = await import('node:path');
@@ -775,7 +801,16 @@ async function runDrizzlePush(env: NodeJS.ProcessEnv, args: string[], control: D
     const signalGroup = (name: NodeJS.Signals | 0): boolean => {
       try { process.kill(-(child.pid as number), name); return true; } catch { return false; }
     };
-    const groupAlive = () => (child.pid ? signalGroup(0) : false);
+    // A member that has exited but not been reaped (a zombie) cannot write
+    // anything, yet a signal check still counts it. In a container whose first
+    // process does not reap orphans one stays forever, so on Linux only
+    // members that can still run are counted. If /proc cannot be read, the
+    // stricter signal check decides.
+    const groupAlive = () => {
+      if (!child.pid) return false;
+      const live = demoProcessGroupHasLiveMember(child.pid);
+      return live === undefined ? signalGroup(0) : live;
+    };
 
     const stopAll = () => {
       signalGroup('SIGTERM');

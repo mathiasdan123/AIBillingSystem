@@ -12,6 +12,9 @@
  *     for the build that is running does.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 type Record_ = { status: 'in_progress' | 'complete'; run_id: string; fingerprint: string | null; digest: string | null };
 type Hold = { run_id: string; release: string; state: 'held' | 'released'; heldAt?: string; by?: string; note?: string; keyId?: string; digest?: string };
@@ -1085,5 +1088,42 @@ describe('older in-progress runs are adopted into a hold, not released or delete
     store.holds = null;
     expect((await release(store, RUN, { attestation: token }))[0]).toMatch(/no hold record/);
     expect(store.record?.status).toBe('in_progress');
+  });
+});
+
+describe('the schema push group: only members that can still run count', () => {
+  const stat = (pid: number, name: string, state: string, pgrp: number) => `${pid} (${name}) ${state} 1 ${pgrp} ${pgrp} 0 -1 0`;
+  const makeProc = (rows: Array<[number, string, string, number]>) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fake-proc-'));
+    for (const [pid, name, state, pgrp] of rows) {
+      mkdirSync(path.join(root, String(pid)));
+      writeFileSync(path.join(root, String(pid), 'stat'), stat(pid, name, state, pgrp));
+    }
+    mkdirSync(path.join(root, 'self')); // not a process id: ignored
+    return root;
+  };
+  const roots: string[] = [];
+  afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
+  const proc = (rows: Array<[number, string, string, number]>) => { const r = makeProc(rows); roots.push(r); return r; };
+
+  it('a zombie alone is not alive (an unreaped orphan in a container must not hold the run uncertain)', async () => {
+    const { demoProcessGroupHasLiveMember } = await import('../services/demoEnvironment');
+    expect(demoProcessGroupHasLiveMember(500, proc([[501, 'esbuild', 'Z', 500]]))).toBe(false);
+    expect(demoProcessGroupHasLiveMember(500, proc([[501, 'esbuild', 'X', 500]]))).toBe(false);
+  });
+  it('a running or sleeping member keeps the group alive, whatever its name looks like', async () => {
+    const { demoProcessGroupHasLiveMember } = await import('../services/demoEnvironment');
+    expect(demoProcessGroupHasLiveMember(500, proc([[501, 'node', 'S', 500]]))).toBe(true);
+    expect(demoProcessGroupHasLiveMember(500, proc([[501, 'a) Z 1 500 (b', 'R', 500]]))).toBe(true);
+    expect(demoProcessGroupHasLiveMember(500, proc([[501, 'esbuild', 'Z', 500], [502, 'node', 'D', 500]]))).toBe(true);
+  });
+  it('members of other groups do not count', async () => {
+    const { demoProcessGroupHasLiveMember } = await import('../services/demoEnvironment');
+    expect(demoProcessGroupHasLiveMember(500, proc([[601, 'node', 'S', 600]]))).toBe(false);
+  });
+  it('an unreadable /proc gives no answer, so the stricter signal check decides', async () => {
+    const { demoProcessGroupHasLiveMember } = await import('../services/demoEnvironment');
+    expect(demoProcessGroupHasLiveMember(500, path.join(tmpdir(), 'no-such-proc-dir'))).toBeUndefined();
+    expect(demoProcessGroupHasLiveMember(500, proc([]))).toBeUndefined();
   });
 });
