@@ -470,7 +470,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     // The application did not put anything back.
     expect(await scalar(admin(database), 'SELECT (SELECT count(*) FROM insurances)::int + (SELECT count(*) FROM payer_crosswalk)::int AS n')).toBe(0);
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv())).healthy).toBe(true);
+    expect((await start(runtimeEnv)).healthy).toBe(true);
 
     // Schema missing: a demo-only table, then the sessions table.
     await asOwner('DROP TABLE demo_ops.ai_daily_usage');
@@ -482,7 +482,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     await refusedWith(runtimeEnv, /required table public\.sessions is missing/, 'sessions table missing');
     expect(await scalar(admin(database), "SELECT (to_regclass('public.sessions') IS NULL)::int AS n")).toBe(1);
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv())).healthy).toBe(true);
+    expect((await start(runtimeEnv)).healthy).toBe(true);
 
     // A table added without the grants (a push with no second half).
     await asOwner('CREATE TABLE public.added_without_grants (id int)');
@@ -501,7 +501,7 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     await refusedWith(runtimeEnv, /TRUNCATE, REFERENCES or TRIGGER/, 'TRUNCATE');
     // The next migration run puts the login back to exactly what it should hold.
     expect((await migrate(database)).code).toBe(0);
-    expect((await start(runtimeEnv())).healthy).toBe(true);
+    expect((await start(runtimeEnv)).healthy).toBe(true);
   }, 900_000);
 
   // ------------------------------------------------------------------
@@ -879,19 +879,26 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
         ['the runtime login cannot log in', { DEMO_RUNTIME_DATABASE_ROLE: `split_nologin_${RUN_ID}` }, /cannot log in/],
         ['connected with a login that cannot create', { DATABASE_URL: urlAs(OTHER_ROLE, database) }, /could not be completed|could not be checked|cannot create/],
       ];
+      // What a refusal must leave alone, read right before each refused command (setup already seeded data and grants).
+      const snapshot = async () => ({
+        grants: await runtimeHolds(database),
+        insurances: await scalar(admin(database), 'SELECT count(*)::int AS n FROM insurances'),
+        holds: await rowsOf(admin(database), 'SELECT run_id::text AS run, state FROM demo_ops.migration_holds ORDER BY run_id'),
+        record: await record(),
+      });
       for (const [name, env, pattern] of cases) {
+        const unchanged = await snapshot();
         const result = await migrate(database, env);
         expect(result.code, `${name}: ${result.output}`).toBe(1);
         expect(result.output, name).toMatch(pattern);
         expect(result.output, name).not.toMatch(/Demo migration complete|Demo pre-migration check passed/);
-        expect(await runtimeHolds(database), name).toBe(0);
-        // Refused before anything was changed: the record is exactly as it was.
+        // Refused before anything was changed: grants, data, holds and the record are exactly as they were.
+        expect(await snapshot(), name).toEqual(unchanged);
         expect(await record(), name).toEqual(before);
         // No connection string, password or statement in what it prints.
         expect(result.output, name).not.toContain(ROLE_PASSWORD);
         expect(result.output, name).not.toMatch(/postgres(ql)?:\/\//);
       }
-      expect(await scalar(admin(database), 'SELECT count(*)::int AS n FROM insurances')).toBe(0);
     } finally {
       await withClient(ADMIN_URL, async (client) => {
         await client.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
