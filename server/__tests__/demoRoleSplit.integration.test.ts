@@ -669,7 +669,29 @@ const others = "locktype = 'advisory' AND granted AND pid <> pg_backend_pid() AN
     const lostDb = await createDatabase('own_run_lost');
     expect((await migrate(lostDb)).code).toBe(0);
     const lost = await migrateWithStandIn(lostDb, 'kill');
-    expect([1, 75]).toContain(lost.code);
+    // Diagnostic only (shown if the exit assertion fails): allowlisted fields from what this fixture already observes.
+    // No stdout, stderr, SQL or error text is included. The stand-in does not record whether its termination
+    // call ended any backend, so loss of the intended lock cannot be confirmed here and is reported as unknown.
+    const diagnostic = await (async () => {
+      let sawLocks: number | string = 'not observed';
+      let sawStatus = 'not observed';
+      try {
+        const saw = standInSaw(lost.output);
+        if (typeof saw.locks === 'number') sawLocks = saw.locks;
+        if (typeof saw.state?.status === 'string') sawStatus = saw.state.status;
+      } catch { /* the stand-in line was missing: reported as not observed */ }
+      let after = 'not observed';
+      try { after = String((await stateOf(lostDb)).status); } catch { /* reported as not observed */ }
+      return JSON.stringify({
+        exitCode: typeof lost.code === 'number' ? lost.code : 'none',
+        lockLossConfirmed: 'unknown',
+        otherAdvisoryLocksSeenBeforeKill: sawLocks,
+        recordStatusBeforeKill: sawStatus,
+        recordStatusAfter: after,
+        retryHoldOpen: 'not observed at this point',
+      });
+    })();
+    expect([1, 75], diagnostic).toContain(lost.code);
     expect(lost.output).toMatch(/could not be completed|lost its hold/);
     expect(lost.output).not.toMatch(/Demo migration complete/);
     expect((await stateOf(lostDb)).status).toBe('in_progress');
