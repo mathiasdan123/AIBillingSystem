@@ -31,6 +31,7 @@ import { authenticateKey } from '../mcp/auth';
 import { mcpTransportLimiter } from '../middleware/mcpRateLimits';
 import { createMcpServer } from '../mcp/server';
 import logger from '../services/logger';
+import { errorLogData } from '../services/demoSafeLogging';
 import type { McpPracticeContext } from '../mcp/types';
 
 const router = Router();
@@ -111,7 +112,7 @@ router.post('/', bearerAuth, async (req: Request, res: Response) => {
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (error) {
-    logger.error('MCP transport error', { error: error instanceof Error ? error.message : String(error) });
+    logger.error('MCP transport error', errorLogData(error, { error: error instanceof Error ? error.message : String(error) }));
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal server error' });
     }

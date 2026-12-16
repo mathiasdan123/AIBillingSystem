@@ -19,6 +19,7 @@ import { mcpOauthState } from '@shared/schema';
 import { db, dbReady } from '../db';
 import { encryptValue, decryptValue } from '../services/phiEncryptionService';
 import logger from '../services/logger';
+import { errorLogData } from '../services/demoSafeLogging';
 
 export type OauthStateKind = 'client' | 'session' | 'code';
 
@@ -88,7 +89,7 @@ export class PgOauthStateStore implements OauthStateStore {
     try {
       await db.delete(mcpOauthState).where(lt(mcpOauthState.expiresAt, new Date()));
     } catch (err: any) {
-      logger.warn('MCP OAuth state cleanup failed', { error: err.message });
+      logger.warn('MCP OAuth state cleanup failed', errorLogData(err, { error: err.message }));
     }
   }
 }

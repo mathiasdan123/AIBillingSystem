@@ -14,6 +14,7 @@ import type { McpPracticeContext } from './types';
 import { db, dbReady } from '../db';
 import { mcpApiKeys } from '@shared/schema';
 import logger from '../services/logger';
+import { errorLogData } from '../services/demoSafeLogging';
 
 /**
  * Authenticate an MCP API key against the database.
@@ -41,7 +42,7 @@ export async function authenticateKey(apiKey: string): Promise<McpPracticeContex
       .set({ lastUsedAt: new Date() })
       .where(eq(mcpApiKeys.id, keyRecord.id))
       .then(() => {})
-      .catch((err: any) => logger.error('Failed to update MCP key lastUsedAt', { error: err.message }));
+      .catch((err: any) => logger.error('Failed to update MCP key lastUsedAt', errorLogData(err, { error: err.message })));
 
     return {
       practiceId: keyRecord.practiceId,

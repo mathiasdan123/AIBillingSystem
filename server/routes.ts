@@ -56,6 +56,7 @@ import { demoKeptAccountBoundary } from "./services/demoKeptSession";
 import { requireFinancialRole } from "./middleware/financial-access";
 import { authLimiter } from "./middleware/rate-limiter";
 import { mcpOAuthCallbackLimiter } from "./middleware/mcpRateLimits";
+import { errorLogData } from "./services/demoSafeLogging";
 import logger from "./services/logger";
 import { cache } from "./services/cacheService";
 import { getRedisClient, isRedisReady } from "./services/redisClient";
@@ -477,7 +478,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       return res.json({ redirect_url: result.redirectUrl });
     } catch (error) {
-      logger.error('MCP OAuth callback error', { error: error instanceof Error ? error.message : String(error) });
+      logger.error('MCP OAuth callback error', errorLogData(error, { error: error instanceof Error ? error.message : String(error) }));
       return res.status(500).json({ error: 'Internal server error' });
     }
   });
