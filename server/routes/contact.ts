@@ -37,7 +37,7 @@ function isContactRateLimited(ip: string): boolean {
 }
 
 // Periodically clean up expired entries (every 10 minutes)
-setInterval(() => {
+const contactRateCleanup = setInterval(() => {
   const now = Date.now();
   contactRateMap.forEach((entry, key) => {
     if (now >= entry.resetAt) {
@@ -45,6 +45,11 @@ setInterval(() => {
     }
   });
 }, 10 * 60 * 1000);
+
+/** For shutdown: stop the cleanup timer so it does not keep the process alive. */
+export function stopContactRateCleanup(): void {
+  clearInterval(contactRateCleanup);
+}
 
 const contactSchema = z.object({
   name: z.string().min(1, 'Name is required').max(200),

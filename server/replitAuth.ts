@@ -38,6 +38,16 @@ export function getSessionTtlMs(production: boolean): number {
   return production ? PRODUCTION_SESSION_TTL_MS : DEVELOPMENT_SESSION_TTL_MS;
 }
 
+/** The PostgreSQL session store, once created, so shutdown can close its connections. */
+let activeSessionStore: { close?: () => unknown } | null = null;
+
+/** For shutdown: close the session store's own database connections and prune timer. */
+export async function closeSessionStore(): Promise<void> {
+  const closing = activeSessionStore;
+  activeSessionStore = null;
+  if (closing?.close) await Promise.resolve(closing.close()).catch(() => {});
+}
+
 export function getSession() {
   const sessionTtl = getSessionTtlMs(isProduction);
 
@@ -68,6 +78,7 @@ export function getSession() {
     ttl: sessionTtl / 1000, // connect-pg-simple expects seconds
     tableName: "sessions",
   });
+  activeSessionStore = sessionStore;
   return session({
     secret: process.env.SESSION_SECRET!,
     // Demo environment: sessions from before a nightly reset are never
