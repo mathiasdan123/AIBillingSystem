@@ -64,6 +64,66 @@ async function createDatabase(label: string, options: { schema: boolean }): Prom
   return url;
 }
 
+// ---------------------------------------------------------------------------
+// The demo database as the migration task leaves it: owned by a migration
+// login, with the application connecting as a second, limited login. The
+// demo application refuses to start with any login that could change the
+// schema, so every demo start below uses the limited one.
+// ---------------------------------------------------------------------------
+const MIGRATION_ROLE = `demo_mig_${RUN_ID}`;
+const RUNTIME_ROLE = `demo_app_${RUN_ID}`;
+const ROLE_PASSWORD = 'synthetic-role-password-for-tests';
+let rolesCreated = false;
+
+function urlAs(role: string, database: string): string {
+  const url = new URL(ADMIN_URL);
+  url.username = role;
+  url.password = ROLE_PASSWORD;
+  url.pathname = `/${database}`;
+  return url.toString();
+}
+
+function runTsx(file: string, env: Record<string, string>): { code: number | null; output: string } {
+  try {
+    const output = execFileSync(process.execPath, ['--import=tsx', file], {
+      cwd: REPO_ROOT,
+      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', TZ: 'UTC', ...env },
+      stdio: 'pipe',
+      timeout: 120_000,
+    }).toString();
+    return { code: 0, output };
+  } catch (error) {
+    const failed = error as { status?: number | null; stdout?: Buffer; stderr?: Buffer };
+    return { code: failed.status ?? null, output: `${failed.stdout ?? ''}${failed.stderr ?? ''}` };
+  }
+}
+
+/**
+ * A database prepared by the real migration code under the migration login.
+ * Returns the connection string of the limited application login.
+ */
+async function createMigratedDemoDatabase(label: string, demoEnvFor: (url: string) => Record<string, string>): Promise<string> {
+  const name = `demo_startup_${RUN_ID}_${label}`;
+  await withClient(ADMIN_URL, async (admin) => {
+    if (!rolesCreated) {
+      await admin.query(`CREATE ROLE ${MIGRATION_ROLE} LOGIN PASSWORD '${ROLE_PASSWORD}'`);
+      await admin.query(`CREATE ROLE ${RUNTIME_ROLE} LOGIN PASSWORD '${ROLE_PASSWORD}'`);
+      rolesCreated = true;
+    }
+    await admin.query(`CREATE DATABASE ${name} OWNER ${MIGRATION_ROLE}`);
+  });
+  created.push(name);
+  const migrationUrl = urlAs(MIGRATION_ROLE, name);
+  await withClient(migrationUrl, async (client) => {
+    for (const statement of schemaStatements) await client.query(statement);
+  });
+  const env = { ...demoEnvFor(migrationUrl), DEMO_RUNTIME_DATABASE_ROLE: RUNTIME_ROLE };
+  // The whole migration, one process: check, schema push, reference data, grants, record.
+  const migrate = runTsx('server/demoMigrate.ts', env);
+  if (migrate.code !== 0) throw new Error(`demo migration failed: ${migrate.output}`);
+  return urlAs(RUNTIME_ROLE, name);
+}
+
 const scalar = (url: string, sql: string) =>
   withClient(url, async (client) => Number((await client.query(sql)).rows[0].n));
 
@@ -240,6 +300,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
   const demoEnv = (databaseUrl: string) => ({
     ...baseEnv(databaseUrl),
     DEMO_ENVIRONMENT: 'true',
+    // One build ID for the migration and every start: the recorded success is
+    // for exactly this build, and the traffic gate stays closed for 'unknown'.
+    RELEASE_SHA: 'synthetic-build-0001',
     DEMO_DATABASE_HOST: adminHost,
     APP_URL: 'https://demo.therapybillai.com',
     ALLOWED_ORIGINS: 'https://demo.therapybillai.com',
@@ -285,15 +348,17 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       for (const name of created) {
         await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
       }
+      if (rolesCreated) {
+        await admin.query(`DROP ROLE IF EXISTS ${RUNTIME_ROLE}`).catch(() => {});
+        await admin.query(`DROP ROLE IF EXISTS ${MIGRATION_ROLE}`).catch(() => {});
+      }
     });
   }, 60_000);
 
   it('a migrated, empty demo database starts, restarts, and never gains a practice that is not a demo practice', async () => {
-    const url = await createDatabase('empty', { schema: true });
-    // As the demo schema push leaves it: the schema, and the reset's ledger
-    // created by the pre-migration check.
-    const { provisionDemoResetLedger } = await import('../services/demoEnvironment');
-    await withClient(url, (client) => provisionDemoResetLedger((text) => client.query(text)));
+    // As the demo migration task leaves it; the application connects with
+    // its own limited login.
+    const url = await createMigratedDemoDatabase('empty', demoEnv);
     const sentBefore = ingest.requests();
     const nonDemo = () => scalar(url, 'SELECT count(*)::int AS n FROM practices WHERE is_demo IS NOT TRUE');
     const total = () => scalar(url, 'SELECT count(*)::int AS n FROM practices');
@@ -306,7 +371,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     expect(firstHealth!.body.environment).toBe('demo');
     expect(first.output()).toMatch(/Demo environment configuration checks passed/);
     expect(first.output()).toMatch(/Demo environment database check passed/);
-    expect(first.output()).toMatch(/no sample practice created/);
+    expect(first.output()).toMatch(/Demo environment migration record, schema, reference data and database login checks passed/);
+    // The demo application seeds nothing and runs no schema statement at startup.
+    expect(first.output()).not.toMatch(/Running schema migrations|Schema migrations complete|Reference data seeded|permission denied|must be owner/);
     // This task is opted out of scheduled work (DISABLE_SCHEDULER=1): the
     // demo reset timer is not registered on it either, and it says so.
     const optOut = Date.now() + 10_000;
@@ -446,10 +513,8 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     });
 
     it('demo: no job is registered, the leader lock is never taken, and the contact form sends nothing and does not claim to', async () => {
-      const url = await createDatabase('nojobs', { schema: true });
-      // The ledger, as the demo pre-migration check leaves it before the app starts.
-      const { provisionDemoResetLedger } = await import('../services/demoEnvironment');
-      await withClient(url, (client) => provisionDemoResetLedger((text) => client.query(text)));
+      // As the demo migration task leaves it before the app starts.
+      const url = await createMigratedDemoDatabase('nojobs', demoEnv);
       // The suite's other starts opt out of the scheduler; these two leave it on.
       const server = await boot({ ...demoEnv(url), DISABLE_SCHEDULER: '', SMTP_HOST: '127.0.0.1', SMTP_PORT: String(mailPort) });
       expect(await server.waitForHealth(), server.output()).not.toBeNull();
@@ -541,7 +606,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       (await fetchText(port, '/api/health', { headers: { Origin: origin } })).headers['access-control-allow-origin'];
 
     it('demo: only its own configured origin is allowed, and a redirect goes to the configured address, not the request host', async () => {
-      const url = await createDatabase('origin', { schema: true });
+      const url = await createMigratedDemoDatabase('origin', demoEnv);
       const server = await boot(demoEnv(url));
       expect(await server.waitForHealth(), server.output()).not.toBeNull();
 
@@ -650,7 +715,7 @@ run('demo environment startup (real entry point, real Postgres)', () => {
     }, 180_000);
 
     it('demo: the same failure with the same DSN sends nothing', async () => {
-      const url = await createDatabase('report_demo', { schema: true });
+      const url = await createMigratedDemoDatabase('report_demo', demoEnv);
       const sentBefore = ingest.requests();
 
       const attempt = await boot({ ...demoEnv(url), CLIENT_BUILD_DIR: missingClient() });
@@ -687,9 +752,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
       const result = await guard(demoEnv(url));
       expect(result.code, result.output).toBe(0);
       expect(result.output).toMatch(/Demo pre-migration check passed/);
-      // Its last step: the nightly reset's ledger, outside the public schema.
-      expect(await ledgerPresent(url)).toBe(1);
-      expect(await aiUsagePresent(url)).toBe(1);
+      // A check on its own writes nothing: no ledger, no hold, no schema.
+      expect(await ledgerPresent(url)).toBe(0);
+      expect(await aiUsagePresent(url)).toBe(0);
       expect(await publicTableCount(url)).toBe(0);
     }, 120_000);
 
@@ -759,9 +824,11 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         const url = await createDatabase('packaged_ok', { schema: false });
         expect(await publicTableCount(url)).toBe(0);
 
+        // The push applies the schema but records no success: it ends with its retry hold in place (exit 1).
         const first = await runPackaged(demoEnv(url));
-        expect(first.code, first.output).toBe(0);
+        expect(first.code, first.output).toBe(1);
         expect(first.output).toMatch(/Demo pre-migration check passed/);
+        expect(first.output).toMatch(/retry hold for this run is still in place/);
 
         const expectedTables = schemaStatements.filter((statement) => /^CREATE TABLE /i.test(statement)).length;
         expect(expectedTables).toBeGreaterThan(50);
@@ -783,9 +850,9 @@ run('demo environment startup (real entry point, real Postgres)', () => {
         ).toBe('id,reset_date,status,removed_at,removed_rows,completed_at,seeded_practice_ref,recovery_attempts,last_failure');
         await withClient(url, (client) => client.query("INSERT INTO demo_ops.reset_runs (reset_date, status, removed_at) VALUES ('2027-01-05', 'completed', now())"));
 
-        // The same command against the now-initialized database (every later deploy).
+        // The same command against the now-held database: refused (exit 76), nothing changed.
         const second = await runPackaged(demoEnv(url));
-        expect(second.code, second.output).toBe(0);
+        expect(second.code, second.output).toBe(76);
         expect(await publicTableCount(url)).toBe(expectedTables);
         // The ledger and what it records survive a later push.
         expect(await scalar(url, 'SELECT count(*)::int AS n FROM demo_ops.reset_runs')).toBe(1);

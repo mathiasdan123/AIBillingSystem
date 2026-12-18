@@ -139,9 +139,15 @@ if (key === 's3 cp') {
     })),
   };
 } else if (key === 'ecs describe-task-definition') {
-  const definition = state.taskDefs[one('task-definition')];
+  // By ARN, or by family name (the family's newest revision).
+  let arn = one('task-definition');
+  if (!state.taskDefs[arn]) {
+    const revisions = Object.keys(state.taskDefs).filter((a) => familyOf(a) === arn).map((a) => Number(a.split(':').pop()));
+    if (revisions.length > 0) arn = `${lib.arn.taskDefinitionPrefix}${arn}:${Math.max(...revisions)}`;
+  }
+  const definition = state.taskDefs[arn];
   if (!definition) fail('task definition not found');
-  result = { taskDefinition: { ...definition, taskDefinitionArn: one('task-definition') } };
+  result = { taskDefinition: { ...definition, taskDefinitionArn: arn } };
 } else if (key === 'ecs register-task-definition') {
   if ((state.register || {}).fails) fail('registration failed');
   const family = registerInput.family;

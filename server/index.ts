@@ -96,6 +96,7 @@ import { seedDatabase } from "./seeds";
 import { startScheduler, stopScheduler } from "./scheduler";
 import { startDemoNightlyResetJob, stopDemoNightlyResetJob } from "./services/demoNightlyResetJob";
 import { assertDemoDatabase, demoEnvironmentConfigProblems, isDemoEnvironment } from "./services/demoEnvironment";
+import { assertDemoRuntimeDatabase } from "./services/demoRuntimeGrants";
 import { baseUrlStartupWarnings, demoBaseUrlProblems, getAppBaseUrl, isAllowedDemoOrigin } from "./services/appBaseUrl";
 import { initRedisClient, shutdownRedis } from "./services/redisClient";
 import { RedisStore } from "rate-limit-redis";
@@ -539,14 +540,19 @@ app.use((req, res, next) => {
         const pool = await getPool();
         await assertDemoDatabase((text) => pool.query(text));
         console.log('✓ Demo environment database check passed');
+        // The demo application creates no schema and no reference data, and
+        // connects with a login that could not if it tried. Both are the
+        // demo migration task's work; here they are only checked.
+        await assertDemoRuntimeDatabase((text) => pool.query(text));
+        console.log('✓ Demo environment migration record, schema, reference data and database login checks passed');
       } catch (error) {
         console.error(`FATAL: ${error instanceof Error ? error.message : String(error)}`);
         process.exit(1);
       }
+    } else {
+      // Initialize database with seed data
+      await seedDatabase();
     }
-
-    // Initialize database with seed data
-    await seedDatabase();
 
     const server = await registerRoutes(app);
 
@@ -624,6 +630,28 @@ app.use((req, res, next) => {
     log(`${signal} received, starting graceful shutdown...`);
     server.close(() => {
       log('HTTP server closed');
+      // Demo environment only. Every in-flight request has finished and the
+      // demo runs no scheduled jobs, so nothing else needs the database:
+      // stop the two housekeeping timers and close the database connections
+      // (session store, reset gate, main pool) that would otherwise keep the
+      // process alive until the forced exit below. Production is left as it
+      // was: its scheduler jobs may still be using the pool at this point.
+      if (!isDemoEnv) return;
+      void (async () => {
+        const { stopCleanupInterval } = await import('./middleware/rate-limiter');
+        const { stopContactRateCleanup } = await import('./routes/contact');
+        const { closeSessionStore } = await import('./replitAuth');
+        const { closeDemoGatePool } = await import('./services/demoReset');
+        const { getPool } = await import('./db');
+        stopCleanupInterval();
+        stopContactRateCleanup();
+        await closeSessionStore();
+        await closeDemoGatePool();
+        await (await getPool()).end();
+        log('Demo shutdown: timers stopped and database connections closed');
+      })().catch((err) => {
+        log(`Demo shutdown: closing resources failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
     });
     stopScheduler();
     stopDemoNightlyResetJob();

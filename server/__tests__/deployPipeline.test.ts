@@ -50,6 +50,10 @@ const TD = `arn:aws:ecs:us-east-1:${ACCOUNT}:task-definition/`;
 const PROD_TD = `${TD}therapybill-app:7`;
 const DEMO_TD = `${TD}${E.DEMO_TASK_FAMILY}:3`;
 const PINNED_TD = `${TD}${E.DEMO_TASK_FAMILY}:4`;
+// The demo migration runs on its own task definition, with its own login.
+const MIGRATE_TD = `${TD}${E.DEMO_MIGRATION_TASK_FAMILY}:1`;
+const PINNED_MIGRATE_TD = `${TD}${E.DEMO_MIGRATION_TASK_FAMILY}:2`;
+const MIGRATION_SECRET = `arn:aws:secretsmanager:us-east-1:773320320189:secret:${E.DEMO_MIGRATION_SECRET_NAME}-AbCdEf`;
 const PROD_SVC = 'therapybill-service';
 const DEMO_SVC = E.DEMO_ECS_SERVICE;
 const CAND = E.CANDIDATE_ECR_REPOSITORY;
@@ -116,6 +120,22 @@ function world() {
           secrets: [{ name: 'DATABASE_URL', valueFrom: demoSecret('database-url') }, { name: 'SESSION_SECRET', valueFrom: demoSecret('session-secret') }],
         }],
       },
+      [MIGRATE_TD]: {
+        family: E.DEMO_MIGRATION_TASK_FAMILY,
+        revision: 1,
+        status: 'ACTIVE',
+        executionRoleArn: role(E.DEMO_MIGRATION_EXECUTION_ROLE),
+        containerDefinitions: [{
+          name: 'therapybill-demo-migrate',
+          image: `${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${PREV}`,
+          environment: [
+            { name: 'DEMO_ENVIRONMENT', value: 'true' },
+            { name: 'DEMO_DATABASE_HOST', value: 'demo-db.invalid' },
+            { name: 'DEMO_RUNTIME_DATABASE_ROLE', value: 'therapybill_demo_app' },
+          ],
+          secrets: [{ name: 'DATABASE_URL', valueFrom: MIGRATION_SECRET }],
+        }],
+      },
     } as Record<string, any>,
     runTask: {} as Record<string, any>,
     register: {} as Record<string, any>,
@@ -130,7 +150,7 @@ function world() {
       [`GET ${PROD}/assets/index-abc.js`]: { status: 200, body: 'js' },
       [`GET ${PROD}/api/health/data`]: { status: 200, body: { ok: true } },
       [`POST ${PROD}/api/demo-login`]: { status: 404, body: {} },
-      [`GET ${DEMO}/api/health`]: { status: 200, body: { status: 'healthy', release: SHA, environment: 'demo', demo: true } },
+      [`GET ${DEMO}/api/health`]: { status: 200, body: { status: 'healthy', release: SHA, environment: 'demo', demo: true, demoTraffic: 'open' } },
       [`GET ${DEMO}/`]: { status: 200, body: INDEX },
       [`GET ${DEMO}/api/auth/user`]: { status: 401, body: {} },
       [`GET ${DEMO}/api/health/data`]: { status: 503, body: { ok: false, checks: { icd10Catalog: { ok: true }, cptCatalog: { ok: true }, stediConfigured: { ok: false } } } },
@@ -291,7 +311,8 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
       'build:cp:',
       `build:start-build:${E.CANDIDATE_CODEBUILD_PROJECT}`,
       'deploy-demo:register-task-definition:',
-      `deploy-demo:run-task:${PINNED_TD}`,
+      'deploy-demo:register-task-definition:',
+      `deploy-demo:run-task:${PINNED_MIGRATE_TD}`,
       `deploy-demo:update-service:${DEMO_SVC}`,
       'deploy:copy',
       `deploy:put-image:${PRODREPO}`,
@@ -316,18 +337,36 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
     const order = r.calls.map((c) => c.op);
     expect(order.indexOf('register-task-definition')).toBeLessThan(order.indexOf('run-task'));
     const migrate = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'run-task')!;
-    expect(migrate.flags!['task-definition']).toEqual([PINNED_TD]);
+    // The migration runs on the pinned MIGRATION revision, never on the application's.
+    expect(migrate.flags!['task-definition']).toEqual([PINNED_MIGRATE_TD]);
+    const registered = r.calls.filter((c) => c.op === 'register-task-definition').map((c) => JSON.parse(c.flags!['cli-input-json'][0]));
+    expect(registered.map((d) => d.family)).toEqual([E.DEMO_TASK_FAMILY, E.DEMO_MIGRATION_TASK_FAMILY]);
+    const migration = registered[1];
+    expect(migration.containerDefinitions[0].image).toBe(`${E.CANDIDATE_IMAGE_REPOSITORY_URI}@${BUILT}`);
+    expect(migration.executionRoleArn).toBe(role(E.DEMO_MIGRATION_EXECUTION_ROLE));
+    expect(migration.taskRoleArn).toBeUndefined();
+    expect(migration.containerDefinitions[0].secrets).toEqual([{ name: 'DATABASE_URL', valueFrom: MIGRATION_SECRET }]);
+    // The application revision carries no reference to the migration login.
+    expect(JSON.stringify(registered[0])).not.toContain('migration-database-url');
+    expect(JSON.stringify(r.finalState.taskDefs[r.finalState.services[DEMO_SVC].taskDefinition])).not.toContain('migration-database-url');
     const rollout = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'update-service')!;
     expect(rollout.flags!['task-definition']).toEqual([PINNED_TD]);
     expect(rollout.flags!['force-new-deployment']).toBeUndefined();
-    expect(r.finalState.migrations[PINNED_TD]).toBe(BUILT);
+    expect(r.finalState.migrations[PINNED_MIGRATE_TD]).toBe(BUILT);
+    expect(r.finalState.migrations[PINNED_TD]).toBeUndefined();
     expect(r.finalState.services[DEMO_SVC].taskDefinition).toBe(PINNED_TD);
   });
 
   it('the demo schema push runs the guarded command with the demo network settings; production\'s is unchanged', () => {
     const demo = r.calls.find((c) => c.job === 'deploy-demo' && c.op === 'run-task')!;
     const overrides = JSON.parse(demo.flags!.overrides[0]);
-    expect(overrides.containerOverrides[0].command).toEqual(['sh', '-c', 'npm run db:push:demo -- --force']);
+    expect(overrides.containerOverrides[0].command).toEqual(['sh', '-c', 'npm run db:migrate:demo']);
+    expect(overrides.containerOverrides[0].name).toBe('therapybill-demo-migrate');
+    // That command is: check, push, then reference data and grants; each only after the one before.
+    const scripts = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).scripts;
+    // One process each, so one run ID and one database lock cover every phase.
+    expect(scripts['db:migrate:demo']).toBe('node dist/demoMigrate.js');
+    expect(scripts['db:push:demo']).toBe('node dist/demoMigrationGuard.js --push');
     expect(JSON.parse(demo.flags!['network-configuration'][0]).awsvpcConfiguration.securityGroups).toEqual(['sg-demo-app']);
     const prod = r.calls.find((c) => c.job === 'deploy' && c.op === 'run-task')!;
     expect(JSON.parse(prod.flags!.overrides[0]).containerOverrides[0].command[2]).toBe('node -e "$SOAP_DRAFT_DEDUPE_JS" && npm run db:push -- --force');
@@ -354,7 +393,7 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
     expect(put.flags).toMatchObject({ 'repository-name': [PRODREPO], 'image-tag': ['latest'], 'image-digest': [BUILT], 'image-manifest': [`manifest-of:${BUILT}`] });
     const s = r.finalState;
     expect(s.ecr[PRODREPO].tags).toEqual({ latest: BUILT, [`release-${SHA}`]: BUILT });
-    expect(s.migrations[PINNED_TD]).toBe(BUILT);
+    expect(s.migrations[PINNED_MIGRATE_TD]).toBe(BUILT);
     expect(s.services[DEMO_SVC].runningDigests).toEqual([BUILT]);
     expect(s.services[PROD_SVC].runningDigests).toEqual([BUILT, BUILT]);
     expect(r.summary).toContain(`| Tested and promoted image | ${BUILT} |`);
@@ -364,7 +403,7 @@ describe('demo stage on: one candidate build, pinned on demo, then exactly that 
 
   it('production\'s task definition is never registered, replaced or selected by revision', () => {
     const registered = r.calls.filter((c) => c.op === 'register-task-definition').map((c) => JSON.parse(c.flags!['cli-input-json'][0]).family);
-    expect(registered).toEqual([E.DEMO_TASK_FAMILY]);
+    expect(registered).toEqual([E.DEMO_TASK_FAMILY, E.DEMO_MIGRATION_TASK_FAMILY]);
     const prodRoll = r.calls.find((c) => c.op === 'update-service' && c.flags!.service[0] === PROD_SVC)!;
     expect(prodRoll.flags!['task-definition']).toBeUndefined();
     expect(prodRoll.flags!['force-new-deployment']).toBeDefined();
@@ -399,15 +438,17 @@ describe('a failed or cancelled demo stage promotes nothing', () => {
     ['the image build fails', (w) => { w.codebuild[E.CANDIDATE_CODEBUILD_PROJECT].status = 'FAILED'; }, /image build did not succeed/],
     ['the pinned revision cannot be registered', (w) => { w.register.fails = true; }, /could not be registered/],
     ['the registered revision is not pinned to the built digest', (w) => { w.register.dropsPin = true; }, /not pinned to the built image/],
-    ['the demo schema push exits non-zero (its own check refused the database)', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { exitCode: 1 }; }, /demo migration failed or was refused/],
-    ['the demo schema push ran on a different image', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { imageDigest: OTHER }; }, /image other than the one this run built/],
-    ['the demo schema push task does not start', (w) => { w.runTask[E.DEMO_TASK_FAMILY] = { startFails: true }; }, /did not start/],
+    ['the demo schema push exits non-zero (its own check refused the database)', (w) => { w.runTask[E.DEMO_MIGRATION_TASK_FAMILY] = { exitCode: 1 }; }, /demo migration failed or was refused/],
+    ['the demo schema push ran on a different image', (w) => { w.runTask[E.DEMO_MIGRATION_TASK_FAMILY] = { imageDigest: OTHER }; }, /image other than the one this run built/],
+    ['the demo schema push task does not start', (w) => { w.runTask[E.DEMO_MIGRATION_TASK_FAMILY] = { startFails: true }; }, /did not start/],
     ['the demo rollout fails', (w) => { w.services[DEMO_SVC].updateFails = true; }, /update failed/],
     ['the demo rollout is rolled back by the service', (w) => { w.services[DEMO_SVC].circuitBreakerRollsBack = true; }, /did not stay on the pinned revision/],
     ['the demo service ends up on another image', (w) => { w.services[DEMO_SVC].rolloutKeepsOldImage = true; }, /not running only the image this run verified/],
     ['demo reports a different commit', (w) => { healthBody(w).release = 'd'.repeat(40); }, /✗ does not run the commit this run built/],
     ['demo reports an unknown commit', (w) => { healthBody(w).release = 'unknown'; }, /✗ does not run the commit this run built/],
     ['demo does not report itself as the demo environment', (w) => { Object.assign(healthBody(w), { environment: 'production', demo: false }); }, /✗ does not report itself as the demo environment/],
+    ['demo traffic is not open for this build', (w) => { Object.assign(healthBody(w), { demoTraffic: 'closed' }); }, /✗ traffic is not open for this build/],
+    ['demo does not report the traffic field at all (an older task)', (w) => { delete healthBody(w).demoTraffic; }, /✗ traffic is not open for this build/],
     ['demo is unhealthy', (w) => { w.http[`GET ${DEMO}/api/health`] = { status: 503, body: { status: 'degraded', release: SHA, environment: 'demo', demo: true } }; }, /✗ health/],
     ['demo is unreachable', (w) => { for (const k of Object.keys(w.http)) if (k.includes(DEMO)) w.http[k] = { transportError: true }; }, /✗ health/],
     ['demo has a payer connection configured', (w) => { w.http[`GET ${DEMO}/api/health/data`].body.checks.stediConfigured.ok = true; }, /payer connection appears to be configured/],
@@ -478,6 +519,7 @@ describe('a failed or cancelled demo stage promotes nothing', () => {
 describe('the demo schema push is refused before anything is registered or started unless it is aimed at the demo', () => {
   const demoTd = (w: World) => w.taskDefs[DEMO_TD];
   const container = (w: World) => demoTd(w).containerDefinitions[0];
+  const migrateTd = (w: World) => w.taskDefs[MIGRATE_TD] as any;
   const cases: Array<[string, (w: World) => void, RegExp]> = [
     ['the demo service runs the production task definition', (w) => { w.services[DEMO_SVC].taskDefinition = PROD_TD; }, /does not run the demo task definition/],
     ['DATABASE_URL comes from the production secret', (w) => { container(w).secrets[0].valueFrom = prodSecret('database-url'); }, /secrets from outside the demo prefix: DATABASE_URL/],
@@ -492,6 +534,24 @@ describe('the demo schema push is refused before anything is registered or start
     ['the task definition takes its image from the production repository', (w) => { container(w).image = `${E.PROD_IMAGE_REPOSITORY_URI}:latest`; }, /candidate repository/],
     ['the task definition takes its image from a look-alike repository', (w) => { container(w).image = `${E.CANDIDATE_IMAGE_REPOSITORY_URI}-x:latest`; }, /candidate repository/],
     ['the task definition has a second container', (w) => { demoTd(w).containerDefinitions.push({ name: 'sidecar', image: 'x' }); }, /exactly one container/],
+    ['the application task definition reads the migration secret', (w) => { container(w).secrets.push({ name: 'MIGRATION_DATABASE_URL', valueFrom: MIGRATION_SECRET }); }, /application task definition reads the migration secret: MIGRATION_DATABASE_URL/],
+    ['the application takes its own DATABASE_URL from the migration secret', (w) => { container(w).secrets[0].valueFrom = MIGRATION_SECRET; }, /reads the migration secret: DATABASE_URL/],
+    ['there is no migration task definition', (w) => { delete w.taskDefs[MIGRATE_TD]; }, /task definition not found|migration task definition was not found/],
+    ['the migration task definition takes DATABASE_URL from the application secret', (w) => { migrateTd(w).containerDefinitions[0].secrets[0].valueFrom = demoSecret('database-url'); }, /does not take DATABASE_URL from the migration secret/],
+    ['the migration task definition takes DATABASE_URL from a production secret', (w) => { migrateTd(w).containerDefinitions[0].secrets[0].valueFrom = prodSecret('database-url'); }, /does not take DATABASE_URL from the migration secret/],
+    ['the migration secret name is only a prefix of the one used', (w) => { migrateTd(w).containerDefinitions[0].secrets[0].valueFrom = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${E.DEMO_MIGRATION_SECRET_NAME}-old-AbCdEf`; }, /does not take DATABASE_URL from the migration secret/],
+    ['the migration task definition reads a second secret', (w) => { migrateTd(w).containerDefinitions[0].secrets.push({ name: 'SESSION_SECRET', valueFrom: demoSecret('session-secret') }); }, /exactly one secret/],
+    ['the migration task definition reads no secret', (w) => { migrateTd(w).containerDefinitions[0].secrets = []; }, /exactly one secret/],
+    ['the migration task definition sets DATABASE_URL as a plain variable', (w) => { migrateTd(w).containerDefinitions[0].environment.push({ name: 'DATABASE_URL', value: 'postgres://elsewhere.invalid/db' }); }, /database address as a plain variable/],
+    ['the migration task definition sets DIRECT_URL', (w) => { migrateTd(w).containerDefinitions[0].environment.push({ name: 'DIRECT_URL', value: 'postgres://elsewhere.invalid/db' }); }, /database address as a plain variable/],
+    ['the migration task definition uses the application execution role', (w) => { migrateTd(w).executionRoleArn = role(E.DEMO_EXECUTION_ROLE); }, /migration execution role/],
+    ['the migration task definition uses the production execution role', (w) => { migrateTd(w).executionRoleArn = w.taskDefs[PROD_TD].executionRoleArn; }, /migration execution role/],
+    ['the migration task definition has a task role', (w) => { migrateTd(w).taskRoleArn = role(E.DEMO_TASK_ROLE); }, /has a task role/],
+    ['the migration task definition names another database host', (w) => { migrateTd(w).containerDefinitions[0].environment[1].value = 'other-db.invalid'; }, /same database host/],
+    ['the migration task definition is not a demo definition', (w) => { migrateTd(w).containerDefinitions[0].environment[0].value = 'false'; }, /migration task definition does not set DEMO_ENVIRONMENT=true/],
+    ['the migration task definition does not name the application login', (w) => { migrateTd(w).containerDefinitions[0].environment.pop(); }, /does not name the application's database login/],
+    ['the migration task definition takes its image from the production repository', (w) => { migrateTd(w).containerDefinitions[0].image = `${E.PROD_IMAGE_REPOSITORY_URI}:latest`; }, /migration task definition does not take its image from the candidate repository/],
+    ['the migration task definition has a second container', (w) => { migrateTd(w).containerDefinitions.push({ name: 'sidecar', image: 'x' }); }, /migration task definition must have exactly one container/],
     ['the demo service shares a security group with production', (w) => { w.services[DEMO_SVC].networkConfiguration.awsvpcConfiguration.securityGroups.push('sg-prod-app'); }, /shares a security group/],
     ['the demo service assigns public addresses', (w) => { w.services[DEMO_SVC].networkConfiguration.awsvpcConfiguration.assignPublicIp = 'ENABLED'; }, /public addresses/],
     ['the demo service does not exist', (w) => { delete w.services[DEMO_SVC]; }, /demo service was not found/],
@@ -701,8 +761,11 @@ describe('the build and demo roles cannot write to production', () => {
     expect(attempt(BUILD_ROLE, 'aws', ['ecs', 'update-service', '--cluster', E.ECS_CLUSTER, '--service', DEMO_SVC, '--task-definition', PINNED_TD]).status).not.toBe(0);
     expect(attempt(BUILD_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PINNED_TD]).status).not.toBe(0);
     expect(attempt(DEMO_ROLE, 'aws', ['codebuild', 'start-build', '--project-name', E.CANDIDATE_CODEBUILD_PROJECT]).status).not.toBe(0);
-    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', 'another-cluster', '--task-definition', PINNED_TD]).status).not.toBe(0);
-    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PINNED_TD]).status).toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', 'another-cluster', '--task-definition', MIGRATE_TD]).status).not.toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', MIGRATE_TD]).status).toBe(0);
+    // The only one-off task the demo role can start is the migration: not the application definition.
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', PINNED_TD]).status).not.toBe(0);
+    expect(attempt(DEMO_ROLE, 'aws', ['ecs', 'run-task', '--cluster', E.ECS_CLUSTER, '--task-definition', DEMO_TD]).status).not.toBe(0);
   });
 
   it('the promotion role can repoint the image but cannot roll, run, register or pass anything', () => {
@@ -716,7 +779,7 @@ describe('the build and demo roles cannot write to production', () => {
       for (const s of POLICIES[roleName].statements.filter((x: any) => x.Effect === 'Allow')) {
         const resources: string[] = s.Resource ?? [];
         const readOnly = s.Action.every((a: string) => /:(Describe|List|Get|BatchGet)/.test(a));
-        if (s.Action.includes('iam:PassRole')) expect(resources.every((x) => /role\/therapybill-demo-ecs-(execution|task)-role$/.test(x))).toBe(true);
+        if (s.Action.includes('iam:PassRole')) expect(resources.every((x) => /role\/therapybill-demo-(ecs-(execution|task)|migrate-execution)-role$/.test(x))).toBe(true);
         if (s.Action.includes('ecs:RegisterTaskDefinition')) continue; // cannot be resource-scoped; bounded by PassRole (tested above)
         if (!readOnly) for (const x of resources) expect(x).toMatch(/candidate|demo/);
       }
@@ -740,7 +803,7 @@ describe('the build and demo roles cannot write to production', () => {
   it('in a full enabled run the build and demo roles make no write outside the candidate and demo resources', () => {
     const r = run({ vars: ENABLED });
     const pre = writes(r.calls).filter((c) => c.role === BUILD_ROLE || c.role === DEMO_ROLE);
-    expect(pre.length).toBe(5);
+    expect(pre.length).toBe(6); // upload, build, two pinned revisions, migration task, demo rollout
     for (const c of pre) expect(JSON.stringify([c.flags, c.positional])).toMatch(/candidate|demo/);
   });
 });

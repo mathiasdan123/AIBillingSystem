@@ -183,7 +183,13 @@ jobs:
       # without it the suite self-skips and this step passes in seconds. The
       # slow full-lifecycle variant (poll for the test 835, run the
       # normalizer) is opt-in via STEDI_E2E_FULL=1 for manual/nightly runs.
+      #
+      # Skipped on draft pull requests: the step does not start, so it is
+      # never given the test key and makes no call. Every other event (a
+      # pull request that is not a draft, a push to main, the schedule, a
+      # manual run) runs it as before.
       - name: Stedi test-mode end-to-end
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
         env:
           STEDI_TEST_API_KEY: ${{ secrets.STEDI_TEST_API_KEY }}
           STEDI_E2E_FULL: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.stedi_e2e_full)) && '1' || '' }}

@@ -1,5 +1,6 @@
 import { appBaseUrlOr, requestClaimedOrigin } from '../services/appBaseUrl';
 import { refuseSendRequestInDemo } from '../services/demoOutbound';
+import { errorLogData } from '../services/demoSafeLogging';
 import { isKeptAccountInDemo } from '../services/demoKeptSession';
 import { Router } from 'express';
 import passport from 'passport';
@@ -253,7 +254,7 @@ passport.use(
           expires_at: Math.floor(Date.now() / 1000) + 86400, // 24 hours
         });
       } catch (error) {
-        logger.error('Login error', { error });
+        logger.error('Login error', errorLogData(error, { error }));
         return done(error);
       }
     }
@@ -532,7 +533,7 @@ router.post('/login', authLimiter, (req, res, next) => {
   }
   passport.authenticate('local', (err: any, user: any, info: any) => {
     if (err) {
-      logger.error('Login authentication error', { error: err });
+      logger.error('Login authentication error', errorLogData(err, { error: err }));
       return res.status(500).json({ message: 'Login failed' });
     }
 

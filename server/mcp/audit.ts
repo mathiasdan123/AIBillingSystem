@@ -16,6 +16,8 @@
 import { logAuditEvent } from '../middleware/auditMiddleware';
 import { storage } from '../storage';
 import logger from '../services/logger';
+import { errorClassOf, errorLogData, knownToolLabel } from '../services/demoSafeLogging';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import type { McpPracticeContext } from './types';
 
 export const MCP_PHI_DISABLED_MESSAGE =
@@ -81,11 +83,16 @@ export function withAudit<TInput, TOutput>(
     } catch (err: any) {
       success = false;
       errorMessage = err.message || 'Unknown error';
-      logger.error(`MCP tool ${toolName} failed`, {
-        error: errorMessage,
-        practiceId: context.practiceId,
-        userId: context.userId,
-      });
+      if (isDemoEnvironment()) {
+        // Fixed message, a registered tool label and the error class only.
+        logger.error('MCP tool failed', { tool: knownToolLabel(toolName), errorClass: errorClassOf(err) });
+      } else {
+        logger.error(`MCP tool ${toolName} failed`, {
+          error: errorMessage,
+          practiceId: context.practiceId,
+          userId: context.userId,
+        });
+      }
       return {
         content: [
           {
@@ -107,9 +114,9 @@ export function withAudit<TInput, TOutput>(
           success,
         });
       } catch (auditErr: any) {
-        logger.error('Failed to write MCP audit log', {
+        logger.error('Failed to write MCP audit log', errorLogData(auditErr, {
           error: auditErr.message,
-        });
+        }));
       }
     }
   };

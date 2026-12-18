@@ -37,6 +37,7 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { authenticateKey } from './auth';
 import { PgOauthStateStore, type OauthStateStore } from './oauth-state-store';
 import logger from '../services/logger';
+import { demoOrRaw } from '../services/demoSafeLogging';
 
 // TTLs. Clients are long-lived (Claude re-registers transparently if one
 // lapses); sessions and codes are short-lived per OAuth 2.1 guidance.
@@ -66,7 +67,7 @@ export class McpClientsStore implements OAuthRegisteredClientsStore {
       client_id_issued_at: Math.floor(Date.now() / 1000),
     } as OAuthClientInformationFull;
     await this.store.put('client', clientId, full, CLIENT_TTL_MS);
-    logger.info('MCP OAuth: registered client', { clientId, clientName: full.client_name });
+    logger.info('MCP OAuth: registered client', demoOrRaw({ clientId, clientName: full.client_name }, {}));
     return full;
   }
 }
@@ -171,9 +172,9 @@ export class TherapyBillOAuthProvider implements OAuthServerProvider {
       redirectUrl.searchParams.set('state', session.params.state);
     }
 
-    logger.info('MCP OAuth: authorization completed', {
+    logger.info('MCP OAuth: authorization completed', demoOrRaw({
       clientId: session.client.client_id,
-    });
+    }, {}));
 
     return { redirectUrl: redirectUrl.toString() };
   }
@@ -221,7 +222,7 @@ export class TherapyBillOAuthProvider implements OAuthServerProvider {
     const accessToken = codeData.apiKey;
     const expiresIn = 365 * 24 * 3600; // 1 year — API keys don't expire by time
 
-    logger.info('MCP OAuth: token issued', { clientId: client.client_id });
+    logger.info('MCP OAuth: token issued', demoOrRaw({ clientId: client.client_id }, {}));
 
     return {
       access_token: accessToken,
@@ -277,9 +278,9 @@ export class TherapyBillOAuthProvider implements OAuthServerProvider {
     // The access token is the API key itself; real revocation is setting
     // mcpApiKeys.revokedAt (Settings -> MCP Integration), after which
     // verifyAccessToken rejects it everywhere. Nothing to delete here.
-    logger.info('MCP OAuth: revoke requested (no-op — revoke the API key to revoke access)', {
+    logger.info('MCP OAuth: revoke requested (no-op — revoke the API key to revoke access)', demoOrRaw({
       tokenPrefix: request.token.slice(0, 12),
-    });
+    }, {}));
   }
 
   // -------------------------------------------------------------------------

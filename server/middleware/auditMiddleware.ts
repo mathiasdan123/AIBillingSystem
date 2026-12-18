@@ -1,5 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import logger from '../services/logger';
+import { errorClassOf, errorLogData } from '../services/demoSafeLogging';
+import { isDemoEnvironment } from '../services/demoEnvironment';
 import { createAuditLog } from '../storage/audit';
 import { redactSensitiveUrl } from '@shared/redactSensitiveUrl';
 
@@ -211,6 +213,17 @@ export function auditMiddleware(req: Request, res: Response, next: NextFunction)
       details: auditDetails,
       success,
     }).catch((err: any) => {
+      if (isDemoEnvironment()) {
+        // Fixed message, approved labels and the error class only: no error
+        // text, stack, path, user or resource identifier.
+        logger.error('CRITICAL: PHI audit log write failed', {
+          errorClass: errorClassOf(err),
+          eventCategory: classification.eventCategory,
+          eventType,
+          resourceType: classification.resourceType,
+        });
+        return;
+      }
       logger.error('CRITICAL: PHI audit log write failed', {
         error: err.message,
         stack: err.stack,
@@ -227,7 +240,9 @@ export function auditMiddleware(req: Request, res: Response, next: NextFunction)
     });
 
     // HIPAA: Log PHI access to application logs as well for redundancy
-    if (isPHIAccess && success) {
+    if (isPHIAccess && success && isDemoEnvironment()) {
+      logger.info('PHI Access', { action: eventType, resource: classification.resourceType });
+    } else if (isPHIAccess && success) {
       logger.info('PHI Access', {
         userId,
         practiceId,
@@ -271,6 +286,6 @@ export async function logAuditEvent(params: {
       success: params.success ?? true,
     });
   } catch (err: any) {
-    logger.error('Failed to write audit log event', { error: err.message });
+    logger.error('Failed to write audit log event', errorLogData(err, { error: err.message }));
   }
 }

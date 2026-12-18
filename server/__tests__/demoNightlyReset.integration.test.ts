@@ -765,20 +765,126 @@ run('nightly demo reset (real Postgres)', () => {
       const practiceId = await demoPracticeId();
       const patient = await one('SELECT id FROM patients WHERE practice_id = $1 ORDER BY id LIMIT 1', [practiceId]);
       const columns = (await q("SELECT column_name AS c FROM information_schema.columns WHERE table_name = 'patients' AND column_name <> 'id' ORDER BY ordinal_position")).map((r) => `"${r.c}"`).join(', ');
-      const inFlight = new Client({ connectionString: dbUrl() });
-      await inFlight.connect();
-      await inFlight.query('BEGIN');
-      await inFlight.query(`INSERT INTO patients (${columns}) SELECT ${columns} FROM patients WHERE id = $1`, [patient.id]);
 
-      const running = runReset(); // has to wait for that transaction
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      expect((await one("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")).n).toBeGreaterThan(0);
-      await inFlight.query('COMMIT');
-      await inFlight.end();
+      // Everything below is bounded, and nothing it reports carries SQL text, error text
+      // or other sessions: only counts and short codes.
+      const TIMED_OUT = Symbol('timed out');
+      const within = async <T>(ms: number, work: Promise<T>): Promise<T | typeof TIMED_OUT> => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await Promise.race([work, new Promise<typeof TIMED_OUT>((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms); })]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      const safeCode = (value: unknown) => (typeof value === 'string' && /^[a-z][a-z_]{0,39}$/.test(value) ? value : 'unrecognised');
 
-      const result = await running;
-      expect(result.outcome, result.reason ?? '').toBe('completed');
-      expect(norm(await counts())).toEqual(norm(baseline));
+      // The write is held open on its own client; the lock probe uses a second one, so a
+      // probe can never be queued behind (or counted as) the transaction under test.
+      const bounds = { connectionString: dbUrl(), connectionTimeoutMillis: 5_000, statement_timeout: 5_000, query_timeout: 8_000 };
+      const inFlight = new Client(bounds);
+      const probe = new Client({ ...bounds, statement_timeout: 2_000, query_timeout: 3_000 });
+      let inFlightConnected = false;
+      let probeConnected = false;
+      let began = false;
+      let committed = false;
+      let running: ReturnType<typeof runReset> | undefined;
+      // Set if the reset settles before the write is released: a safe outcome code only.
+      let early: { kind: 'finished' | 'failed'; outcome?: string } | undefined;
+      let failed = false;
+      let failure: unknown;
+
+      try {
+        await inFlight.connect();
+        inFlightConnected = true;
+        await probe.connect();
+        probeConnected = true;
+        await inFlight.query('BEGIN');
+        began = true;
+        const inFlightPid = Number((await inFlight.query('SELECT pg_backend_pid() AS pid')).rows[0].pid);
+        await inFlight.query(`INSERT INTO patients (${columns}) SELECT ${columns} FROM patients WHERE id = $1`, [patient.id]);
+
+        running = runReset(); // has to wait for that transaction
+        running.then(
+          (r) => { early = { kind: 'finished', outcome: safeCode(r.outcome) }; },
+          () => { early = { kind: 'failed' }; },
+        );
+
+        // The wait that counts: a backend that is waiting on a lock held by THIS test's
+        // transaction (pg_blocking_pids) while running one of the reset's own row-lock
+        // statements. Both conditions are evaluated in the database. Up to 8 s overall,
+        // each probe up to 2 s, and three failed probes in a row end it.
+        let blockedByThisTransaction = 0;
+        let resetStatementBlocked = 0;
+        let probeFailures = 0;
+        let code: string | undefined;
+        const deadline = Date.now() + 8_000;
+        for (;;) {
+          if (early) { code = early.kind === 'failed' ? 'reset_failed_early' : 'reset_finished_early'; break; }
+          if (Date.now() >= deadline) { code = 'not_waiting_in_time'; break; }
+          try {
+            const res = await within(2_500, probe.query(
+              `SELECT
+                 count(*) FILTER (WHERE $1::int = ANY (pg_blocking_pids(pid)))::int AS by_this_transaction,
+                 count(*) FILTER (WHERE $1::int = ANY (pg_blocking_pids(pid)) AND (query LIKE $2 OR query LIKE $3))::int AS reset_statement
+               FROM pg_stat_activity
+               WHERE datname = current_database() AND state = 'active' AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`,
+              [inFlightPid, '%FROM practices WHERE is_demo IS TRUE ORDER BY id FOR UPDATE%', '%FROM users WHERE practice_id IS NULL OR practice_id IN%FOR UPDATE%'],
+            ));
+            if (res === TIMED_OUT) throw new Error('probe timed out');
+            probeFailures = 0;
+            blockedByThisTransaction = res.rows[0].by_this_transaction;
+            resetStatementBlocked = res.rows[0].reset_statement;
+            if (resetStatementBlocked > 0) break; // the reset is waiting for this transaction
+          } catch {
+            if (++probeFailures >= 3) { code = 'probe_failed'; break; }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        if (code) {
+          throw new Error(
+            `The reset was not confirmed waiting for the open write [${code}]: reset_outcome=${early?.outcome ?? 'none'} `
+            + `lock_state=${JSON.stringify({ blockedByThisTransaction, resetStatementBlocked })}`,
+          );
+        }
+
+        if ((await within(5_000, inFlight.query('COMMIT'))) === TIMED_OUT) throw new Error('The write could not be committed in time [commit_timeout]');
+        committed = true;
+
+        const result = await within(120_000, running);
+        if (result === TIMED_OUT) throw new Error('The reset did not complete after the write committed [reset_not_completed_in_time]');
+        expect(result.outcome, `outcome=${safeCode(result.outcome)}`).toBe('completed');
+        expect(norm(await counts())).toEqual(norm(baseline));
+      } catch (error) {
+        failed = true;
+        failure = error;
+      }
+
+      // Cleanup is bounded step by step and reported apart from the test result, as codes
+      // only. It cannot cancel a reset that is already running (there is no abort handle),
+      // so a reset that has not settled is reported as such.
+      const issues: string[] = [];
+      const step = async (name: string, ms: number, work: () => Promise<unknown>) => {
+        try {
+          if ((await within(ms, work())) === TIMED_OUT) issues.push(`${name}_timeout`);
+        } catch {
+          issues.push(`${name}_failed`);
+        }
+      };
+      if (began && !committed) await step('rollback', 5_000, () => inFlight.query('ROLLBACK'));
+      if (inFlightConnected) await step('close_write_client', 5_000, () => inFlight.end());
+      if (probeConnected) await step('close_probe_client', 5_000, () => probe.end());
+      if (running) {
+        const settled = await within(90_000, running.then(() => 'settled', () => 'settled_with_error'));
+        if (settled === TIMED_OUT) issues.push('reset_not_settled_may_still_be_running');
+        else if (settled === 'settled_with_error') issues.push('reset_ended_with_error');
+      }
+      if (issues.length > 0) {
+        const note = `Cleanup problems, separate from the test result: ${issues.join(', ')}`;
+        if (failed) console.error(note);
+        else throw new Error(note);
+      }
+      if (failed) throw failure;
     }, 240_000);
 
     it('the gate is given back after every outcome', async () => {

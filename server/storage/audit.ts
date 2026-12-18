@@ -11,6 +11,7 @@ import {
   patientPortalAccess,
   patientDocuments,
   patients,
+  practices,
   type AuditLog,
   type InsertAuditLog,
   type BaaRecord,
@@ -37,6 +38,7 @@ import { db } from "../db";
 import { eq, desc, and, or, gte, lte, lt, count, sum, sql, isNull, inArray, ne } from "drizzle-orm";
 import { createHash, randomBytes } from "crypto";
 import { getPatient, getPatientStatements } from "./patients";
+import { auditEntryForEnvironment, authorizationAuditEntryForEnvironment } from "../services/demoAuditAllowlist";
 
 // ==================== AUDIT LOG ====================
 
@@ -52,7 +54,7 @@ function stableStringify(value: any): string {
 // Canonical projection of the hashed columns, in a fixed order, computed
 // identically at write and verify time. Defaults are applied here so the hashed
 // value matches what is actually stored.
-function canonicalAuditPayload(e: Partial<InsertAuditLog>): string {
+export function canonicalAuditPayload(e: Partial<InsertAuditLog>): string {
   return stableStringify({
     eventCategory: e.eventCategory ?? null,
     eventType: e.eventType ?? null,
@@ -69,7 +71,10 @@ function canonicalAuditPayload(e: Partial<InsertAuditLog>): string {
 
 export async function createAuditLog(entry: InsertAuditLog): Promise<AuditLog> {
   // Normalize defaults once so the stored row and the hashed payload agree.
-  const normalized: InsertAuditLog = { ...entry, success: entry.success ?? true };
+  // In the demo environment, anything a visitor supplied is dropped here, before
+  // the hash is computed, so the hash covers exactly what is stored. Elsewhere
+  // the entry is unchanged.
+  const normalized: InsertAuditLog = auditEntryForEnvironment({ ...entry, success: entry.success ?? true });
 
   // Simple read-prev-then-insert (no transaction / advisory lock). This runs on
   // every PHI-access request via auditMiddleware, so it must NOT hold a pooled
@@ -110,9 +115,15 @@ export async function createAuditLog(entry: InsertAuditLog): Promise<AuditLog> {
  * was effectively not being recorded.
  */
 export async function createAuditLogEntry(entry: any): Promise<any> {
+  // Demo environment: only the practice (proven to be a demo practice), fixed
+  // labels and the outcome are stored; otherwise the write is refused.
+  const values = await authorizationAuditEntryForEnvironment(entry, async (practiceId) => {
+    const [row] = await db.select({ isDemo: practices.isDemo }).from(practices).where(eq(practices.id, practiceId)).limit(1);
+    return row?.isDemo === true;
+  });
   const [created] = await db
     .insert(authorizationAuditLog)
-    .values(entry)
+    .values(values)
     .returning();
   return created;
 }

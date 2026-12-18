@@ -8,8 +8,9 @@ import * as esbuild from 'esbuild';
 
 const result = await esbuild.build({
   // index: the server. demoMigrationGuard: the check that must pass before a
-  // schema push in the demo environment (npm run db:push:demo).
-  entryPoints: ['server/index.ts', 'server/demoMigrationGuard.ts'],
+  // schema push in the demo environment (npm run db:push:demo). demoMigrate:
+  // what the demo migration task runs after that push (npm run db:migrate:demo).
+  entryPoints: ['server/index.ts', 'server/demoMigrationGuard.ts', 'server/demoMigrate.ts'],
   bundle: true,
   platform: 'node',
   format: 'esm',

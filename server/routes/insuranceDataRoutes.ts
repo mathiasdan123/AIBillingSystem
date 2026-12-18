@@ -1,6 +1,7 @@
 import { Router, type Response } from 'express';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { consoleErrorSafe } from '../services/demoSafeLogging';
 import { payerIntegrationService, type DataType } from '../payer-integrations/payerIntegrationService';
 
 const router = Router();
@@ -81,7 +82,7 @@ router.get('/patients/:id/insurance-data', isAuthenticated, async (req: any, res
 
     res.json(response);
   } catch (error) {
-    console.error('Error fetching insurance data:', error);
+    consoleErrorSafe('Error fetching insurance data:', error);
     res.status(500).json({ message: 'Failed to fetch insurance data' });
   }
 });
@@ -166,7 +167,7 @@ router.post('/patients/:id/insurance-data/refresh', isAuthenticated, async (req:
       results,
     });
   } catch (error) {
-    console.error('Error refreshing insurance data:', error);
+    consoleErrorSafe('Error refreshing insurance data:', error);
     res.status(500).json({ message: 'Failed to refresh insurance data' });
   }
 });
@@ -274,7 +275,7 @@ router.get('/patients/:id/insurance-data/:type', isAuthenticated, async (req: an
       });
     }
   } catch (error) {
-    console.error('Error fetching insurance data:', error);
+    consoleErrorSafe('Error fetching insurance data:', error);
     res.status(500).json({ message: 'Failed to fetch insurance data' });
   }
 });
@@ -299,7 +300,7 @@ router.get('/payer-integrations', isAuthenticated, async (req: any, res: Respons
       }))
     );
   } catch (error) {
-    console.error('Error fetching payer integrations:', error);
+    consoleErrorSafe('Error fetching payer integrations:', error);
     res.status(500).json({ message: 'Failed to fetch payer integrations' });
   }
 });
@@ -316,7 +317,7 @@ router.get('/payer-integrations/health', isAuthenticated, async (req: any, res: 
 
     res.json(response);
   } catch (error) {
-    console.error('Error checking payer health:', error);
+    consoleErrorSafe('Error checking payer health:', error);
     res.status(500).json({ message: 'Failed to check payer health' });
   }
 });

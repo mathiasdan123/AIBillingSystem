@@ -17,6 +17,7 @@ import { Router, type Response, type NextFunction } from 'express';
 import crypto from 'crypto';
 import { storage } from '../storage';
 import { isAuthenticated } from '../replitAuth';
+import { refuseDemoCatalogEdit } from '../services/demoCatalog';
 import logger from '../services/logger';
 import { cache, CacheKeys, CacheTTL } from '../services/cacheService';
 import { parseRefId, sessionBelongsTo } from '../utils/clinicalOwnership';
@@ -129,6 +130,9 @@ router.post('/icd10-codes', isAuthenticated, async (req: any, res) => {
     const existingCodes = await storage.getIcd10Codes();
     const existing = existingCodes.find((c: any) => String(c.code).toUpperCase() === normalized);
     if (existing) return res.json(existing);
+
+    // Demo environment: the shared code list is read-only. Explained here; no write is attempted.
+    if (refuseDemoCatalogEdit(res, 'diagnosisCode')) return;
 
     const created = await storage.createIcd10Code({
       code: normalized,

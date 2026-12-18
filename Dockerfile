@@ -100,6 +100,8 @@ COPY shared ./shared
 # same file the production image carries as dist/demoMigrationGuard.js).
 COPY server/demoMigrationGuard.ts ./server/demoMigrationGuard.ts
 COPY server/services/demoEnvironment.ts ./server/services/demoEnvironment.ts
+COPY server/services/demoMigrationHold.ts ./server/services/demoMigrationHold.ts
+COPY server/services/demoHoldReleaseAuthority.ts ./server/services/demoHoldReleaseAuthority.ts
 RUN npx esbuild server/demoMigrationGuard.ts --bundle --platform=node --format=esm --packages=external \
       --outfile=dist/demoMigrationGuard.js && \
     rm -rf server
