@@ -10,6 +10,7 @@ import {
   Brain, Zap, Lock, ArrowRight, Mail, Phone, Send, Monitor
 } from "lucide-react";
 import { AuthModal } from "@/components/AuthModal";
+import { DEMO_AUTOSTART_FAILED_MESSAGE, DEMO_FAILED_MESSAGE, DEMO_UNAVAILABLE_MESSAGE, consumeDemoStart, isDemoAvailableHere, openDemo } from "@/lib/demoHandoff";
 
 export default function Landing() {
   const [, setLocation] = useLocation();
@@ -31,32 +32,30 @@ export default function Landing() {
   };
 
   const [demoLoading, setDemoLoading] = useState(false);
+  const demoAvailable = isDemoAvailableHere();
+
+  // Arriving from the main site's Try Demo button: on the demo origin only,
+  // the start marker is consumed once and the demo sign-in runs.
+  useEffect(() => {
+    consumeDemoStart().then((result) => {
+      if (result === 'signed-in') window.location.href = '/';
+      else if (result === 'failed') {
+        toast({ title: 'Demo did not start', description: DEMO_AUTOSTART_FAILED_MESSAGE, variant: 'destructive' });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleTryDemo = async () => {
     setDemoLoading(true);
     try {
-      const res = await fetch('/api/demo-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-      });
-      if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try {
-          const body = await res.json();
-          if (body?.message) detail = body.message;
-        } catch { /* non-JSON body */ }
-        throw new Error(detail);
+      const result = await openDemo();
+      if (result === 'signed-in') window.location.href = '/';
+      else if (result === 'unavailable') {
+        toast({ title: 'Demo not open yet', description: DEMO_UNAVAILABLE_MESSAGE });
+      } else if (result === 'failed') {
+        toast({ title: 'Demo could not start', description: DEMO_FAILED_MESSAGE, variant: 'destructive' });
       }
-      window.location.href = '/';
-    } catch (err) {
-      // Never fail silently on the flagship button — say what happened, then
-      // offer the login modal as the fallback.
-      toast({
-        title: 'Demo is taking a moment',
-        description: `${err instanceof Error ? err.message : 'Connection problem'} — please try again in ~30 seconds. If it keeps happening, refresh the page first.`,
-        variant: 'destructive',
-      });
-      setAuthModalOpen(true);
     } finally {
       setDemoLoading(false);
     }
@@ -129,8 +128,8 @@ export default function Landing() {
             Zero tech skills needed. We walk you through every step — setup takes 2 minutes.
           </p>
           <div className="flex flex-col sm:flex-row gap-4 justify-center mb-6">
-            <Button size="lg" onClick={handleTryDemo} disabled={demoLoading} className="px-8 py-6 text-lg bg-green-600 hover:bg-green-700 text-white">
-              {demoLoading ? 'Loading...' : 'Try Free Demo'} <ArrowRight className="ml-2 w-5 h-5" />
+            <Button size="lg" onClick={handleTryDemo} disabled={demoLoading || !demoAvailable} className="px-8 py-6 text-lg bg-green-600 hover:bg-green-700 text-white">
+              {demoLoading ? 'Loading...' : demoAvailable ? 'Try Free Demo' : 'Demo opening soon'} <ArrowRight className="ml-2 w-5 h-5" />
             </Button>
             <Button size="lg" variant="outline" onClick={() => setLocation('/signup')} className="px-8 py-6 text-lg border-blue-500 text-blue-600 hover:bg-blue-50">
               Start Free Trial
@@ -547,10 +546,10 @@ export default function Landing() {
               <Button
                 size="lg"
                 onClick={handleTryDemo}
-                disabled={demoLoading}
+                disabled={demoLoading || !demoAvailable}
                 className="px-8 py-6 text-lg bg-blue-500 hover:bg-blue-600 text-white"
               >
-                Try It Free <ArrowRight className="ml-2 w-5 h-5" />
+                {demoAvailable ? 'Try It Free' : 'Demo opening soon'} <ArrowRight className="ml-2 w-5 h-5" />
               </Button>
               <Button
                 size="lg"
