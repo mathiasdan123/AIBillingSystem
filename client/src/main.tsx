@@ -4,8 +4,13 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { installChunkReloadListener } from "./lib/chunkReloadGuard";
 import { isBrowserErrorReportingEnabled } from "./lib/appEnvironment";
+import { takeDemoStartMarker } from "./lib/demoHandoff";
 import "./index.css";
 import "./i18n"; // Initialize i18n before rendering
+
+// Demo origin only: clear the one-click start marker from the address before
+// anything renders, signed in or not.
+takeDemoStartMarker();
 
 // Initialize Sentry for frontend error tracking (optional — no-ops if DSN is not set).
 // Never on a page served by the demo environment: the DSN is fixed when the
