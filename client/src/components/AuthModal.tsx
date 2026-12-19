@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
 import { useLocation } from 'wouter';
+import { DEMO_FAILED_MESSAGE, DEMO_UNAVAILABLE_MESSAGE, isDemoAvailableHere, openDemo } from '@/lib/demoHandoff';
 import { Eye, EyeOff, CheckCircle, XCircle } from 'lucide-react';
 
 interface AuthModalProps {
@@ -38,6 +39,7 @@ export function AuthModal({ open, onOpenChange }: AuthModalProps) {
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const demoAvailable = isDemoAvailableHere();
   const [showPassword, setShowPassword] = useState(false);
   const [forgotEmailSent, setForgotEmailSent] = useState(false);
   const [ssoPracticeId, setSsoPracticeId] = useState('');
@@ -457,28 +459,27 @@ export function AuthModal({ open, onOpenChange }: AuthModalProps) {
                     type="button"
                     variant="default"
                     className="w-full bg-green-600 hover:bg-green-700"
-                    disabled={isLoading}
+                    disabled={isLoading || !demoAvailable}
                     onClick={async () => {
                       setIsLoading(true);
                       try {
-                        const res = await fetch('/api/demo-login', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          credentials: 'include',
-                        });
-                        if (!res.ok) throw new Error('Demo login failed');
-                        toast({ title: 'Welcome!', description: 'Logged in as Demo Admin.' });
-                        resetForm();
-                        onOpenChange(false);
-                        window.location.reload();
-                      } catch (error: any) {
-                        toast({ title: 'Error', description: error.message, variant: 'destructive' });
+                        const result = await openDemo();
+                        if (result === 'signed-in') {
+                          toast({ title: 'Welcome!', description: 'Logged in as Demo Admin.' });
+                          resetForm();
+                          onOpenChange(false);
+                          window.location.reload();
+                        } else if (result === 'unavailable') {
+                          toast({ title: 'Demo not open yet', description: DEMO_UNAVAILABLE_MESSAGE });
+                        } else if (result === 'failed') {
+                          toast({ title: 'Error', description: DEMO_FAILED_MESSAGE, variant: 'destructive' });
+                        }
                       } finally {
                         setIsLoading(false);
                       }
                     }}
                   >
-                    Try Demo
+                    {demoAvailable ? 'Try Demo' : 'Demo opening soon'}
                   </Button>
                   <Button
                     type="button"
