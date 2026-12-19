@@ -68,6 +68,7 @@
     "@types/multer": "^2.0.0",
     "@types/pdfkit": "^0.17.5",
     "@types/pg": "^8.16.0",
+    "@zoom/videosdk-ui-toolkit": "1.9.8",
     "argon2": "^0.44.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

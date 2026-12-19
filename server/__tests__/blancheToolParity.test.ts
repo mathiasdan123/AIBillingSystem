@@ -128,6 +128,7 @@ const PARITY_TOOLS: ReadonlySet<string> = new Set([
   'session_end',
   'session_start',
   'sign_soap_note',
+  'start_telehealth_visit',
   'submit_claim',
   'suggest_appointment_slot',
   'suggest_claim_correction',

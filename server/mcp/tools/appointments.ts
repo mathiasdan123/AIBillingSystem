@@ -562,6 +562,8 @@ export function registerAppointmentTools(
         const { sendEmail } = await import('../../services/emailService');
         const { appointmentReminder } = await import('../../services/emailTemplates');
         const { isEmailConfigured } = await import('../../email');
+        const { reminderJoinUrl } = await import('../../services/telehealthVisit');
+        const joinUrl = await reminderJoinUrl(appointment);
 
         const startTime = new Date(appointment.startTime);
         const appointmentTime = startTime.toLocaleTimeString('en-US', {
@@ -583,6 +585,7 @@ export function registerAppointmentTools(
               appointmentDate: startTime,
               appointmentTime,
               providerName: undefined,
+              telehealthJoinUrl: joinUrl || undefined,
               practiceName,
               practiceAddress: practice?.address || undefined,
               practicePhone: practice?.phone || undefined,
@@ -603,6 +606,8 @@ export function registerAppointmentTools(
               startTime,
               practiceName,
               practice?.phone || undefined,
+              undefined,
+              joinUrl,
             );
             smsSent = smsResult.success;
             if (!smsResult.success) errors.push(`SMS: ${smsResult.error || 'failed'}`);
@@ -640,5 +645,40 @@ export function registerAppointmentTools(
       channel: z.string().optional().describe('Delivery channel: "email", "sms", or "both" (default)'),
     },
     (input) => sendAppointmentReminder(input, context),
+  );
+
+  // ── start_telehealth_visit ──
+  // Mirrors the in-app dispatcher. Returns links only, never video credentials.
+  const startTelehealthVisit = withAudit(
+    'start_telehealth_visit',
+    'appointment',
+    true,
+    withMcpMutationGate(
+      async (input: { appointmentId: number; markAsTelehealth?: boolean }, ctx: McpPracticeContext) => {
+        const { prepareTelehealthVisit } = await import('../../services/telehealthVisit');
+        const visit = await prepareTelehealthVisit({
+          appointmentId: input.appointmentId,
+          practiceId: ctx.practiceId,
+          userId: ctx.userId,
+          markAsTelehealth: input.markAsTelehealth === true,
+        });
+        return {
+          ...visit,
+          message: visit.action === 'rejoin'
+            ? 'The visit is already in progress. Open the visit page to rejoin.'
+            : 'The visit is ready. Open the visit page to start it; the family waits until you do.',
+          ...(visit.testDataOnly ? { notice: 'No BAA is in place with the video provider yet. Use test data only.' } : {}),
+        };
+      },
+    ),
+  );
+  server.tool(
+    'start_telehealth_visit',
+    'Start or rejoin a telehealth (video) visit for an appointment. Returns the therapist\'s visit-page path and the family\'s join link; the family waits until the therapist starts. Only the appointment\'s therapist or a practice admin. Never returns video credentials; cloud recording is always off.',
+    {
+      appointmentId: z.number().describe('The telehealth appointment'),
+      markAsTelehealth: z.boolean().optional().describe('Convert an in-person appointment to telehealth first (claims then bill POS 10 + modifier 95). Default false.'),
+    },
+    (input) => startTelehealthVisit(input, context),
   );
 }
