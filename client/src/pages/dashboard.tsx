@@ -11,6 +11,7 @@ import { useMutation } from "@tanstack/react-query";
 import DashboardStats from "@/components/DashboardStats";
 import PatientArAgingSummary from "@/components/PatientArAgingSummary";
 import AtRiskAuthorizationsWidget from "@/components/AtRiskAuthorizationsWidget";
+import PriorAuthFollowUpWidget from "@/components/PriorAuthFollowUpWidget";
 import CredentialingDeadlinesWidget from "@/components/CredentialingDeadlinesWidget";
 import PreSessionAuthCheckWidget from "@/components/PreSessionAuthCheckWidget";
 import MissingPlanDocumentsWidget from "@/components/MissingPlanDocumentsWidget";
@@ -496,6 +497,7 @@ export default function Dashboard() {
         <PatientArAgingSummary />
         <PreSessionAuthCheckWidget />
         <AtRiskAuthorizationsWidget />
+        <PriorAuthFollowUpWidget />
         <CredentialingDeadlinesWidget />
         <MissingPlanDocumentsWidget practiceId={practiceId} />
       </div>

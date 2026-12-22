@@ -24,6 +24,7 @@ import BenefitsVerificationCard from "@/components/BenefitsVerificationCard";
 import CoordinationOfBenefitsCard from "@/components/CoordinationOfBenefitsCard";
 import InsuranceDocumentsSection from "@/components/InsuranceDocumentsSection";
 import PriorAuthorizationsSection from "@/components/PriorAuthorizationsSection";
+import PriorAuthRequestsSection from "@/components/PriorAuthRequestsSection";
 import { Skeleton, CardGridSkeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Progress } from "@/components/ui/progress";
@@ -2064,6 +2065,14 @@ export default function Patients() {
               {/* Prior Authorizations */}
               <div className="border-t pt-4">
                 <PriorAuthorizationsSection patientId={selectedPatient.id} />
+              </div>
+
+              {/* Authorization requests: pre-send check, request form, follow-up */}
+              <div className="border-t pt-4">
+                <PriorAuthRequestsSection
+                  patientId={selectedPatient.id}
+                  payerName={selectedPatient.insuranceProvider}
+                />
               </div>
 
               {/* Insurance Documents Upload */}
