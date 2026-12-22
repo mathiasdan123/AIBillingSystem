@@ -22,7 +22,7 @@
 set -e
 
 REGION="${AWS_REGION:-us-east-1}"
-WAF_LOG_GROUP="aws-waf-logs-therapybill-production"
+WAF_LOG_GROUP="aws-waf-logs-therapybill-prod"
 BLOCKLIST_NAME="therapybill-scanner-blocklist"
 BLOCKLIST_ID="e1eefff7-61fc-4019-9b98-0a20b3427e78"
 ALLOWLIST_FILE="$(cd "$(dirname "$0")" && pwd)/known-tooling-ips.txt"
@@ -91,7 +91,7 @@ BLOCKED_RAW=$(aws --region "$REGION" wafv2 get-ip-set --scope REGIONAL \
 echo
 echo "Pulling top IPs by 401 count from app log..."
 QID=$(aws --region "$REGION" logs start-query \
-  --log-group-name aws-waf-logs-therapybill-production \
+  --log-group-name aws-waf-logs-therapybill-prod \
   --start-time "$START_EPOCH" --end-time "$END_EPOCH" \
   --query-string 'fields `httpRequest.clientIp` | stats count() as hits by `httpRequest.clientIp` | sort hits desc | limit 20' \
   --query 'queryId' --output text)

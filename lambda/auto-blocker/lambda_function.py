@@ -22,7 +22,7 @@ import os
 import boto3
 
 REGION = "us-east-1"
-WAF_LOG_GROUP = "aws-waf-logs-therapybill-production"
+WAF_LOG_GROUP = "aws-waf-logs-therapybill-prod"
 IPSET_NAME = "therapybill-scanner-blocklist"
 IPSET_ID = "e1eefff7-61fc-4019-9b98-0a20b3427e78"
 IPSET_SCOPE = "REGIONAL"
