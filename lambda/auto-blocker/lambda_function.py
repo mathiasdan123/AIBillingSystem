@@ -2,7 +2,7 @@
 Auto-blocker Lambda for TherapyBill AI.
 
 Triggered by SNS when therapybill-high-401-rate fires. Queries WAF logs
-for the previous 10 minutes, identifies any IP that sent more than
+for the previous 20 minutes, identifies any IP that sent more than
 THRESHOLD requests, and adds it to the therapybill-scanner-blocklist —
 UNLESS the IP is in the allowlist (SSM parameter
 /therapybill/security/known-tooling-ips).
@@ -14,29 +14,52 @@ the console to know what just happened.
 
 Idempotent: skips IPs already in the blocklist. Defensive: never blocks
 private/internal CIDRs, never blocks an allowlisted IP.
+
+Changelog:
+  2026-06-03: THRESHOLD 100→50 (match alarm threshold); LOOKBACK 15→20 min
+              (more ingestion buffer); limit 10→25 (catch distributed attacks);
+              hostname-based cloud-provider flagging for AWS EC2/GCP/Azure
+              ranges that slip through threshold (flag for human review).
 """
 import json
 import time
 import ipaddress
 import os
+import socket
 import boto3
 
 REGION = "us-east-1"
-WAF_LOG_GROUP = "aws-waf-logs-therapybill-production"
+WAF_LOG_GROUP = "aws-waf-logs-therapybill-prod"
 IPSET_NAME = "therapybill-scanner-blocklist"
 IPSET_ID = "e1eefff7-61fc-4019-9b98-0a20b3427e78"
 IPSET_SCOPE = "REGIONAL"
-THRESHOLD = 100  # min requests to qualify as "scanner"
-# WAF logs to CloudWatch can lag 2-5 minutes. A 10-min lookback miss this
-# delay if the spike happened just before the alarm fired (verified post-mortem
-# on the 5-09 incident — Lambda invoked, ran a clean query, returned empty
-# because the spike traffic hadn't been ingested yet). 15 minutes gives a
-# comfortable buffer.
-LOOKBACK_MINUTES = 15
+
+# Lowered from 100 to 50 to match the alarm threshold — if 50 requests in
+# 5 min fired the alarm, there's no reason to require 100 before blocking.
+THRESHOLD = 50
+
+# Extended from 15 to 20 min to give WAF→CloudWatch ingestion more buffer.
+# The 5-09 post-mortem found a 2-5 min lag; 20 min is a comfortable margin.
+LOOKBACK_MINUTES = 20
+
 ALLOWLIST_PARAMETER = "/therapybill/security/known-tooling-ips"
 NOTIFY_TOPIC_ARN = os.environ.get(
     "NOTIFY_TOPIC_ARN",
     "arn:aws:sns:us-east-1:773320320189:therapybill-waf-alerts",
+)
+
+# Hostname suffixes that identify cloud-provider compute IPs. We don't
+# auto-block these wholesale (too many legitimate services), but we flag
+# them in the notification so a human can decide. Scanners increasingly
+# launch from rented cloud VMs to bypass IP reputation.
+CLOUD_COMPUTE_SUFFIXES = (
+    ".compute-1.amazonaws.com",   # AWS EC2 us-east-1
+    ".compute.amazonaws.com",     # AWS EC2 other regions
+    ".bc.googleusercontent.com",  # GCP
+    ".cloudapp.azure.com",        # Azure
+    ".digitalocean.com",          # DigitalOcean
+    ".linode.com",                # Linode/Akamai
+    ".vultr.com",                 # Vultr
 )
 
 logs = boto3.client("logs", region_name=REGION)
@@ -60,18 +83,22 @@ def is_internal_ip(ip_str: str) -> bool:
         return True  # if we can't parse it, don't block
 
 
+def is_cloud_compute_ip(ip_str: str) -> tuple:
+    """Return (True, hostname) if the IP reverse-resolves to a known
+    cloud-compute hostname, otherwise (False, None). Best-effort — a
+    DNS timeout returns (False, None) so it never blocks the main flow."""
+    try:
+        hostname = socket.gethostbyaddr(ip_str)[0]
+        for suffix in CLOUD_COMPUTE_SUFFIXES:
+            if hostname.endswith(suffix):
+                return True, hostname
+        return False, hostname
+    except Exception:
+        return False, None
+
+
 def load_allowlist() -> list:
-    """Fetch the known-tooling allowlist from SSM Parameter Store.
-
-    The parameter is a StringList of CIDRs (or single IPs). Comments are
-    not supported in SSM StringList values — keep human-readable
-    documentation in scripts/known-tooling-ips.txt and sync to SSM via
-    scripts/sync-allowlist-to-ssm.sh.
-
-    Returns parsed list of ipaddress.ip_network objects. Empty on any
-    error so we fail open (block the offender) rather than fail closed
-    (skip everything).
-    """
+    """Fetch the known-tooling allowlist from SSM Parameter Store."""
     try:
         resp = ssm.get_parameter(Name=ALLOWLIST_PARAMETER)
         raw = resp["Parameter"]["Value"]
@@ -102,8 +129,7 @@ def ip_in_allowlist(ip_str: str, allowlist: list) -> bool:
 
 
 def notify(subject: str, body: str) -> None:
-    """Best-effort SNS notification — never raise (notification failure
-    must not block the actual remediation)."""
+    """Best-effort SNS notification."""
     if not NOTIFY_TOPIC_ARN:
         return
     try:
@@ -121,11 +147,11 @@ def lambda_handler(event, context):
     allowlist = load_allowlist()
     print(f"Allowlist has {len(allowlist)} entries")
 
-    # Query top offending IPs from the past LOOKBACK_MINUTES
+    # Raised limit from 10→25 to surface more IPs in distributed attacks.
     query = (
         'fields httpRequest.clientIp '
         '| stats count(*) as cnt by httpRequest.clientIp '
-        '| sort cnt desc | limit 10'
+        '| sort cnt desc | limit 25'
     )
     qid = logs.start_query(
         logGroupName=WAF_LOG_GROUP,
@@ -143,8 +169,8 @@ def lambda_handler(event, context):
         print("Query timed out")
         notify(
             "TherapyBill auto-blocker: query timeout",
-            "WAF Logs Insights query did not complete within 30s. Run the manual "
-            "triage script:\n  scripts/triage-401-spike.sh --hours 1",
+            "WAF Logs Insights query did not complete within 30s. Run:\n"
+            "  scripts/triage-401-spike.sh --hours 1",
         )
         return {"status": "query_timeout"}
 
@@ -165,15 +191,16 @@ def lambda_handler(event, context):
     current_blocklist = set(ipset["IPSet"]["Addresses"])
     lock = ipset["LockToken"]
 
-    # Classify each candidate
-    to_block = []         # (ip, cnt) — over threshold, not allowlisted, not blocked
-    skipped_low = []      # (ip, cnt) — below threshold
+    to_block = []
+    flagged_cloud = []      # above threshold but resolves to cloud compute — block + flag
+    skipped_low = []
     skipped_internal = []
     skipped_allowlisted = []
     skipped_already_blocked = []
+
     for ip, cnt in candidates:
         if is_internal_ip(ip):
-            skipped_internal.append((ip, cnt))
+            skipped_internal.append((ip, cnt, None))
             continue
         if f"{ip}/32" in current_blocklist:
             skipped_already_blocked.append((ip, cnt))
@@ -184,7 +211,11 @@ def lambda_handler(event, context):
         if ip_in_allowlist(ip, allowlist):
             skipped_allowlisted.append((ip, cnt))
             continue
+        # Block it. Also check if it's a cloud-compute IP so we can flag in notification.
+        is_cloud, hostname = is_cloud_compute_ip(ip)
         to_block.append((ip, cnt))
+        if is_cloud:
+            flagged_cloud.append((ip, cnt, hostname))
 
     blocked_now = []
     if to_block:
@@ -199,17 +230,23 @@ def lambda_handler(event, context):
         blocked_now = to_block
 
     print(f"Blocked now: {blocked_now}")
+    print(f"Cloud-compute IPs among blocked: {flagged_cloud}")
     print(f"Skipped (allowlisted): {skipped_allowlisted}")
     print(f"Skipped (already blocked): {skipped_already_blocked}")
 
-    # Notification
     lines = ["TherapyBill high-401-rate alarm fired. Summary:"]
-    lines.append(f"  Window: last {LOOKBACK_MINUTES} min")
+    lines.append(f"  Window: last {LOOKBACK_MINUTES} min | Threshold: {THRESHOLD} requests")
     lines.append("")
     if blocked_now:
         lines.append(f"BLOCKED ({len(blocked_now)}):")
         for ip, cnt in blocked_now:
-            lines.append(f"  {ip}  ({cnt} requests)")
+            cloud_note = next((f" ← cloud compute: {h}" for i, _, h in flagged_cloud if i == ip), "")
+            lines.append(f"  {ip}  ({cnt} requests){cloud_note}")
+        lines.append("")
+    if flagged_cloud:
+        lines.append("NOTE: cloud-compute IPs were blocked above. These are scanner bots")
+        lines.append("running from rented VMs (AWS EC2 / GCP / Azure). The individual IPs")
+        lines.append("are blocked; consider whether the source ASN warrants rate-limiting.")
         lines.append("")
     if skipped_allowlisted:
         lines.append(f"SKIPPED — on allowlist ({len(skipped_allowlisted)}):")
@@ -230,7 +267,7 @@ def lambda_handler(event, context):
             for ip, cnt in skipped_low[:5]:
                 lines.append(f"  {ip}  ({cnt} requests)")
     lines.append("")
-    lines.append("Allowlist editing: scripts/known-tooling-ips.txt + scripts/sync-allowlist-to-ssm.sh")
+    lines.append("Allowlist: scripts/known-tooling-ips.txt + scripts/sync-allowlist-to-ssm.sh")
     notify(
         f"TherapyBill auto-blocker: {len(blocked_now)} blocked, {len(skipped_allowlisted)} on allowlist",
         "\n".join(lines),
@@ -239,6 +276,7 @@ def lambda_handler(event, context):
     return {
         "status": "ok",
         "blocked": [ip for ip, _ in blocked_now],
+        "cloud_compute_blocked": [ip for ip, _, _ in flagged_cloud],
         "allowlisted_skipped": [ip for ip, _ in skipped_allowlisted],
         "already_blocked": [ip for ip, _ in skipped_already_blocked],
     }

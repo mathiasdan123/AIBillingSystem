@@ -17,7 +17,7 @@
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
-WAF_LOG_GROUP="aws-waf-logs-therapybill-production"
+WAF_LOG_GROUP="aws-waf-logs-therapybill-prod"
 APP_LOG_GROUP="/ecs/therapybill-app"
 BLOCKLIST_NAME="therapybill-scanner-blocklist"
 BLOCKLIST_ID="e1eefff7-61fc-4019-9b98-0a20b3427e78"
@@ -71,7 +71,7 @@ APP_HITS=$(aws --region "$REGION" logs filter-log-events \
   --start-time "${START_EPOCH}000" \
   --end-time "${END_EPOCH}000" \
   --filter-pattern '" 401 "' \
-  --query 'events[].message' --output text 2>/dev/null || true)
+  --query 'events[].message' --output text 2>/dev/null | tr '\t' '\n' || true)
 
 if [[ -z "$APP_HITS" ]]; then
   echo "  (no 401 events in app log for this window)"
