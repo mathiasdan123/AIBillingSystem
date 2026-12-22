@@ -2,8 +2,8 @@
  * Prior authorization request form (PDF) and the follow-up reminder email.
  * Synthetic values only.
  */
-import { describe, it, expect } from 'vitest';
-import { PDFParse } from 'pdf-parse';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import PDFDocument from 'pdfkit';
 import { buildDocumentChecklist, formatFormDate, renderPriorAuthForm, type PriorAuthFormInput } from '../services/priorAuthFormRenderer';
 import { buildFollowUpReminder } from '../services/priorAuthFollowUpReminder';
 
@@ -18,18 +18,32 @@ const form = (overrides: Partial<PriorAuthFormInput> = {}): PriorAuthFormInput =
   ...overrides,
 });
 
-async function textOf(buffer: Buffer): Promise<{ text: string; pages: number }> {
-  const parser = new PDFParse({ data: new Uint8Array(buffer) });
-  const result = await parser.getText();
-  await parser.destroy();
-  return { text: result.text.replace(/\s+/g, ' '), pages: result.total };
+/**
+ * Renders the form while recording every string it writes and every page it
+ * starts. Reading the finished PDF back needs a canvas library that is not
+ * installed everywhere, so the test watches the writer instead.
+ */
+async function render(input: PriorAuthFormInput): Promise<{ buffer: Buffer; text: string; pages: number }> {
+  const written: string[] = [];
+  const originalText = (PDFDocument.prototype as any).text;
+  const spy = vi.spyOn(PDFDocument.prototype as any, 'text').mockImplementation(function (this: any, ...args: unknown[]) {
+    written.push(String(args[0]));
+    return originalText.apply(this, args);
+  });
+  const pageSpy = vi.spyOn(PDFDocument.prototype as any, 'addPage');
+  const buffer = await renderPriorAuthForm(input);
+  const pages = pageSpy.mock.calls.length;
+  spy.mockRestore();
+  pageSpy.mockRestore();
+  return { buffer, text: written.join(' ').replace(/\s+/g, ' '), pages };
 }
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('renderPriorAuthForm', () => {
   it('prints the member, provider, service and documents, with the letter on its own page', async () => {
-    const buffer = await renderPriorAuthForm(form());
+    const { buffer, text, pages } = await render(form());
     expect(buffer.subarray(0, 5).toString()).toBe('%PDF-');
-    const { text, pages } = await textOf(buffer);
     expect(pages).toBe(2);
     for (const expected of [
       'Prior Authorization Request', 'Synthetic Health', 'Synthetic Review Co', 'Test Patient', '05/05/2018', 'M123456', 'G77',
@@ -42,8 +56,7 @@ describe('renderPriorAuthForm', () => {
 
   it('is one page with no letter, and shows a dash for values that are missing', async () => {
     const base = form();
-    const buffer = await renderPriorAuthForm({ ...base, letter: null, patient: { ...base.patient, memberId: null }, documents: [] });
-    const { text, pages } = await textOf(buffer);
+    const { text, pages } = await render({ ...base, letter: null, patient: { ...base.patient, memberId: null }, documents: [] });
     expect(pages).toBe(1);
     expect(text).not.toContain('Letter of Medical Necessity');
     expect(text).toContain('None listed.');
