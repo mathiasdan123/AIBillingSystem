@@ -4323,6 +4323,133 @@ export const insertTreatmentAuthorizationSchema = createInsertSchema(treatmentAu
 export type TreatmentAuthorization = typeof treatmentAuthorizations.$inferSelect;
 export type InsertTreatmentAuthorization = z.infer<typeof insertTreatmentAuthorizationSchema>;
 
+// ==================== Prior Authorization Requests ====================
+//
+// The work that happens BEFORE a treatment authorization exists: what each
+// payer asks for, the request the practice prepares, and the follow-up until
+// the payer decides. TherapyBill prepares the request; a person at the
+// practice submits it to the payer and records what happened.
+
+/** Whether a payer needs an authorization for a service. */
+export const PRIOR_AUTH_REQUIRED_VALUES = ["yes", "no", "after_visits", "unknown"] as const;
+export type PriorAuthRequired = (typeof PRIOR_AUTH_REQUIRED_VALUES)[number];
+
+/** How a request reaches the payer. */
+export const PRIOR_AUTH_SUBMISSION_METHODS = ["portal", "phone", "fax", "email", "mail", "other"] as const;
+export type PriorAuthSubmissionMethod = (typeof PRIOR_AUTH_SUBMISSION_METHODS)[number];
+
+/** Where a request stands. approved, denied and withdrawn are final. */
+export const PRIOR_AUTH_REQUEST_STATUSES = ["draft", "submitted", "pending_info", "approved", "denied", "withdrawn"] as const;
+export type PriorAuthRequestStatus = (typeof PRIOR_AUTH_REQUEST_STATUSES)[number];
+
+// What a payer asks for, as confirmed by the practice. One row per payer, or
+// per payer and CPT code when a code has its own rule. Nothing here is
+// supplied by TherapyBill: each row records what the practice was told and when.
+export const priorAuthRequirements = pgTable("prior_auth_requirements", {
+  id: serial("id").primaryKey(),
+  practiceId: integer("practice_id").references(() => practices.id).notNull(),
+  insuranceId: integer("insurance_id").references(() => insurances.id),
+  payerName: varchar("payer_name").notNull(),
+  // Null means the rule covers every code for this payer.
+  cptCode: varchar("cpt_code"),
+  authRequired: varchar("auth_required").default("unknown").notNull(), // PRIOR_AUTH_REQUIRED_VALUES
+  // With authRequired = after_visits: the visit count after which one is needed.
+  visitThreshold: integer("visit_threshold"),
+  requiredDocuments: jsonb("required_documents").$type<string[]>(),
+  submissionMethod: varchar("submission_method"), // PRIOR_AUTH_SUBMISSION_METHODS
+  portalUrl: varchar("portal_url"),
+  phone: varchar("phone"),
+  // A separate company that reviews requests for the payer, when there is one.
+  reviewOrganization: varchar("review_organization"),
+  typicalTurnaroundDays: integer("typical_turnaround_days"),
+  followUpIntervalDays: integer("follow_up_interval_days"),
+  notes: text("notes"),
+  // The day someone at the practice last confirmed this with the payer.
+  lastVerifiedDate: date("last_verified_date"),
+  createdBy: varchar("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => [
+  index("idx_prior_auth_requirements_practice").on(table.practiceId),
+  index("idx_prior_auth_requirements_practice_payer").on(table.practiceId, table.payerName),
+]);
+
+export const insertPriorAuthRequirementSchema = createInsertSchema(priorAuthRequirements).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type PriorAuthRequirement = typeof priorAuthRequirements.$inferSelect;
+export type InsertPriorAuthRequirement = z.infer<typeof insertPriorAuthRequirementSchema>;
+
+// One request to a payer, from draft to decision.
+export const priorAuthRequests = pgTable("prior_auth_requests", {
+  id: serial("id").primaryKey(),
+  practiceId: integer("practice_id").references(() => practices.id).notNull(),
+  patientId: integer("patient_id").references(() => patients.id).notNull(),
+  insuranceId: integer("insurance_id").references(() => insurances.id),
+  payerName: varchar("payer_name"),
+  cptCode: varchar("cpt_code").notNull(),
+  diagnosisCode: varchar("diagnosis_code").notNull(),
+  requestedUnits: integer("requested_units").notNull(),
+  requestedStartDate: date("requested_start_date"),
+  requestedEndDate: date("requested_end_date"),
+  frequency: varchar("frequency"),
+  status: varchar("status").default("draft").notNull(), // PRIOR_AUTH_REQUEST_STATUSES
+  // Names of the supporting documents the practice has ready to send.
+  attachedDocuments: jsonb("attached_documents").$type<string[]>(),
+  // Letter of medical necessity. Clinical text, so stored as an EncryptedField
+  // (AES-256-GCM via phiEncryptionService), never as plain text.
+  letterEnc: jsonb("letter_enc"),
+  submissionMethod: varchar("submission_method"),
+  submittedDate: date("submitted_date"),
+  payerReferenceNumber: varchar("payer_reference_number"),
+  nextFollowUpDate: date("next_follow_up_date"),
+  lastFollowUpDate: date("last_follow_up_date"),
+  followUpCount: integer("follow_up_count").default(0).notNull(),
+  decisionDate: date("decision_date"),
+  deniedReason: text("denied_reason"),
+  // Set when an approval was recorded and became a tracked authorization.
+  treatmentAuthorizationId: integer("treatment_authorization_id").references(() => treatmentAuthorizations.id),
+  createdBy: varchar("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => [
+  index("idx_prior_auth_requests_practice").on(table.practiceId),
+  index("idx_prior_auth_requests_practice_patient").on(table.practiceId, table.patientId),
+  index("idx_prior_auth_requests_practice_status").on(table.practiceId, table.status),
+  index("idx_prior_auth_requests_follow_up").on(table.nextFollowUpDate),
+]);
+
+export const insertPriorAuthRequestSchema = createInsertSchema(priorAuthRequests).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type PriorAuthRequest = typeof priorAuthRequests.$inferSelect;
+export type InsertPriorAuthRequest = z.infer<typeof insertPriorAuthRequestSchema>;
+
+// What happened to a request, in order: created, submitted, each follow-up
+// contact, the decision. Rows are added and never changed.
+export const priorAuthRequestEvents = pgTable("prior_auth_request_events", {
+  id: serial("id").primaryKey(),
+  requestId: integer("request_id").references(() => priorAuthRequests.id).notNull(),
+  practiceId: integer("practice_id").references(() => practices.id).notNull(),
+  eventType: varchar("event_type").notNull(), // created, submitted, follow_up, info_requested, approved, denied, withdrawn, note
+  // Free text written by staff (who they spoke to, what was said). Stored as
+  // an EncryptedField because it can name the patient or their care.
+  noteEnc: jsonb("note_enc"),
+  contactMethod: varchar("contact_method"),
+  createdBy: varchar("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => [
+  index("idx_prior_auth_request_events_request").on(table.requestId),
+  index("idx_prior_auth_request_events_practice").on(table.practiceId),
+]);
+
+export type PriorAuthRequestEvent = typeof priorAuthRequestEvents.$inferSelect;
+export type InsertPriorAuthRequestEvent = typeof priorAuthRequestEvents.$inferInsert;
+
 // Intake Form Templates - defines the structure of intake forms patients fill out
 export const intakeFormTemplates = pgTable("intake_form_templates", {
   id: serial("id").primaryKey(),

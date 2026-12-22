@@ -83,6 +83,7 @@ export { default as intakeFormsRouter } from './intake-forms';
 export { default as paymentPostingsRouter } from './payment-postings';
 export { default as feeSchedulesRouter } from './fee-schedules';
 export { default as treatmentAuthorizationsRouter } from './authorizations';
+export { default as priorAuthRequestsRouter } from './prior-auth-requests';
 export { default as patientStatementsRouter } from './patient-statements';
 export { default as dataImportRouter } from './data-import';
 export { default as dailyReportRouter } from './daily-report';

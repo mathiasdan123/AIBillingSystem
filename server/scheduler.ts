@@ -797,6 +797,47 @@ function registerJobs() {
   });
   scheduledTasks.set('preSessionAuthCheck', preSessionAuthCheckTask);
 
+  // Prior authorization follow-ups — daily at 7:15 AM. Emails admins when
+  // requests sent to a payer are due a follow-up. The email carries counts
+  // and payer names only; the patient list is in the app.
+  const priorAuthFollowUpTask = cron.schedule('15 7 * * *', async () => {
+    try {
+      const practiceIds = await storage.getAllPracticeIds();
+      const { getFollowUpQueue } = await import('./services/priorAuthRequestService');
+      const { buildFollowUpReminder } = await import('./services/priorAuthFollowUpReminder');
+      for (const practiceId of practiceIds) {
+        try {
+          const due = await getFollowUpQueue(practiceId, { dueOnly: true });
+          if (due.length === 0) continue;
+          const practice = await storage.getPractice(practiceId);
+          // The demo practice has no real staff to remind.
+          if ((practice as any)?.isDemo) continue;
+          const reminder = buildFollowUpReminder(due, practice?.name ?? null);
+          if (!reminder) continue;
+          const admins = await storage.getAdminsByPractice(practiceId);
+          const emails = admins.map((a: any) => a.email).filter(Boolean);
+          if (emails.length === 0) continue;
+          for (const email of emails) {
+            await sendEmail({ to: email, ...reminder, fromName: 'TherapyBill AI Alerts' });
+          }
+          logger.info('Prior auth follow-up reminder sent', {
+            practiceId,
+            dueCount: due.length,
+            recipientCount: emails.length,
+          });
+        } catch (err: any) {
+          // One practice failing must not stop the others.
+          logger.error('Prior auth follow-up reminder failed for a practice', { practiceId, error: err.message });
+        }
+      }
+    } catch (err: any) {
+      logger.error('Prior auth follow-up task failed', { error: err.message });
+    }
+  }, {
+    timezone: process.env.TIMEZONE || 'America/New_York',
+  });
+  scheduledTasks.set('priorAuthFollowUp', priorAuthFollowUpTask);
+
   // Automated eligibility refresh - daily at 2:00 AM
   const eligibilityRefreshTask = cron.schedule('0 2 * * *', async () => {
     try {

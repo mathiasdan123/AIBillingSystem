@@ -93,6 +93,9 @@ function classifyRoute(method: string, path: string): RouteClassification {
   if (path.match(/\/api\/appeals/)) {
     return { resourceType: 'appeal', eventCategory: 'phi_access' };
   }
+  if (path.match(/\/api\/prior-auth-requests/)) {
+    return { resourceType: 'prior_auth_request', eventCategory: 'phi_access' };
+  }
 
   // Export routes - HIPAA requires logging data exports
   if (path.match(/\/export/)) {

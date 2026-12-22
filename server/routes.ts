@@ -24,6 +24,7 @@ import {
   paymentPostingsRouter,
   feeSchedulesRouter,
   treatmentAuthorizationsRouter,
+  priorAuthRequestsRouter,
   patientStatementsRouter,
   benchmarkingRouter,
   dataImportRouter,
@@ -394,6 +395,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/fee-schedules', feeSchedulesRouter);
   // Treatment Authorization routes: /api/treatment-authorizations/*
   app.use('/api/treatment-authorizations', treatmentAuthorizationsRouter);
+
+  // Prior authorization requests (pre-send check, request form, follow-up): /api/prior-auth-requests/*
+  app.use('/api/prior-auth-requests', priorAuthRequestsRouter);
 
   // Maintenance window banner routes: /api/maintenance-windows/*
   app.use('/api/maintenance-windows', maintenanceWindowsRouter);

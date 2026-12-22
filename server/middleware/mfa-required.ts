@@ -98,6 +98,9 @@ const PHI_ROUTE_PATTERNS = [
   /^\/api\/analytics(\/|\?|$)/,
   /^\/api\/reports(\/|\?|$)/,
   /^\/api\/payer-intel(\/|\?|$)/,
+  // Prior authorization requests: patient names, requested services and the
+  // letter of medical necessity.
+  /^\/api\/prior-auth-requests(\/|\?|$)/,
   // Deposit reconciliation: connected bank details and free-text notes.
   /^\/api\/reconciliation(\/|\?|$)/,
 ];

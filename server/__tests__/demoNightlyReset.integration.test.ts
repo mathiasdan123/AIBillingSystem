@@ -236,7 +236,7 @@ run('nightly demo reset (real Postgres)', () => {
       expect(reset.NIGHTLY_RESET_STEPS.find((step) => step.table === 'practices')!.where).toBe('is_demo IS TRUE');
     });
 
-    it('the scoped admin reset is the same 59 statements, in the same order, as before it was moved', () => {
+    it('the scoped admin reset is the 59 statements it had before it was moved, in the same order, plus the three prior authorization request tables', () => {
       let before = '';
       try {
         before = execFileSync('git', ['show', 'origin/main:server/routes/admin.ts'], { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -248,8 +248,15 @@ run('nightly demo reset (real Postgres)', () => {
         const chunks = (step.build(4242) as any).queryChunks as any[];
         return { table: step.table, text: chunks.map((chunk) => (typeof chunk === 'number' ? '?' : (chunk.value ?? []).join(''))).join('') };
       });
-      if (original.length > 0) expect(now).toEqual(original); // origin/main no longer has them once this is merged
-      expect(now).toHaveLength(59);
+      const added = ['prior_auth_request_events', 'prior_auth_requests', 'prior_auth_requirements'];
+      const carried = now.filter((step) => !added.includes(step.table));
+      if (original.length > 0) expect(carried).toEqual(original); // origin/main no longer has them once this is merged
+      expect(carried).toHaveLength(59);
+      // The added tables reference treatment_authorizations and patients, so they are emptied before both.
+      const tables = now.map((step) => step.table);
+      expect(tables.filter((table) => added.includes(table))).toEqual(added);
+      expect(tables.indexOf('prior_auth_requirements')).toBeLessThan(tables.indexOf('treatment_authorizations'));
+      expect(tables.indexOf('treatment_authorizations')).toBeLessThan(tables.indexOf('patients'));
     });
   });
 
