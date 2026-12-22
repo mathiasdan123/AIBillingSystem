@@ -283,9 +283,11 @@ export function registerPatientRightsRoutes(app: Express) {
       }
 
       if (status === 'extended') {
-        // Add 30 days to current deadline
+        // Add 30 days to current deadline. Counted in UTC so the result is
+        // the same instant whatever time zone the server runs in; local-time
+        // arithmetic lands an hour off when the 30 days cross a clock change.
         const newDeadline = new Date(existing.responseDeadline);
-        newDeadline.setDate(newDeadline.getDate() + 30);
+        newDeadline.setUTCDate(newDeadline.getUTCDate() + 30);
         updateData.responseDeadline = newDeadline;
       }
 
