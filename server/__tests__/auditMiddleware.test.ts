@@ -38,6 +38,7 @@ function makeApp(): Express {
   app.get('/api/patient-portal/dashboard', (_req, res) => res.json({ ok: true }));
   app.post('/api/public/telehealth/join/ABC123', (_req, res) => res.json({ ok: true }));
   app.get('/api/analytics/revenue', (_req, res) => res.json({}));
+  app.get('/api/treatment-authorizations/9', (_req, res) => res.json({ id: 9 }));
   return app;
 }
 
@@ -53,6 +54,15 @@ describe('auditMiddleware writes a record when mounted at /api', () => {
     const entry = lastCall();
     expect(entry.eventCategory).toBe('phi_access');
     expect(entry.resourceType).toBe('patient');
+    expect(entry.eventType).toBe('view');
+  });
+
+  it('records a treatment authorization read as PHI access', async () => {
+    await request(makeApp()).get('/api/treatment-authorizations/9').expect(200);
+
+    const entry = lastCall();
+    expect(entry.eventCategory).toBe('phi_access');
+    expect(entry.resourceType).toBe('treatment_authorization');
     expect(entry.eventType).toBe('view');
   });
 

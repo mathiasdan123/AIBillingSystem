@@ -110,6 +110,24 @@ describe('MFA Required Middleware', () => {
     }
   });
 
+  it('should require MFA for treatment authorizations, for every role', () => {
+    const paths = [
+      '/api/treatment-authorizations',
+      '/api/treatment-authorizations?patientId=12',
+      '/api/treatment-authorizations/12',
+      '/api/treatment-authorizations/12/use-units',
+      '/api/treatment-authorizations/expiring',
+      '/api/treatment-authorizations/utilization',
+      '/api/treatment-authorizations/draft-request',
+    ];
+    for (const role of [undefined, 'admin', 'billing', 'therapist']) {
+      for (const path of paths) {
+        expect(requiresMfaEnforcement(path, role), `${path} as ${role}`).toBe(true);
+      }
+      expect(requiresMfaEnforcement('/api/treatment-authorizations-summary', role)).toBe(false);
+    }
+  });
+
   it('those patterns stop at the path boundary and leave other prefixes alone', () => {
     const paths = [
       '/api/practice-analytics',

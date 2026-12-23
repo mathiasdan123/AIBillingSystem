@@ -101,6 +101,10 @@ const PHI_ROUTE_PATTERNS = [
   // Prior authorization requests: patient names, requested services and the
   // letter of medical necessity.
   /^\/api\/prior-auth-requests(\/|\?|$)/,
+  // Treatment authorizations: patient names, authorization numbers, payer
+  // approval letters and drafted request letters -- the records a prior-auth
+  // request turns into, so they sit behind the same gate.
+  /^\/api\/treatment-authorizations(\/|\?|$)/,
   // Deposit reconciliation: connected bank details and free-text notes.
   /^\/api\/reconciliation(\/|\?|$)/,
 ];
