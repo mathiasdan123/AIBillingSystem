@@ -311,7 +311,7 @@ const CORE_JUDGE_CONTEXT = `- Activities: Obstacle Course (minimal verbal cues t
 - Clinical observation ratings (performance, assistance, strength, motor planning, sensory regulation): all BLANK
 - Plan Next Steps: "Bilateral coordination and sustained attention"
 - Next Session Focus: BLANK
-- Home Program: BLANK
+- Home Program: BLANK. Default that applies: on a first documented session with no home program entered, the Plan must state "No home program assigned this session." That sentence is the required default wording for the blank field (deterministic Check 3 fails the note without it) -- do not flag it. Any other home-program claim (specific exercises, carryover, "reviewed continuation", parent education) is still a fabrication.
 - No prior treatment plan, goals, or session history exists for this patient (this is their first documented session).`;
 
 function freshPatient(suffix: string, dateOfBirth: string | null = '2018-05-01') {
