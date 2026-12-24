@@ -146,7 +146,11 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
   const user = req.user as any;
 
   if (!req.isAuthenticated() || !user) {
-    return res.status(401).json({ message: "Unauthorized" });
+    // code lets the FailedLoginAttempts metric filter (see
+    // scripts/update-401-alarms.sh) exclude this from counting as a real
+    // failed login -- this fires on every anonymous/unauthenticated request
+    // to a protected route, which is what routine scanner traffic looks like.
+    return res.status(401).json({ message: "Unauthorized", code: "AUTH_REQUIRED" });
   }
 
   // Fetch user from storage to get practiceId and role for authorization
@@ -175,7 +179,7 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
   if (user.expires_at) {
     const now = Math.floor(Date.now() / 1000);
     if (now > user.expires_at) {
-      return res.status(401).json({ message: "Session expired" });
+      return res.status(401).json({ message: "Session expired", code: "SESSION_EXPIRED" });
     }
   }
   // Local auth sessions don't have expires_at — session expiry is handled by express-session maxAge

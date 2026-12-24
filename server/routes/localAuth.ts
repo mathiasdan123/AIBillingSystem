@@ -528,7 +528,10 @@ router.post('/login', authLimiter, (req, res, next) => {
   // demo sign-in and nothing else. Same answer as a wrong password; nothing
   // is looked up, counted or stored.
   if (isKeptAccountInDemo(typeof req.body?.email === 'string' ? req.body.email : null)) {
-    return res.status(401).json({ message: 'Invalid email or password' });
+    // code must match the real-credential-failure branch below -- this is
+    // deliberately the same answer as a wrong password, in shape as well as
+    // status, so it feeds the same FailedLoginAttempts metric filter.
+    return res.status(401).json({ message: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
   }
   passport.authenticate('local', (err: any, user: any, info: any) => {
     if (err) {
@@ -537,7 +540,12 @@ router.post('/login', authLimiter, (req, res, next) => {
     }
 
     if (!user) {
-      return res.status(401).json({ message: info?.message || 'Invalid credentials' });
+      // code lets the FailedLoginAttempts metric filter (see
+      // scripts/update-401-alarms.sh) count real wrong-password/unknown-email
+      // attempts on the login endpoint, separately from the generic
+      // AUTH_REQUIRED 401s that anonymous/scanner requests produce on every
+      // other protected route.
+      return res.status(401).json({ message: info?.message || 'Invalid credentials', code: 'INVALID_CREDENTIALS' });
     }
 
     // Regenerate session before login to prevent session fixation attacks (HIPAA / SOC 2)
