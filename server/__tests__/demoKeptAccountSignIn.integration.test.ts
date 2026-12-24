@@ -348,7 +348,7 @@ run('demo sign-in accounts in the demo environment (real Postgres, real session 
     const sessions = await sessionCount();
     const res = await post('/api/auth/login', { email: KEPT, password: accounts.DEMO_ACCOUNTS[KEPT].password });
     expect(res.status).toBe(401);
-    expect(res.body).toEqual({ message: 'Invalid email or password' });
+    expect(res.body).toEqual({ message: 'Invalid email or password', code: 'INVALID_CREDENTIALS' });
     expect(res.headers['set-cookie']).toBeUndefined();
     const upper = await post('/api/auth/login', { email: ` ${KEPT.toUpperCase()} `, password: accounts.DEMO_ACCOUNTS[KEPT].password });
     expect(upper.status).toBe(401);

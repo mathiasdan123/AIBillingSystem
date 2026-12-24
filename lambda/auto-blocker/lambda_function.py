@@ -20,6 +20,11 @@ Changelog:
               (more ingestion buffer); limit 10→25 (catch distributed attacks);
               hostname-based cloud-provider flagging for AWS EC2/GCP/Azure
               ranges that slip through threshold (flag for human review).
+  2026-12-24: THRESHOLD 50→100 (match therapybill-high-401-rate's threshold
+              bump -- see scripts/update-401-alarms.sh. Routine scanning was
+              tripping the alarm at ~59 hits/pass against a threshold of 50;
+              raised both so a single scan no longer triggers blocking or
+              paging, while a real elevated-401 event still does).
 """
 import json
 import time
@@ -34,9 +39,10 @@ IPSET_NAME = "therapybill-scanner-blocklist"
 IPSET_ID = "e1eefff7-61fc-4019-9b98-0a20b3427e78"
 IPSET_SCOPE = "REGIONAL"
 
-# Lowered from 100 to 50 to match the alarm threshold — if 50 requests in
-# 5 min fired the alarm, there's no reason to require 100 before blocking.
-THRESHOLD = 50
+# Matches therapybill-high-401-rate's alarm threshold (see
+# scripts/update-401-alarms.sh for the 2026-12-24 bump from 50 to 100 --
+# routine scanner traffic was tripping both at ~59 hits/pass).
+THRESHOLD = 100
 
 # Extended from 15 to 20 min to give WAF→CloudWatch ingestion more buffer.
 # The 5-09 post-mortem found a 2-5 min lag; 20 min is a comfortable margin.
