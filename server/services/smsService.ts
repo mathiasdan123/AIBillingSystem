@@ -213,6 +213,8 @@ export async function sendAppointmentReminderSMS(
   practiceName: string,
   practicePhone?: string,
   patientId?: number,
+  /** Video visit: the family's join link, appended to the reminder. */
+  telehealthJoinUrl?: string | null,
 ): Promise<SMSResult> {
   const formattedDate = appointmentDate.toLocaleDateString('en-US', {
     weekday: 'long',
@@ -225,7 +227,8 @@ export async function sendAppointmentReminderSMS(
     hour12: true,
   });
 
-  const message = `Reminder: you have an appointment at ${practiceName} on ${formattedDate} at ${formattedTime}. Reply CONFIRM to confirm or call ${practicePhone || 'us'} to reschedule.`;
+  const joinLine = telehealthJoinUrl ? ` Join your video visit: ${telehealthJoinUrl}` : '';
+  const message = `Reminder: you have an appointment at ${practiceName} on ${formattedDate} at ${formattedTime}.${joinLine} Reply CONFIRM to confirm or call ${practicePhone || 'us'} to reschedule.`;
 
   return sendSMSWithPreferenceCheck(patientPhone, message, patientId, 'appointmentReminders');
 }

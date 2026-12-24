@@ -50,6 +50,7 @@ const PublicBooking = lazy(() => import("@/pages/public-booking"));
 const BookingSettings = lazy(() => import("@/pages/booking-settings"));
 const Telehealth = lazy(() => import("@/pages/telehealth"));
 const TelehealthJoin = lazy(() => import("@/pages/telehealth-join"));
+const TelehealthVisit = lazy(() => import("@/pages/telehealth-visit"));
 const Messages = lazy(() => import("@/pages/messages"));
 const PatientPortal = lazy(() => import("@/pages/patient-portal/index"));
 const MfaChallenge = lazy(() => import("@/pages/mfa-challenge"));
@@ -291,6 +292,7 @@ function Router() {
               <Route path="/reviews" component={Reviews} />
               <Route path="/online-booking" component={BookingSettings} />
               <Route path="/telehealth" component={Telehealth} />
+              <Route path="/telehealth/visit/:appointmentId" component={TelehealthVisit} />
               <Route path="/messages" component={Messages} />
               <Route path="/join/:code" component={TelehealthJoin} />
               <Route path="/book/:slug" component={PublicBooking} />

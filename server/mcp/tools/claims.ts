@@ -61,6 +61,7 @@ export function registerClaimTools(
         claimId: String(claim.id),
         totalAmount: Number((claim as any).totalAmount) || 0,
         placeOfService: (claim as any).placeOfService || '11',
+        isTelehealth: !!(claim as any).isTelehealth,
         dateOfService: (claim as any).dateOfService
           ? new Date((claim as any).dateOfService).toISOString().split('T')[0]
           : new Date().toISOString().split('T')[0],

@@ -10,6 +10,7 @@ import logger from './logger';
 import { sendEmail } from './emailService';
 import { appointmentReminder } from './emailTemplates';
 import { shouldSendNotification } from './notificationPreferencesService';
+import { reminderJoinUrl } from './telehealthVisit';
 
 /**
  * Whether a reminder email may go to this patient. Two gates that were
@@ -66,6 +67,8 @@ async function sendAppointmentReminderEmail(
     practicePhone?: string;
     therapistName?: string;
     practiceId?: number;
+    /** Video visit: the family's join link. */
+    telehealthJoinUrl?: string | null;
   }
 ): Promise<{ success: boolean; error?: string }> {
   if (!isEmailConfigured()) {
@@ -80,6 +83,7 @@ async function sendAppointmentReminderEmail(
     practiceName: data.practiceName,
     practiceAddress: data.practiceAddress,
     practicePhone: data.practicePhone,
+    telehealthJoinUrl: data.telehealthJoinUrl || undefined,
   });
 
   let subject = defaultRendered.subject;
@@ -105,6 +109,7 @@ async function sendAppointmentReminderEmail(
           practiceName: data.practiceName,
           practicePhone: data.practicePhone,
           providerName: data.therapistName,
+          telehealthJoinUrl: data.telehealthJoinUrl || '',
         },
       });
       if (custom.customTemplateUsed) {
@@ -115,6 +120,11 @@ async function sendAppointmentReminderEmail(
         // body too if needed.
         text = custom.body;
         html = custom.body;
+        // A practice's own wording must not silently drop the join link.
+        if (data.telehealthJoinUrl && !custom.body.includes(data.telehealthJoinUrl)) {
+          text = `${custom.body}\n\nJoin your video visit: ${data.telehealthJoinUrl}`;
+          html = text;
+        }
       }
     } catch {
       // Renderer failures fall through to the default — never block a
@@ -191,6 +201,8 @@ export async function processAppointmentReminders(
           hour12: true,
         });
 
+        const joinUrl = await reminderJoinUrl(appointment);
+
         // Send email reminder if patient has email (and is allowed to get one)
         if (patient.email && (await reminderEmailAllowed(patient, practice))) {
           const emailResult = await sendAppointmentReminderEmail(patient.email, {
@@ -201,6 +213,7 @@ export async function processAppointmentReminders(
             practiceAddress: practice.address || undefined,
             practicePhone: practice.phone || undefined,
             practiceId, // P0.5: enables custom-template lookup
+            telehealthJoinUrl: joinUrl,
           });
           result.emailSent = emailResult.success;
           if (!emailResult.success) {
@@ -219,7 +232,9 @@ export async function processAppointmentReminders(
             patient.firstName,
             new Date(appointment.startTime),
             practice.name || 'Your Practice',
-            practice.phone || undefined
+            practice.phone || undefined,
+            undefined, // patientId: unchanged behavior, preference gating is not part of this change
+            joinUrl,
           );
           result.smsSent = smsResult.success;
           if (!smsResult.success) {
@@ -295,6 +310,7 @@ export async function sendAppointmentReminders(): Promise<ReminderResult[]> {
           ? await storage.getPractice(appointment.practiceId)
           : null;
         const practiceName = practice?.name || 'Your Practice';
+        const joinUrl = await reminderJoinUrl(appointment);
 
         const appointmentTime = new Date(appointment.startTime).toLocaleTimeString('en-US', {
           hour: 'numeric',
@@ -306,7 +322,7 @@ export async function sendAppointmentReminders(): Promise<ReminderResult[]> {
         // has actually given SMS consent — a phone number is not consent.
         if (isSMSConfigured() && patient.phone && (patient as any).smsConsentGiven) {
           try {
-            const smsMessage = `Reminder: You have an appointment with ${practiceName} tomorrow at ${appointmentTime}. Please contact us if you need to reschedule.`;
+            const smsMessage = `Reminder: You have an appointment with ${practiceName} tomorrow at ${appointmentTime}.${joinUrl ? ` Join your video visit: ${joinUrl}` : ''} Please contact us if you need to reschedule.`;
             const { sendSMS } = await import('./smsService');
             const smsResult = await sendSMS(patient.phone, smsMessage);
             result.smsSent = smsResult.success;
@@ -337,6 +353,7 @@ export async function sendAppointmentReminders(): Promise<ReminderResult[]> {
               practiceAddress: practice?.address || undefined,
               practicePhone: practice?.phone || undefined,
               practiceId: appointment.practiceId ?? undefined, // P0.5: custom-template lookup
+              telehealthJoinUrl: joinUrl,
             });
             result.emailSent = emailResult.success;
             if (!emailResult.success) {

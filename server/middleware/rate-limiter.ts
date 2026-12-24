@@ -461,6 +461,19 @@ export const passwordResetLimiter = createRateLimiter('password-reset', {
  *
  * Apply to: GET /api/public/telehealth/join/:code
  */
+/**
+ * Zoom token requests from the family's join page. Looser than the join-code
+ * lookup because the page asks once per visit, but still bounded: the access
+ * code is the only credential and a token admits someone to a live session.
+ */
+export const telehealthTokenLimiter = createRateLimiter('telehealth-token', {
+  maxRequests: 20,
+  windowMs: 15 * 60 * 1000,
+  description: 'Telehealth video token rate limiter',
+  keyGenerator: authKeyGenerator,
+  message: 'Too many attempts. Please wait a few minutes and try again.',
+});
+
 export const telehealthJoinLimiter = createRateLimiter('telehealth-join', {
   maxRequests: 10,
   windowMs: 15 * 60 * 1000,

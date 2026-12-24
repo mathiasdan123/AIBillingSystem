@@ -702,6 +702,10 @@ export const claims = pgTable("claims", {
   primaryPaidAmount: decimal("primary_paid_amount", { precision: 10, scale: 2 }), // what primary insurance paid
   primaryAdjustmentAmount: decimal("primary_adjustment_amount", { precision: 10, scale: 2 }), // primary adjustments
   cobData: jsonb("cob_data"), // Coordination of Benefits data
+  // Billed as a telehealth visit: 837P place of service 10 and modifier 95 on
+  // every line (server/services/telehealthBilling.ts). Set from the visit's
+  // appointment when the claim is created; a biller can correct it.
+  isTelehealth: boolean("is_telehealth").notNull().default(false),
   // Authorization / hold management
   authorizationNumber: varchar("authorization_number"), // Prior auth number from payer
   holdReason: varchar("hold_reason"), // e.g., "Authorization Pending" — blocks submission
@@ -901,6 +905,10 @@ export const appointments = pgTable("appointments", {
   notes: text("notes"),
   reminderSent: boolean("reminder_sent").default(false),
   reminderSentAt: timestamp("reminder_sent_at"),
+  // Video visit. Drives the family's join link in reminders and, via
+  // claims.isTelehealth, place of service 10 + modifier 95 on the claim.
+  // Additive with a default, so old tasks keep working mid-deploy.
+  isTelehealth: boolean("is_telehealth").notNull().default(false),
   cancelledAt: timestamp("cancelled_at"),
   cancelledBy: varchar("cancelled_by"), // patient, therapist, admin
   cancellationReason: varchar("cancellation_reason"), // patient_request, sick, schedule_conflict, weather, no_show, other

@@ -114,6 +114,8 @@ const i18n = {
         `Need to cancel or reschedule? Please contact us at least 24 hours in advance${phone ? ` at ${phone}` : ''}.`,
       cancelLink: 'Cancel / Reschedule',
       lookForward: 'We look forward to seeing you!',
+      videoVisit: 'This is a video visit. Use the link below at your appointment time. Your provider starts the visit, and you will wait in the room until they do. Join from a private place with a working camera and microphone.',
+      joinVideo: 'Join video visit',
     },
     appointmentConfirmation: {
       subject: (date: string) => `Appointment Confirmed - ${date}`,
@@ -233,6 +235,8 @@ const i18n = {
         `\u00bfNecesita cancelar o reprogramar? Por favor cont\u00e1ctenos con al menos 24 horas de anticipaci\u00f3n${phone ? ` al ${phone}` : ''}.`,
       cancelLink: 'Cancelar / Reprogramar',
       lookForward: '\u00a1Esperamos verle pronto!',
+      videoVisit: 'Esta es una visita por video. Use el enlace a la hora de su cita. Su proveedor inicia la visita y usted esperar\u00e1 en la sala hasta entonces. Con\u00e9ctese desde un lugar privado, con c\u00e1mara y micr\u00f3fono.',
+      joinVideo: 'Unirse a la visita por video',
     },
     appointmentConfirmation: {
       subject: (date: string) => `Cita Confirmada - ${date}`,
@@ -350,6 +354,8 @@ export interface AppointmentReminderData {
   practiceAddress?: string;
   practicePhone?: string;
   cancelRescheduleUrl?: string;
+  /** Set for a video visit: the family's join link. */
+  telehealthJoinUrl?: string;
   locale?: Locale;
 }
 
@@ -375,9 +381,12 @@ export function appointmentReminder(data: AppointmentReminderData): EmailOutput 
       ${pText(t.greeting(escapeHtml(data.patientName)), '#1e293b')}
       ${pText(t.intro)}
       ${infoBoxHtml(rows)}
-      ${pText(t.earlyArrival)}
+      ${data.telehealthJoinUrl ? pText(t.videoVisit) : pText(t.earlyArrival)}
       ${pText(t.reschedule(data.practicePhone))}`;
 
+  if (data.telehealthJoinUrl) {
+    bodyContent += buttonHtml(t.joinVideo, data.telehealthJoinUrl);
+  }
   if (data.cancelRescheduleUrl) {
     bodyContent += buttonHtml(t.cancelLink, data.cancelRescheduleUrl, '#64748b');
   }
@@ -403,7 +412,7 @@ ${t.time}: ${data.appointmentTime}
 ${data.providerName ? `${t.provider}: ${data.providerName}` : ''}
 ${data.practiceAddress ? `${t.location}: ${data.practiceAddress}` : ''}
 
-${t.earlyArrival}
+${data.telehealthJoinUrl ? `${t.videoVisit}\n\n${t.joinVideo}: ${data.telehealthJoinUrl}` : t.earlyArrival}
 
 ${t.reschedule(data.practicePhone)}
 ${data.cancelRescheduleUrl ? `\n${t.cancelLink}: ${data.cancelRescheduleUrl}` : ''}
